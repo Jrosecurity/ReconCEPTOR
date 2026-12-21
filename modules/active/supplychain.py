@@ -462,7 +462,8 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
         except Exception: pass
 
     js_urls, html_urls = [], []
-    for u in datastore.get_values("url"):
+    _js_seen = [v[len("js_file="):] for v in datastore.get_values("meta") if v.startswith("js_file=http")]
+    for u in dict.fromkeys(list(datastore.get_values("url")) + _js_seen):    # chunks the JS stage found, too
         low = u.lower().split("?")[0]
         host = safe_host(u)
 

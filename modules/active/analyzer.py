@@ -10,7 +10,8 @@ from urllib.parse import urlparse, urljoin
 import ipaddress
 from core.ssl_context import make_ssl_context
 import http.client
-from core.normalizer import safe_urlparse, safe_host, safe_netloc
+from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of
+from core.url_constructor import FILL_ID, fill_placeholders, options_only
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 
@@ -277,6 +278,15 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
 
         rl = vr.get("rate_limited", 0)
         _notes = []
+        if vr.get("unverified"):
+            _notes.append(t(
+                f"{vr['unverified']} endpoint JS'te bulundu ama doğrulanamadı (ID/host bilinmiyor veya sınır) → "
+                "raw/_js_endpoints_unverified.txt",
+                f"{vr['unverified']} endpoints found in JS but not confirmed (unknown ID/host, or the limit) → "
+                "raw/_js_endpoints_unverified.txt"))
+        if vr.get("over_limit"):
+            _notes.append(t(f"{vr['over_limit']} endpoint --js-verify-max sınırı yüzünden hiç denenmedi",
+                            f"{vr['over_limit']} endpoints were not tried at all because of --js-verify-max"))
         if _cbroken:
             _notes.append(t(
                 f"{_cbroken} endpoint devre-kesici ile atlandı — 60 ardışık blok (delay max'ta, arada "
@@ -988,6 +998,18 @@ def _is_live_ep(sig, baseline, home_anchor=None):
             return False
     return st in _WORTH_STATUS
 
+def _distinct_from_catchall(sig, baseline):
+    """The host answers 2xx to every path (SPA fallback). A route is real only if the answer is of another
+    kind: data instead of the fallback HTML page, or an auth/method error the fallback never gives."""
+    if not sig or not baseline or sig.get("blocked") or not (200 <= (baseline.get("status") or 0) < 300):
+        return False
+    st = sig.get("status")
+    if st in (401, 403, 405):
+        return True
+    return (st in (200, 201, 202) and bool(baseline.get("is_html")) and not sig.get("is_html")
+            and (sig.get("length") or 0) > 0
+            and not (sig.get("body404") or sig.get("body404_strong") or sig.get("api_error")))
+
 def _canon_target(sig, probe_host, probe_path):
     def _san(s):
         return str(s or "").replace("|", "%7C").replace("\n", "").replace("\r", "")
@@ -1129,13 +1151,21 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         return [c for c in cands if c in subs and c != src_host]
 
     eps, seen = [], set()
+    templates, unverified = {}, []      # filled-in endpoint -> how the JS wrote it; never confirmed
+    own_host_only, _ep_hosts = set(), {}
     from urllib.parse import urlparse as _up
+
+    def _generated(ep):         # /invoices/{}.pdf is made per object, not a static file
+        return FILL_ID in ep and bool(re.search(r"\.(?:pdf|csv|xlsx?|docx?|zip|xml)(?:$|\?)", ep, re.I))
 
     def _add_verify(ep, src_url, interesting):
 
         if ep.startswith("//") and not ep.startswith("///"):
             ep = "https:" + ep
-        if "{}" in ep:
+        _tpl = ep
+        ep = fill_placeholders(ep)
+        if not ep:
+            unverified.append((_tpl, src_url))
             return
 
         try:
@@ -1144,11 +1174,21 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _jp = ep
         if _is_junk_endpoint(_jp):
             return
+        if ep != _tpl:
+            templates[ep if ep.startswith("/") else "/" + ep.split("://", 1)[-1].partition("/")[2]] = _tpl
         if ep.startswith("/"):
-            if ep in seen or _STATIC_ASSET.search(ep):
+            if _STATIC_ASSET.search(ep) and not _generated(ep):
                 return
+            _so = origin_of(src_url[6:] if src_url.startswith("[dyn] ") else src_url)
+            _hosts = _ep_hosts.setdefault(ep, [])
+            if _so in _hosts or len(_hosts) >= 5:
+                return
+            _hosts.append(_so)
+            if ep in seen:      # the same path in the JS of another host: that host is asked too, but only it
+                own_host_only.add((ep, src_url))
             seen.add(ep)
-            eps.append((ep, _host_of(src_url), interesting, src_url, None))
+            eps.append((ep, _host_of(src_url), interesting, src_url, None,
+                        _so if _so != "https://" + _host_of(src_url) and _so else None))
         elif ep.startswith("http"):
             try:
                 pr = _up(ep)
@@ -1156,7 +1196,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 return
             ah = (pr.hostname or "").rstrip(".")
             apath = (pr.path or "/") + (f"?{pr.query}" if pr.query else "")
-            if not ah or _STATIC_ASSET.search(apath):
+            if not ah or (_STATIC_ASSET.search(apath) and not _generated(apath)):
                 return
 
             try:
@@ -1167,11 +1207,25 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     return
             except Exception:
                 return
-            key = f"{ah}{apath}"
+            _auth = None
+            try:
+                _port = pr.port
+            except Exception:
+                _port = None
+            if pr.scheme in ("http", "https") and (pr.scheme != "https" or _port not in (None, 443)):
+                _auth = f"{pr.scheme}://{ah}" + (f":{_port}" if _port else "")
+            key = f"{_auth or ah}{apath}"
             if key in seen:
                 return
             seen.add(key)
-            eps.append((apath, ah, interesting, src_url, ah))
+            eps.append((apath, ah, interesting, src_url, ah, _auth))
+
+    _deep_live = set()
+    for v in datastore.get_values("meta") if deep_js_verify_done else ():
+        if v.startswith("js_candidate_live="):
+            _p = v.split("=", 1)[1].split("|", 3)
+            if len(_p) >= 3:
+                _deep_live.add((safe_urlparse(_p[1]).path.rstrip("/"), safe_host(_p[2])))
 
     for v in datastore.get_values("meta"):
 
@@ -1182,12 +1236,20 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _add_verify(p[2], p[1], p[0] == "1")
             continue
 
+        if v.startswith("js_param_endpoint="):       # /api/users/:id/notes; page routes are not requests
+            p = v.split("=", 1)[1].split("|", 2)
+            if len(p) == 3 and _is_api_shape_path(p[2]) and fill_placeholders(p[2]) != p[2]:
+                _add_verify(p[2], p[1], p[0] == "1")
+            continue
+
         if v.startswith("js_candidate="):
             p = v.split("=", 1)[1].split("|", 4)
             if len(p) < 5:
                 continue
             conf, pattern, src_js, url_or_path, _hint = p
-            if deep_js_verify_done and pattern in _DEEPJS_VERIFY_PATTERNS:
+            # Skip only what deep_js_verify really confirmed: it may have stopped early or asked one host only.
+            if deep_js_verify_done and pattern in _DEEPJS_VERIFY_PATTERNS and "{}" not in url_or_path \
+                    and (safe_urlparse(url_or_path).path.rstrip("/"), safe_host(src_js)) in _deep_live:
                 continue
 
             if url_or_path.startswith(("[relative]", "[dotted-ref]", "[const-ref]",
@@ -1202,10 +1264,12 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
             interesting = conf in ("high", "medium")
             _add_verify(url_or_path, src_js, interesting)
-    if not eps:
+    if not eps and not unverified:
         return {"live": 0, "dead": 0, "rate_limited": 0}
-    eps.sort(key=lambda x: (not x[2], x[0]))
+    eps.sort(key=lambda x: ((x[0], x[3]) in own_host_only, not x[2], x[0]))
     cap = verify_max if (verify_max and verify_max > 0) else 10_000_000
+    _over = eps[cap:]
+    unverified.extend((templates.get(x[0], x[0]), x[3]) for x in _over)
     eps = eps[:cap]
 
     baselines, blk = {}, threading.Lock()
@@ -1217,22 +1281,23 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         with _ranch_lock:
             if host in _root_anchors:
                 return _root_anchors[host]
-        a = _probe_sig(f"https://{host}/", allow_host=datastore._host_in_scope)
+        a = _probe_sig(f"{host if '://' in host else 'https://' + host}/", allow_host=datastore._host_in_scope)
         with _ranch_lock:
             _root_anchors[host] = a
         return a
 
-    def _baseline(host, path_prefix=""):
-        cache_key = host + "|" + path_prefix
+    def _baseline(host, path_prefix="", base_override=None):
+        _bbase = base_override or f"https://{host}"
+        cache_key = _bbase + "|" + path_prefix
         with blk:
             if cache_key in baselines:
                 return baselines[cache_key]
-        bl = _probe_sig(f"https://{host}{path_prefix}/zz9{_os.urandom(6).hex()}-notfound",
+        bl = _probe_sig(f"{_bbase}{path_prefix}/zz9{_os.urandom(6).hex()}-notfound",
                         allow_host=datastore._host_in_scope)
         _reliable = not (bl is None or bl.get("blocked") or bl.get("status") in (429, 502, 503, 504))
         if _reliable and (bl.get("status") or 0) >= 400 and bl.get("status") not in (404, 410):
             bl2 = _probe_sig(
-                f"https://{host}{path_prefix}/qx7{_os.urandom(6).hex()}-missing-{_os.urandom(40).hex()}",
+                f"{_bbase}{path_prefix}/qx7{_os.urandom(6).hex()}-missing-{_os.urandom(40).hex()}",
                 allow_host=datastore._host_in_scope)
             if (bl2 is None or bl2.get("blocked") or bl.get("status") != bl2.get("status")
                     or abs((bl.get("length") or 0) - (bl2.get("length") or 0))
@@ -1245,20 +1310,21 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         return None
 
     _opt_bl = {}
-    def _opt_exists(host, path_prefix, ep):
+    def _opt_exists(host, path_prefix, ep, base_override=None, auth_counts=False):
+        _obase = base_override or f"https://{host}"
 
         _full = (path_prefix + ep).split("?", 1)[0].split("#", 1)[0]
         _dir = _full.rsplit("/", 1)[0] if _full.strip("/").count("/") >= 1 else path_prefix
-        ck = host + "|" + _dir
+        ck = _obase + "|" + _dir
         with blk:
             obl = _opt_bl.get(ck, "NA")
         if obl == "NA":
-            obl = _probe_once(f"https://{host}{_dir}/zz9{_os.urandom(6).hex()}-notfnd",
+            obl = _probe_once(f"{_obase}{_dir}/zz9{_os.urandom(6).hex()}-notfnd",
                               method="OPTIONS")
             if obl and not obl.get("blocked") and obl.get("status") != 429:
                 with blk:
                     _opt_bl[ck] = obl
-        sig = _probe_once(f"https://{host}{path_prefix}{ep}", method="OPTIONS")
+        sig = _probe_once(f"{_obase}{path_prefix}{ep}", method="OPTIONS")
         if not sig or sig.get("blocked"):
             return None
         if not obl or obl.get("blocked") or obl.get("status") == 429:
@@ -1271,7 +1337,24 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         if st == _obl_st:
             return None
 
+        if auth_counts and _obl_st in (404, 410) and st in (401, 403, 405):
+            return st
         return st if st in (200, 201, 202, 204) else None
+
+    def _routed_404(url):
+        """404 for the made-up ID, but not the 404 an unknown path of the same shape gets: the route exists."""
+        head, _, tail = url.partition(FILL_ID)
+        root, _, seg = head.rstrip("/").rpartition("/")
+        if head[-1:] != "/" or len(seg) < 3 or "//" not in root or root.endswith(":/"):
+            return False
+        sigs = [_probe_once(url)]
+        for _ in range(2):          # same length, so that an echoed path does not change the size
+            rnd = "zz" + _os.urandom(len(seg)).hex()[:len(seg) - 2]
+            sigs.append(_probe_once(f"{root}/{rnd}/{FILL_ID}{tail}"))
+        if any(not x or x.get("blocked") or x.get("status") != 404 for x in sigs):
+            return False
+        a, b, c = [(x.get("length") or 0, bool(x.get("is_html")), x.get("title") or "") for x in sigs]
+        return b == c and (a[1:] != b[1:] or abs(a[0] - b[0]) > 2)
 
     live, dead, blocked, lock = [], [], [], threading.Lock()
     rl_count = [0]
@@ -1316,7 +1399,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 and _seg.replace("_", "").isalnum())
 
     _pref_freq = {}
-    for _e0, _s0, _i0, _u0, _f0 in eps:
+    for _e0, _s0, _i0, _u0, _f0, _a0 in eps:
         if not _e0.startswith("/") or "?" in _e0:
             continue
         _parts = _e0.strip("/").split("/")
@@ -1331,7 +1414,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     _disc_prefixes = tuple(p for p, _ in sorted(_pref_freq.items(),
                                                 key=lambda x: (-x[1], x[0]))[:6])
 
-    def _verify(ep, src_host, interesting, src_url, fixed_host):
+    def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None):
         if skip_requested():
             return
         if _cb["tripped"]:
@@ -1352,6 +1435,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         is_api_shape = _is_api_shape_path(ep)
         if fixed_host:
             tried = [fixed_host]
+        elif (ep, src_url) in own_host_only:
+            tried = [src_host]
         else:
             tried = []
 
@@ -1405,11 +1490,24 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 _sl = _cb["adelay"]
                 if _sl > 0:
                     time.sleep(_sl)
-                bl = _baseline(h, prefix)
+                _auth = fixed_auth if (fixed_auth and (fixed_host or h == src_host)) else None
+                _pbase = _auth or f"https://{h}"
+                if options_only(ep):
+                    # The name says it changes something (cancel, delete, ...): never GET, only ask OPTIONS.
+                    if h in _opt_hosts or len(_opt_hosts) < _OPT_HOST_CAP:
+                        _opt_hosts.add(h)
+                        _got_response[0] = True
+                        _ost = _opt_exists(h, "", _probe_path, base_override=_auth, auth_counts=True)
+                        if _ost:
+                            with lock:
+                                live.append((_probe_path, _pbase.split("://", 1)[1], _ost, interesting, src_url))
+                            return
+                    continue
+                bl = _baseline(h, prefix, base_override=_auth)
                 if bl is None:
                     continue
 
-                sig = _probe_sig(f"https://{h}{_probe_path}", allow_host=datastore._host_in_scope)
+                sig = _probe_sig(f"{_pbase}{_probe_path}", allow_host=datastore._host_in_scope)
                 if sig is not None:
                     _got_response[0] = True
                 if sig and sig.get("status") == 429:
@@ -1425,13 +1523,13 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 if sig and sig.get("status") == 400 and _ep_malformed:
                     continue
 
-                _ha = _root_anchor(h) if (sig and sig.get("is_html")
+                _ha = _root_anchor(_pbase) if (sig and sig.get("is_html")
                                           and 200 <= (sig.get("status") or 0) < 300) else None
                 if _is_live_ep(sig, bl, home_anchor=_ha):
 
                     full_ep = _probe_path
 
-                    _cst, _chp = _canon_target(sig, h, full_ep)
+                    _cst, _chp = _canon_target(sig, _pbase.split("://", 1)[1], full_ep)
                     _canon_h = _chp.split("/", 1)[0] or h
                     _canon_ep = ("/" + _chp.split("/", 1)[1]) if "/" in _chp else "/"
                     with lock:
@@ -1445,14 +1543,20 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                         and (h in _opt_hosts or len(_opt_hosts) < _OPT_HOST_CAP)):
                     _opt_done.add((h, prefix))
                     _opt_hosts.add(h)
-                    _ost = _opt_exists(h, "", _probe_path)
+                    _ost = _opt_exists(h, "", _probe_path, base_override=_auth)
                     if _ost:
                         full_ep = _probe_path
                         with lock:
-                            live.append((full_ep, h, _ost, interesting, src_url))
+                            live.append((full_ep, _pbase.split("://", 1)[1], _ost, interesting, src_url))
                             _cb["bsl"] = 0
                             _cb["adelay"] = max(_base_delay, _cb["adelay"] * 0.5)
                         return
+                if (FILL_ID in ep and not prefix and (fixed_host or h == src_host) and sig
+                        and sig.get("status") == 404 and not sig.get("blocked")
+                        and _routed_404(f"{_pbase}{_probe_path}")):
+                    with lock:
+                        unverified.append((t("[muhtemelen var] ", "[probably exists] ") + templates.get(ep, ep), src_url or ""))
+                    return
         with lock:
 
             if _was_blocked[0]:
@@ -1471,14 +1575,16 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
                 _bhost = fixed_host or (tried[0] if tried else (src_host or ""))
                 blocked.append((ep, _bhost, src_url or ""))
+            elif FILL_ID in ep:     # a 404 may only mean "no such ID"
+                unverified.append((templates.get(ep, ep), src_url or ""))
             else:
                 dead.append(ep)
 
     workers = max(1, threads) if delay > 0 else max(4, threads)
     with ThreadPoolExecutor(max_workers=workers) as pool:
 
-        _futs = {pool.submit(_verify, e, s, i, su, fh): (e, (fh or s or ""), su or "")
-                 for e, s, i, su, fh in eps}
+        _futs = {pool.submit(_verify, e, s, i, su, fh, auth): (e, (fh or s or ""), su or "")
+                 for e, s, i, su, fh, auth in eps}
         for _f in as_completed(_futs):
             try:
                 _f.result()
@@ -1501,6 +1607,9 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         try:
             with open(_os.path.join(raw_dir, "_js_endpoints_dead.txt"), "w", encoding="utf-8") as f:
                 f.write("\n".join(sorted(dead)) + "\n")
+            if unverified:
+                with open(_os.path.join(raw_dir, "_js_endpoints_unverified.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(sorted({f"{_san(_e)}  <= {_san(_u)}" for _e, _u in unverified})) + "\n")
             if blocked:
                 with open(_os.path.join(raw_dir, "_js_endpoints_blocked.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(sorted(f"{_e}  <= {_h}" for _e, _h, _ in blocked)) + "\n")
@@ -1508,7 +1617,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             pass
 
     return {"live": len(live), "dead": len(dead), "blocked": len(blocked),
-            "rate_limited": rl_count[0], "circuit_broken": _cb_skipped[0]}
+            "rate_limited": rl_count[0], "circuit_broken": _cb_skipped[0],
+            "unverified": len(set(unverified)), "over_limit": len(_over)}
 
 def _host_of(url):
     try:

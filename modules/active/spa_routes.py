@@ -10,10 +10,18 @@ _ROUTER_CONTEXT = re.compile(
     re.I)
 
 _RK = (r"name|component|components|children|redirect|element|Component|loadComponent|"
-       r"loadChildren|lazy|meta|beforeEnter|alias|props|caseSensitive|pathMatch|index")
+       r"loadChildren|lazy|meta|beforeEnter|alias|props|caseSensitive|pathMatch|index|"
+       r"exact|strict|sensitive|loader|errorElement|ErrorBoundary|HydrateFallback|beforeLoad|canActivate|canActivateChild|"
+       r"canDeactivate|canLoad|canMatch|outlet|providers|runGuardsAndResolvers|render")
+
+# Also used by non-router objects, so the path itself has to look like one.
+_RK_WEAK = r"data|resolve|id|title|action|handle|key"
 
 _ROUTE_DEF = re.compile(
     r"""(?<![\w$.])path\s*:\s*['"`]([^'"`]{0,80})['"`]\s*,\s*(?:""" + _RK + r""")\s*:""")
+
+_ROUTE_DEF_WEAK = re.compile(
+    r"""(?<![\w$.])path\s*:\s*['"`]([^'"`]{0,80}/[^'"`]{0,80})['"`]\s*,\s*(?:""" + _RK_WEAK + r""")\s*:""")
 
 _ROUTE_JSX = re.compile(
     r"""(?<![\w$.])path\s*=\s*['"`]([^'"`]{0,80})['"`][^>]{0,120}?(?:element|component|Component|lazy)\s*=""")
@@ -83,7 +91,7 @@ def extract_spa_routes(blob, src_js=""):
         return []
     fw = _framework(blob)
     out, seen = [], set()
-    for rx in (_ROUTE_DEF, _ROUTE_JSX, _ROUTE_DEF_PRE, _ROUTE_TANSTACK):
+    for rx in (_ROUTE_DEF, _ROUTE_DEF_WEAK, _ROUTE_JSX, _ROUTE_DEF_PRE, _ROUTE_TANSTACK):
         for m in rx.finditer(blob):
             c = _clean_route(m.group(1))
             if c and c not in seen:

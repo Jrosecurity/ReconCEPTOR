@@ -244,7 +244,7 @@ def _js_prefix_paths(datastore, cap=30):
         except Exception:
             continue
         ep = ep.split("?")[0].split("#")[0]
-        if "{}" in ep or not ep.startswith("/"):
+        if "{}" in ep or "/999999999" in ep or not ep.startswith("/"):
             continue
         d = ep.rsplit("/", 1)[0]
         if d and len(d) > 1 and d.count("/") <= 4:

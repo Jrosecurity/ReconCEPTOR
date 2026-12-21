@@ -18,8 +18,15 @@ def _is_meta_ssrf_host(h):
     except ValueError:
         return False
 
-_CACHE_BUSTER_PARAMS = {"ver", "v", "version", "_", "t", "ts", "time", "timestamp", "cache",
-                        "rev", "r", "hash", "h", "cb", "nocache", "d", "rand", "random", "buildid"}
+_BUSTER_NAMES = {"ver", "v", "version", "_", "ts", "timestamp", "cache", "rev", "hash", "cb",
+                 "nocache", "rand", "random", "buildid"}
+# These also select content (load.js?d=checkout), so the value has to look like a version/hash.
+_BUSTER_MAYBE = {"t", "time", "r", "h", "d"}
+_BUSTER_VALUE = re.compile(r"^(?:\d{8,}|\d+(?:\.\d+)+|(?=[0-9a-f]*\d)[0-9a-f]{6,})$", re.I)
+
+def is_cache_buster(name, value):
+    n = name.lower()
+    return n in _BUSTER_NAMES or (n in _BUSTER_MAYBE and (not value or bool(_BUSTER_VALUE.match(value))))
 
 _JS_EXT_RE = re.compile(r"\.(?:[mc]?js|jsx|ts|tsx)(?:$|[?#])", re.I)
 
@@ -42,7 +49,7 @@ def _canon(u):
         if base and _JS_HASH_RE.search(base):
             return "\x00xhost\x00" + base
         q = [(k, v) for k, v in parse_qsl(s.query, keep_blank_values=True)
-             if k.lower() not in _CACHE_BUSTER_PARAMS]
+             if not is_cache_buster(k, v)]
 
         _p = re.sub(r"/{2,}", "/", s.path) if s.path else s.path
         if _p and _p != "/":

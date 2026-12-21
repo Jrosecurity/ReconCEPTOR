@@ -260,7 +260,7 @@ class XToolRunner:
         safe = [t for t in tool_names if t in ALLOWED_XTOOLS]
         self.progress.set_total(len(tool_names))
         for r in [t for t in tool_names if t not in ALLOWED_XTOOLS]:
-            self.progress.finish(f"xtool:{r}", "skipped", t("İzin verilmeyen tool","Tool not allowed"))
+            self.progress.finish(f"xtool:{r}", "skipped", _t("İzin verilmeyen tool","Tool not allowed"))
         for t in safe:
             if t in WARN_TOOLS:
                 self.progress.warn(f"{t}: {_t(*WARN_TOOLS[t])}")
@@ -1462,6 +1462,12 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
     except Exception:
         pass
 
+    if len(js_urls) > _JSLUICE_MAX_TOTAL_JS:
+        try:
+            progress.warn(t(f"jsluice: {len(js_urls)} JS dosyasından yalnız {_JSLUICE_MAX_TOTAL_JS} tanesi taranacak",
+                            f"jsluice: scanning only {_JSLUICE_MAX_TOTAL_JS} of {len(js_urls)} JS files"))
+        except Exception:
+            pass
     js_urls = sorted(js_urls)[:_JSLUICE_MAX_TOTAL_JS]
 
     found_lines = []
@@ -1590,6 +1596,12 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             except Exception:
                 skipped_fp += 1
                 continue
+
+        # jsluice writes EXPR for a value it cannot know; the other modules write {}.
+        url, url_check = (re.sub(r"(?<![A-Za-z])EXPR(?![A-Za-z])", "{}", x) for x in (url, url_check))
+        if not re.search(r"[A-Za-z0-9]", re.sub(r"^https?:", "", url).replace("{}", "")):
+            skipped_fp += 1
+            continue
 
         is_abs = url.startswith(("http://", "https://", "//"))
 

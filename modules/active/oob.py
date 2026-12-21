@@ -190,6 +190,9 @@ def _param_targets(datastore, cap=200):
             if len(targets) >= cap:
                 return targets
 
+    from core.normalizer import http_only_hosts
+    from core.url_constructor import options_only
+    _http_hosts = http_only_hosts(datastore.get_values("meta"))
     for v in datastore.get_values("meta"):
         if not v.startswith("js_live="):
             continue
@@ -197,9 +200,9 @@ def _param_targets(datastore, cap=200):
         if len(parts) < 3:
             continue
         host, ep = parts[0], parts[2]
-        if "?" not in ep or "=" not in ep or not host:
+        if "?" not in ep or "=" not in ep or not host or options_only(ep):
             continue
-        u = f"https://{host}{ep if ep.startswith('/') else '/' + ep}"
+        u = f"{'http' if host in _http_hosts else 'https'}://{host}{ep if ep.startswith('/') else '/' + ep}"
         try:
             pr = urlparse(u)
         except Exception:

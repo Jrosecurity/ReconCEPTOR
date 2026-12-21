@@ -1,0 +1,208 @@
+"""Finds the JavaScript files a page or a script refers to (no network access here).
+
+Shared by the HTML and the JS stage, so both understand the same things: escaped slashes, <base>,
+preload links, RequireJS, module federation, file names built from variables, and build manifests.
+"""
+import html as _html
+import json
+import re
+from urllib.parse import urljoin, urlsplit
+
+from core.url_constructor import is_junk_ref, resolve_js_ref
+
+_CH = r"[A-Za-z0-9_\-./@%\[\]~+,()!]"
+_REF = re.compile(r"""(?<=['"`])(?![,+()!~]|\[\w+\]/)(""" + _CH + r"""+?\.[mc]?js(?:\?[A-Za-z0-9=._\-&%+]*)?)(?=['"`])""")
+_REF_ABS = re.compile(r"""(?<=['"`])(?:[\w$\-]{1,60}@)?(https?://[A-Za-z0-9_\-.@]+(?::\d+)?/""" + _CH
+                      + r"""*?\.[mc]?js(?:\?[A-Za-z0-9=._\-&%+]*)?)(?=['"`])""")
+_TOOL_CFG = re.compile(r"(?:^|/)(?:next|webpack|vite|babel|postcss|tailwind|jest|rollup)\.config\.[cm]?js$")   # build machine only
+_LAZY_KEY = re.compile(r"""['"]\s*:\s*(?:\(\s*\)\s*=>|async\b|function\b)""")
+_JS_END = re.compile(r"\.[mc]?js(?:\?[^#]*)?$", re.I)
+_ESC_SLASH = re.compile(r"\\{1,8}(?:u002[fF]|x2[fF]|/)")
+_ESC_QUOTE = re.compile(r"""\\{1,8}(["'])""")
+_TAG = re.compile(r"<(script|link|base)\b([^>]{0,4000})>", re.I)
+_ATTR = re.compile(r"""([\w:\-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>`]+))""")
+_BAD_URL = re.compile(r"""[\s\x00-\x20"'`<>{}\\]|^[+#]|^$""")
+_NEXT_ROOT = re.compile(r"""["'(=]((?:https?://[^"'\s/]+)?(?:/[\w\-.~]+)*/_next/)static/""")
+
+_RJS_CONFIG = re.compile(r"\b(?:require(?:js)?\s*\.\s*config\s*\(|(?:var|window\.)\s*require(?:js)?\s*=\s*\{)")
+_RJS_BASE = re.compile(r"""\bbaseUrl["']?\s*:\s*["']([^"']{0,200})["']""")
+_RJS_PATHS = re.compile(r"""\bpaths["']?\s*:\s*\{([^{}]{1,20000})\}""")
+_RJS_ITEM = re.compile(r"""(?:["'][^"']{1,80}["']|[\w$]+)\s*:\s*\[?\s*["']([^"']{1,200})["']""")
+_AMD_DEPS = re.compile(r"\b(?:define|require(?:js)?)\s*\(\s*\[([^\]]{1,4000})\]")
+_STR = re.compile(r"""["']([^"'\s]{1,200})["']""")
+
+
+def decode(text):
+    """Text with \\/ \\u002F \\x2F and escaped quotes resolved; only for searching file names."""
+    if "\\" not in text:
+        return text
+    return _ESC_QUOTE.sub(r"\1", _ESC_SLASH.sub("/", text).replace("\\u0026", "&"))
+
+
+def _attrs(raw):
+    return {m.group(1).lower(): _html.unescape(next((g for g in m.groups()[1:] if g is not None), "")).strip()
+            for m in _ATTR.finditer(raw)}
+
+
+def _join(base, ref):
+    try:
+        u = urljoin(base, ref)
+        return u if u.startswith(("http://", "https://")) and urlsplit(u).hostname else ""
+    except ValueError:
+        return ""
+
+
+def _with_ext(ref):
+    return ref if _JS_END.search(ref) else ref + ".js"
+
+
+def _tag_refs(text, base, raw=None):
+    """(base, urls) from script/link/base tags. The URL needs no .js ending: the tag says it is a script."""
+    out, base_seen = set(), False
+    for m in _TAG.finditer(text):
+        tag, a = m.group(1).lower(), _attrs(m.group(2))
+        if tag == "base":
+            if not _BAD_URL.search(a.get("href", "")) and not base_seen:
+                base, base_seen = _join(base, a["href"]) or base, True
+            continue
+        if tag == "link":
+            rel = a.get("rel", "").lower().split()
+            ref = a.get("href", "") if "modulepreload" in rel or a.get("as", "").lower() == "script" else ""
+            refs = [ref]
+        else:
+            main = a.get("data-main", "")
+            refs = [a.get("src", ""), _with_ext(main) if main else ""]
+        for ref in refs:
+            if not _BAD_URL.search(ref) and not re.match(r"(?!https?:)[a-z][\w+.\-]*:", ref, re.I):
+                out.add(_join(base, ref))
+                if raw is not None:
+                    raw.add(ref)
+    out.discard("")
+    return base, out
+
+
+def refs_in_html(text, page, domain, ds=None):
+    """(base URL, Next.js root or "", script URLs from tags, .js URLs named anywhere else in the page)."""
+    text = decode(text)
+    if "srcdoc" in text:
+        text += _html.unescape(text)
+    in_tags = set()
+    base, tags = _tag_refs(text, page, in_tags)
+    m = _NEXT_ROOT.search(text)
+    root = _join(page, m.group(1) if m else "/_next/") if m or "__next_f" in text or "__NEXT_DATA__" in text else ""
+    named = {_place(ref, base, root, domain, "", ds) for ref in _named(text) - in_tags} - {""}
+    return base, root, tags, named
+
+
+def _place(ref, src, next_root, domain, public_path, ds):
+    # Next.js names chunks relative to its own directory, not to the page.
+    if next_root and ref.startswith("static/"):
+        return _join(next_root, ref)
+    return resolve_js_ref(ref, src, domain, public_path=public_path, ds=ds) or ""
+
+
+def _named(text):
+    # ".min.js" or "/x/.js" is the end of a name whose start is unknown.
+    # {"./page.js": () => import(...)}: the key is the name in the source tree, not a file on the server.
+    out = {r for r in (m.group(1).rstrip("?") for m in _REF.finditer(text)
+                       if not (m.group(1)[0] == "." and _LAZY_KEY.match(text, m.end())))
+           if not r.split("?", 1)[0].rsplit("/", 1)[-1].startswith(".") and not _TOOL_CFG.search(r)}
+    out.update(m.group(1).rstrip("?") for m in _REF_ABS.finditer(text))
+    return out
+
+
+def refs_in_js(content, src, domain, public_path="", ds=None, built=(), next_root=""):
+    """Script URLs named in a JS file. `built`: strings the evaluator could put together."""
+    text = decode(content)
+    refs = _named(text)
+    whole = {s for s in built if _JS_END.search(s) and not _BAD_URL.search(s) and not is_junk_ref(s) and not _TOOL_CFG.search(s)
+             and not s.rsplit("/", 1)[-1].startswith(".")}
+    # base + "/pay.js": with the full path known, the tail alone would be a request to a wrong address.
+    for s in whole:
+        for i in range(1, len(s)):
+            tail = s[i:]
+            if tail in refs and tail not in whole and _only_appended(text, tail):
+                refs.discard(tail)
+    refs |= whole
+    out = {_place(r, src, next_root, domain, public_path, ds) for r in refs}
+    if "<script" in text:
+        out |= _tag_refs(text, src)[1]
+    out |= _amd_refs(text, src)
+    out.discard("")
+    return out
+
+
+def _only_appended(text, tail):
+    i, seen = text.find(tail), 0
+    while i > 0 and seen < 20:
+        j = i - 2
+        while j >= 0 and text[j] in " \t\r\n":
+            j -= 1
+        concat = j >= 0 and text[j] in ",(" and ".concat(" in text[max(0, j - 80):j + 1].rsplit(";", 1)[-1]
+        if text[i - 1] != "}" and (j < 0 or text[j] != "+") and not concat:
+            return False
+        i, seen = text.find(tail, i + 1), seen + 1
+    return True
+
+
+def _amd_refs(text, src):
+    out = set()
+    if "define" not in text and "require" not in text:
+        return out
+    for m in _AMD_DEPS.finditer(text):
+        for d in _STR.findall(m.group(1)):
+            if d.startswith(("./", "../")) and "!" not in d and not _BAD_URL.search(d):
+                out.add(_join(src, _with_ext(d)))
+    if _RJS_CONFIG.search(text):
+        b = _RJS_BASE.search(text)
+        base = _join(_join(src, "/"), b.group(1).rstrip("/") + "/") if b else _join(src, "./")
+        for p in list(_RJS_PATHS.finditer(text))[:10]:
+            for v in _RJS_ITEM.findall(p.group(1))[:300]:
+                if not v.startswith("empty:") and "!" not in v and not _BAD_URL.search(v):
+                    out.add(_join(base, _with_ext(v)))
+    return out
+
+
+# ---------------------------------------------------------------- build manifests
+_CRA = re.compile(r"^(.*/)static/js/[^/]+\.js$")
+_VITE = re.compile(r"^(.*/)assets/[^/]+-[\w\-]{8}\.js$")
+_NG = re.compile(r"^(.*/)(?:main|runtime|polyfills)[.\-][0-9A-Za-z]{8,20}\.js$")
+_BUILD = re.compile(r"^(.*/build/)(?:[^/]+/)*[^/]+\.js$")
+
+
+def manifest_urls(js_urls):
+    """Manifests that belong to the build tool these file names come from (nothing without evidence)."""
+    out = []
+    for u in sorted(js_urls):
+        u = u.split("?", 1)[0]
+        for rx, names in ((_CRA, ("asset-manifest.json",)), (_VITE, (".vite/manifest.json", "manifest.json")),
+                          (_NG, ("ngsw.json",)), (_BUILD, ("manifest.json",))):
+            m = rx.match(u)
+            if m and "/_next/" not in u:
+                out.extend(m.group(1) + n for n in names)
+    return list(dict.fromkeys(out))
+
+
+def refs_in_manifest(text, url):
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    base = url.replace("/.vite/manifest.json", "/manifest.json")
+    vite = [v["file"] for v in data.values() if isinstance(v, dict) and isinstance(v.get("file"), str)]
+    found = vite
+    if not vite:
+        found, todo = [], [data]
+        while todo and len(found) < 5000:
+            x = todo.pop()
+            if isinstance(x, str):
+                found.append(x)
+            elif isinstance(x, dict):
+                todo.extend(x.values())
+                if x is data.get("hashTable"):
+                    found.extend(x)
+            elif isinstance(x, list):
+                todo.extend(x)
+    return {u for u in (_join(base, f) for f in found if _JS_END.search(f) and not _BAD_URL.search(f)) if u}

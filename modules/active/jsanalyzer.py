@@ -2,19 +2,25 @@
 import re
 import base64
 import threading
+import time as _time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
-from core.http_client import get_text, _JS_MAX_BYTES, last_fetch_status
+from core.http_client import get_text, _JS_MAX_BYTES, last_fetch_status, last_fetch_url
+from core.js_eval import JsEval
+from core.js_parse import is_constant_rhs, unescape, loaded_chunk_ids, webpack_chunk_files
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
+from core.logger import log_exception
 from core.normalizer import safe_urlparse, safe_urljoin, safe_host
+from core.js_refs import manifest_urls, refs_in_html, refs_in_js, refs_in_manifest
 from core.url_constructor import (resolve_js_ref, extract_public_path,
                                   is_chunk_dir_junk)
 
 MAX_HTML_PAGES = 100
 MAX_JS_FILES = 250
-MAX_DEPTH = 3
+MAX_DEPTH = 10
+MAX_MANIFESTS = 40
 
 MAX_TOTAL_BYTES = 350_000_000
 SNIPPET = 100
@@ -22,49 +28,50 @@ PER_FILE_CAP = {"logic": 6, "comment": 10, "hidden": 4, "sink": 12, "infra": 8, 
 
 HIGH_SECRETS = [
     ("AWS Access Key",      re.compile(r"\b((?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16})\b")),
-    ("Google API Key",      re.compile(r"\b(AIza[0-9A-Za-z_\-]{35})\b")),
+    ("Google API Key",      re.compile(r"\b(AIza[0-9A-Za-z_\-]{35})(?![A-Za-z0-9_\-])")),
     ("Google OAuth ID",     re.compile(r"\b([0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com)")),
+    ("Google OAuth Secret", re.compile(r"(?<![A-Za-z0-9_\-])(GOCSPX-[A-Za-z0-9_\-]{28})(?![A-Za-z0-9_\-])")),
     ("GitHub Token",        re.compile(r"\b(gh[pousr]_[0-9A-Za-z]{36,255})\b")),
-    ("GitLab Token",        re.compile(r"\b(glpat-[0-9A-Za-z_\-]{20,})\b")),
-    ("Slack Token",         re.compile(r"\b(xox[baprs]-[0-9A-Za-z\-]{10,})\b")),
+    ("GitLab Token",        re.compile(r"\b(glpat-[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])")),
+    ("Slack Token",         re.compile(r"\b(xox[baprs]-[0-9A-Za-z\-]{10,})(?![A-Za-z0-9_\-])")),
     ("Slack Webhook",       re.compile(r"(https://hooks\.slack\.com/services/[A-Za-z0-9/_+]+)")),
     ("Stripe Live Key",     re.compile(r"\b((?:sk|rk)_live_[0-9A-Za-z]{20,})\b")),
     ("Stripe Pub Key",      re.compile(r"\b(pk_live_[0-9A-Za-z]{20,})\b")),
 
     ("Twilio SID",          re.compile(r"\b(AC[0-9a-f]{32})\b")),
-    ("SendGrid Key",        re.compile(r"\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})\b")),
+    ("SendGrid Key",        re.compile(r"\b(SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43})(?![A-Za-z0-9_\-])")),
 
     ("Mailgun Key",         re.compile(r"\b(key-[0-9a-f]{32})\b")),
-    ("Square Token",        re.compile(r"\b(sq0atp-[0-9A-Za-z_\-]{22})\b")),
-    ("Firebase FCM",        re.compile(r"\b(AAAA[A-Za-z0-9_\-]{7}:[A-Za-z0-9_\-]{140})\b")),
+    ("Square Token",        re.compile(r"\b(sq0atp-[0-9A-Za-z_\-]{22})(?![A-Za-z0-9_\-])")),
+    ("Firebase FCM",        re.compile(r"\b(AAAA[A-Za-z0-9_\-]{7}:[A-Za-z0-9_\-]{140})(?![A-Za-z0-9_\-])")),
 
     ("JWT",                 re.compile(r"(?<!pk\.)(?<!sk\.)\b(eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*)(?![A-Za-z0-9_\-])")),
-    ("Private Key",         re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----)")),
+    ("Private Key",         re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)")),
 
-    ("OpenAI Key",          re.compile(r"\b(sk-(?!ant-)(?:(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{30,}|[A-Za-z0-9]{40,}))\b")),
+    ("OpenAI Key",          re.compile(r"\b(sk-(?!ant-)(?:(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{30,}|[A-Za-z0-9]{40,}))(?![A-Za-z0-9_\-])")),
 
-    ("Anthropic Key",       re.compile(r"\b(sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_\-]{20,})\b")),
+    ("Anthropic Key",       re.compile(r"\b(sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_\-]{20,})(?![A-Za-z0-9_\-])")),
     ("npm Token",           re.compile(r"\b(npm_[A-Za-z0-9]{36})\b")),
     ("GitHub Fine PAT",     re.compile(r"\b(github_pat_[0-9A-Za-z_]{22,})\b")),
-    ("Slack App Token",     re.compile(r"\b(xapp-[0-9]-[A-Za-z0-9\-]{10,})\b")),
+    ("Slack App Token",     re.compile(r"\b(xapp-[0-9]-[A-Za-z0-9\-]{10,})(?![A-Za-z0-9_\-])")),
     ("DigitalOcean Token",  re.compile(r"\b(dop_v1_[a-f0-9]{64})\b")),
     ("GCP Service Account", re.compile(r'("type"\s*:\s*"service_account"|"private_key_id"\s*:\s*"[0-9a-f]{16,}")')),
     ("Azure Storage Key",   re.compile(r"(AccountKey=[A-Za-z0-9+/=]{40,})")),
 
-    ("Cloudflare Origin CA", re.compile(r"\b(v1\.0-[0-9a-f]{24,}-[A-Za-z0-9_\-]{80,})\b")),
+    ("Cloudflare Origin CA", re.compile(r"\b(v1\.0-[0-9a-f]{24,}-[A-Za-z0-9_\-]{80,})(?![A-Za-z0-9_\-])")),
 
-    ("Mapbox Secret Token", re.compile(r"\b(sk\.eyJ[0-9A-Za-z_\-]{20,}\.[0-9A-Za-z_\-]{20,})\b")),
+    ("Mapbox Secret Token", re.compile(r"\b(sk\.eyJ[0-9A-Za-z_\-]{20,}\.[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])")),
 
-    ("Mapbox Public Token", re.compile(r"\b(pk\.eyJ[0-9A-Za-z_\-]{20,}\.[0-9A-Za-z_\-]{20,})\b")),
+    ("Mapbox Public Token", re.compile(r"\b(pk\.eyJ[0-9A-Za-z_\-]{20,}\.[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])")),
     ("Shopify Token",       re.compile(r"\b(shp(?:at|ss|pa|ca)_[0-9a-fA-F]{32})\b")),
-    ("Telegram Bot Token",  re.compile(r"\b([0-9]{8,10}:[A-Za-z0-9_\-]{35})\b")),
+    ("Telegram Bot Token",  re.compile(r"\b([0-9]{8,10}:[A-Za-z0-9_\-]{35})(?![A-Za-z0-9_\-])")),
     ("Postman API Key",     re.compile(r"\b(PMAK-[0-9a-f]{24}-[0-9a-f]{34})\b")),
     ("New Relic User Key",  re.compile(r"\b(NRAK-[A-Z0-9]{27})\b")),
     ("New Relic Browser",   re.compile(r"\b(NRJS-[0-9a-f]{19})\b")),
     ("HubSpot Token",       re.compile(r"\b(pat-(?:na|eu)1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")),
     ("Doppler Token",       re.compile(r"\b(dp\.(?:pt|st|ct|sa|scim|audit)\.[A-Za-z0-9]{40,44})\b")),
     ("Linear API Key",      re.compile(r"\b(lin_api_[A-Za-z0-9]{40,})\b")),
-    ("GitLab Token (var)",  re.compile(r"\b(gl(?:rt|dt|cbt|ft|soat|oat|ptt)-[0-9A-Za-z_\-]{20,})\b")),
+    ("GitLab Token (var)",  re.compile(r"\b(gl(?:rt|dt|cbt|ft|soat|oat|ptt)-[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])")),
     ("Stripe Test Key",     re.compile(r"\b((?:sk|rk)_test_[0-9A-Za-z]{20,})\b")),
 
     ("HuggingFace Token",   re.compile(r"\b(hf_[A-Za-z0-9]{30,})\b")),
@@ -78,7 +85,7 @@ HIGH_SECRETS = [
 
     ("Airtable PAT",        re.compile(r"\b(pat[A-Za-z0-9]{14}\.[A-Za-z0-9]{64})\b")),
 
-    ("Figma Token",         re.compile(r"\b(fig(?:d|u|r)_[A-Za-z0-9_\-]{30,})\b")),
+    ("Figma Token",         re.compile(r"\b(fig(?:d|u|r)_[A-Za-z0-9_\-]{30,})(?![A-Za-z0-9_\-])")),
 
     ("Databricks Token",    re.compile(r"\b(dapi[0-9a-f]{32}(?:-[0-9]+)?)\b")),
 
@@ -88,11 +95,21 @@ HIGH_SECRETS = [
     ("Sentry DSN",          re.compile(r"\b(https://[0-9a-f]{32}@(?:[A-Za-z0-9.\-]+\.)?sentry\.io/[0-9]+)\b")),
 ]
 GENERIC_SECRET = re.compile(
-
-    r"""(?i)\b(api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|
-        auth[_-]?token|access[_-]?token|x-api-key|app[_-]?secret|private[_-]?key|
-        password|passwd|aws_secret_access_key)\b['"]?\s*[:=]\s*['"]([^'"\s]{12,160})['"]""",
+    r"""(?i)(?<![\w$\-])([\w$\-]{0,40}?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?key|private[_-]?key|
+        encryption[_-]?key|signing[_-]?key|client[_-]?secret|app[_-]?secret|auth[_-]?token|access[_-]?token|
+        password|passwd|secret|token))
+        ['"]?\s*[:=]\s*(?:"([^"\s]{12,160})"|'([^'\s]{12,160})'|`([^`\s$]{12,160})`)""",
     re.VERBOSE)
+# Names the original pattern already trusted; everything else must also look random.
+_STRONG_SECRET_NAME = re.compile(
+    r"(?i)^(?:x-)?(?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|"
+    r"app[_-]?secret|private[_-]?key|password|passwd|aws_secret_access_key)$")
+_NOT_SECRET_NAME = re.compile(r"(?i)(?:csrf|xsrf|next|page|sync|cancel|continuation|design|syntax|css|theme)[_-]?token$")
+_PASSWORD_NAME = re.compile(r"(?i)[_-](?:password|passwd)$|[a-z]Password$")
+_UI_PASSWORD_NAME = re.compile(
+    r"(?i)(?:has|show|hide|toggle|reset|forgot|forgotten|lost|confirm|repeat|new|old|current|change|changed|update|set|is|no|"
+    r"invalid|wrong|weak|verify|enter|your|missing|required|expired|with|login|input|field|label)[_-]?(?:password|passwd)$")
+_CSS_MODULE_VALUE = re.compile(r"^[A-Za-z_][\w-]*__[A-Za-z0-9+_-]{5,10}$")
 
 _CONN_STRING = re.compile(
     r"\b((?:"
@@ -140,16 +157,35 @@ def _is_example_secret(val: str) -> bool:
         return True
     return False
 
-def _looks_secret(val: str) -> bool:
+_HARD_PLACEHOLDER = re.compile(r"(?i)^(xxx+|<.*>|\{\{.*\}\}|\$\{)")
+
+def _is_placeholder_value(val):
+    if _HARD_PLACEHOLDER.search(val):
+        return True
+    # "your_api_key", "my-secret-token", "test1234": words, digits only at the end.
+    # "myS3cr3tPassw0rd", "testAdm1n#24xx": digits inside a word -> a real value.
+    return bool(_PLACEHOLDER.search(val)) and not re.search(r"[A-Za-z]\d+[A-Za-z]", val)
+
+def _is_words(val):
+    if re.search(r"(?i)[bcdfghjklmnpqrstvwxz]{6}", val):      # no human word looks like that
+        return False
+    parts = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", val)
+    return not parts or len(parts) * 4 <= len(val)
+
+def _entropy(val):
+    from math import log2
+    return -sum(c / len(val) * log2(c / len(val)) for c in (val.count(x) for x in set(val)))
+
+def _looks_secret(val: str, name: str = "") -> bool:
     if not val:
         return False
-    if _PLACEHOLDER.search(val):
+    if _is_placeholder_value(val):
         return False
     if _PLACEHOLDER_ANY.search(val):
         return False
     if val.lower() in _KNOWN_EXAMPLE_SECRETS:
         return False
-    if _PUBLIC_KEY_VALUE_RE.match(val):
+    if _PUBLIC_KEY_VALUE_RE.match(val) or _CSS_MODULE_VALUE.match(val):
         return False
     if len(set(val)) < 5:
         return False
@@ -165,32 +201,44 @@ def _looks_secret(val: str) -> bool:
         return False
     has_alpha = any(c.isalpha() for c in val)
     has_digit = any(c.isdigit() for c in val)
-    return (has_alpha and has_digit) or len(val) >= 24
+    if name and not _STRONG_SECRET_NAME.match(name) and not (
+            _PASSWORD_NAME.search(name) and not _UI_PASSWORD_NAME.search(name)):
+        if _NOT_SECRET_NAME.search(name) or re.search(r"\\u[0-9a-fA-F]{4}", val):
+            return False
+        if _is_words(re.sub(r"\d+$", "", val)):
+            return False
+        return (has_alpha and has_digit and _entropy(val) >= 3.0) or (len(val) >= 24 and _entropy(val) >= 4.0)
+    # "confirmNewPassword1", "access_token_cookie1": a field name, not a value
+    if re.fullmatch(r"(?i)[a-z_\-]*(?:password|passwd|token|secret|cookie)[a-z_\-]*\d{1,2}", val):
+        return False
+    if has_alpha and has_digit:
+        return True
+    return len(val) >= 24 and not _is_words(val)
 
 ENDPOINT_PATTERNS = [
-    re.compile(r"""(?:fetch|axios|\.(?:get|post|put|delete|patch|request|ajax))\s*\(\s*['"`]([^'"`]{2,200})['"`]""", re.I),
+    re.compile(r"""(?:fetch|axios|\.(?:get|post|put|delete|patch|request|ajax))\s*\(\s*['"`]([^'"`]{2,400})['"`]""", re.I),
 
-    re.compile(r"""\.open\s*\(\s*['"`](?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)['"`]\s*,\s*['"`]([^'"`]{2,200})['"`]""", re.I),
+    re.compile(r"""\.open\s*\(\s*['"`](?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)['"`]\s*,\s*['"`]([^'"`]{2,400})['"`]""", re.I),
 
-    re.compile(r"""\b(?:url|uri|endpoint|baseURL|path|action|href)\s*[:=]\s*['"`]([^'"`]{2,200})['"`]""", re.I),
+    re.compile(r"""\b(?:url|uri|endpoint|baseURL|path|action|href)\s*[:=]\s*['"`]([^'"`]{2,400})['"`]""", re.I),
 
     re.compile(r"""['"`]((?:https?|wss?)://[^'"`\s]{4,200})['"`]"""),
 
     re.compile(r"""['"`](//[a-z0-9][a-z0-9.\-]{2,63}\.[a-z]{2,10}/[^'"`\s]{0,200})['"`]""", re.I),
 
-    re.compile(r"""['"`]((?:\\?/)[\w\-./%~@$+,\\]{2,150}(?:\?[^'"`]{0,100})?)['"`]"""),
+    re.compile(r"""['"`]((?:\\?/)[\w\-./%~@$+,;=\\]{2,400}(?:\?[^'"`]{0,100})?)['"`]"""),
 
     re.compile(r"""['"`](/[A-Za-z0-9_\-./%~]*(?::[A-Za-z_]\w*|\[[.\w\-]{1,40}\]|\{[.\w\-]{1,40}\})[A-Za-z0-9_\-./%~:\[\]{}]{0,100})['"`]"""),
 ]
 _ENDPOINT_JUNK = re.compile(
     r"(?i)(\.(css|scss|less|png|jpe?g|gif|svg|webp|avif|bmp|ico|tiff?|"
     r"woff2?|ttf|eot|otf|map|mjs|cjs|js|"
-    r"mp4|webm|wav|mp3|m4a|aac|ogg|oga|flac|mov|avi|mkv|opus|3gp|wmv|flv|"
-    r"pdf|zip|gz|tar|rar)(\?|#|$)|"
+    r"mp4|webm|wav|mp3|m4a|aac|ogg|oga|flac|mov|avi|mkv|opus|3gp|wmv|flv)(\?|#|$)|"
+    r"^(?!.*(?:/api/|/rest/|/v\d+/|/exports?/|/reports?/|/downloads?/|/backups?/)).*\.(pdf|zip|gz|tar|rar)(\?|#|$)|"
 
     r"(?:^|/)(?:manifest|asset-manifest|ngsw|browserconfig|tsconfig|package(?:-lock)?|composer|bower|"
     r"webmanifest)\.json(\?|#|$)|"
-    r"/(?:locales?|i18n|lang|langs|translations?|messages)/[^/]*\.json(\?|#|$)|"
+    r"^(?!.*/api/).*/(?:locales?|i18n|lang|langs|translations?|messages)/[^/]*\.json(\?|#|$)|"
     r"^/+$|;\s*charset=|^\d+$|node_modules|\$\{)")
 
 _KNOWN_MIME_SUB = frozenset({
@@ -251,6 +299,27 @@ _WAF_INFRA_REDACT_FP = re.compile(
     r"(?:^|/)(?i:_incapsula_resource)\b"
     r"|\[(?:Filtered|FILTERED|Redacted|REDACTED)\]"
 )
+
+_LOOKUP_RECV = re.compile(
+    r"(?i)(?:^|[^\w$])(?:[\w$]*(?:map|cache|headers?|params|query|i18n|intl|locales?|translations?|storage|"
+    r"cookies?|formdata|dict|lookup)|_|lodash)(?:\([^()]{0,40}\))?\s*$")
+_LOCALE_KEY = re.compile(r"^[a-z]{2}/[A-Z]{2}$")
+_ANY_MIME = re.compile(r"^(?:application|text|image|audio|video|multipart|font|model|message)/[\w.+\-]+(?:;.*)?$", re.I)
+_REGEX_TAIL = re.compile(r"^/[dgimsuvy]{1,7}(?:[,;)\].].*)?$")
+_NO_HOST = re.compile(r"^(?:https?|wss?)://(?:\{\}|\$\{[^{}]*\})/?$")
+
+def _is_lookup_call(blob, pos, arg):
+    """map.get("a/b"), headers.get("text/x"): a dictionary lookup, not a request."""
+    if _LOCALE_KEY.match(arg) or _ANY_MIME.match(arg):
+        return True
+    if re.match(r"(?i)(?:api|rest|v\d+|graphql|internal|admin|auth|oauth2?)/", arg):
+        return False
+    return blob[pos:pos + 1] == "." and bool(_LOOKUP_RECV.search(blob[max(0, pos - 80):pos]))
+
+def _is_continuation(blob, q):
+    """Is the literal whose opening quote is at q glued to something on its left?"""
+    left = blob[max(0, q - 160):q].rstrip()
+    return left.endswith(("+", "+=")) or bool(re.search(r"\.concat\((?:[^()]*,)?$", left))
 
 def _looks_like_pdf_or_js_junk(ep):
     if not ep:
@@ -313,85 +382,6 @@ _AXIOS_CREATE_BIND = re.compile(
 _AXIOS_METHOD_TPL = (r"""(?<![A-Za-z0-9_$]){name}\.(?:get|post|put|delete|patch|head|options|request|ajax)"""
                      r"""\s*\(\s*['"`]([^'"`]{{1,200}})['"`]""")
 
-_LITERAL_VAR = re.compile(r"""(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:(['"])((?:(?!\2).){1,120})\2|`([^`${}\n]{1,120})`)""")
-
-_LITERAL_VAR_CONT = re.compile(r""",\s*([A-Za-z_$][\w$]*)\s*=\s*(?:(['"])((?:(?!\2).){1,120})\2|`([^`${}\n]{1,120})`)""")
-_ATOM = r"""(?:'[^']{0,300}'|"[^"]{0,300}"|`[^`]{0,300}`|[A-Za-z_$][\w$]{0,60}(?:\s*\.\s*[A-Za-z_$][\w$]{0,60}|\s*\([^()]{0,120}\)|\s*\[[^\[\]]{0,60}\])*)"""
-_CONCAT_CHAIN = re.compile(_ATOM + r"(?:\s*\+\s*" + _ATOM + r")+")
-_STR_ATOM = re.compile(r"""^(['"])((?:(?!\1).)*)\1$|^`((?:[^`\\]|\\.)*)`$""", re.S)
-
-def _collect_literal_vars(blob):
-    t = {}
-    _ambiguous = set()
-
-    def _put(name, val):
-
-        if name in _ambiguous:
-            return
-        if name in t:
-            if t[name] != val:
-                _ambiguous.add(name)
-                del t[name]
-            return
-        t[name] = val
-
-    for m in _LITERAL_VAR.finditer(blob):
-
-        val = m.group(3) if m.group(3) is not None else m.group(4)
-        if val and len(val) <= 80 and "\n" not in val:
-            _put(m.group(1), val)
-
-        tail_start = m.end()
-        tail_end = tail_start
-        n = len(blob)
-        while tail_end < n and blob[tail_end] not in ";\n":
-            tail_end += 1
-            if tail_end - tail_start > 500:
-                break
-        tail = blob[tail_start:tail_end]
-        for cm in _LITERAL_VAR_CONT.finditer(tail):
-            cval = cm.group(3) if cm.group(3) is not None else cm.group(4)
-            if cval and len(cval) <= 80 and "\n" not in cval:
-                _put(cm.group(1), cval)
-    return t
-
-def _split_concat_atoms(chain):
-    atoms, buf, i, n = [], [], 0, len(chain)
-    depth = 0
-    quote = None
-    while i < n:
-        c = chain[i]
-        if quote:
-            buf.append(c)
-            if c == "\\" and i + 1 < n:
-                buf.append(chain[i + 1]); i += 2; continue
-            if c == quote:
-                quote = None
-            i += 1; continue
-        if c in "'\"`":
-            quote = c; buf.append(c); i += 1; continue
-        if c in "([":
-            depth += 1; buf.append(c); i += 1; continue
-        if c in ")]":
-            depth = max(0, depth - 1); buf.append(c); i += 1; continue
-        if c == "+" and depth == 0:
-            atoms.append("".join(buf).strip()); buf = []; i += 1; continue
-        buf.append(c); i += 1
-    if buf:
-        atoms.append("".join(buf).strip())
-    return [a for a in atoms if a]
-
-def _resolve_atom(atom, vars):
-    sm = _STR_ATOM.match(atom)
-    if sm:
-        val = sm.group(2) if sm.group(2) is not None else (sm.group(3) or "")
-        val = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", val)
-        return val, True
-    base = re.match(r"^([A-Za-z_$][\w$]*)$", atom)
-    if base and base.group(1) in vars:
-        return vars[base.group(1)], True
-    return "{}", False
-
 def _axios_reconstruct(blob):
     bindings = {}
     for m in _AXIOS_CREATE_BIND.finditer(blob):
@@ -442,68 +432,35 @@ def _axios_reconstruct(blob):
             out.append(combined)
     return out
 
-def _reconstruct_dynamic(blob, vars):
+def _js_model(blob):
+    try:
+        return JsEval(blob)
+    except Exception:
+        log_exception("js_eval: file could not be modelled, regex analysis continues")
+        return JsEval("")
+
+def _built_strings(js):
+    """An error in the evaluator must not cost the whole file: the regex results are still reported."""
+    try:
+        return js.strings()
+    except Exception:
+        log_exception("js_eval: strings() failed, regex analysis continues")
+        return []
+
+def _wait_all(futures):
+    for f in as_completed(futures):
+        try:
+            f.result()
+        except Exception:
+            log_exception("jsanalyzer: a file could not be analysed")
+
+def _reconstruct_dynamic(blob, js=None):
+    """URLs built from variables, templates, concat/join, object tables and wrapper calls."""
     out, seen = [], set()
-
-    for _tm in re.finditer(r"`([^`]{1,500})`", blob):
-        _tmpl = _tm.group(1)
-        if "${" not in _tmpl:
-            continue
-        for _pc in re.split(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", _tmpl):
-            _mm = re.match(r"/[A-Za-z][A-Za-z0-9_./\-]{2,120}", _pc)
-            if not _mm:
-                continue
-            _cand = _mm.group(0).rstrip("/.")
-            if _cand.count("/") < 2:
-                continue
-            if _cand not in seen:
-                seen.add(_cand)
-                out.append(_cand)
-        if len(out) >= 200:
-            break
-
-    def _concat_to_plus(mm):
-        base = mm.group(1)
-        args = re.findall(r"\.concat\(\s*([^()]{0,120}?)\s*\)", mm.group(0))
-        return base + "".join("+" + a for a in args if a.strip())
-    blob = re.sub(r"""(['"][^'"]{0,200}['"])((?:\s*\.\s*concat\([^()]{0,120}\)){1,8})""",
-                  _concat_to_plus, blob)
-
-    def _template_to_plus(mm):
-        tmpl = mm.group(1)
-        parts = re.split(r"\$\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", tmpl)
-
-        pieces = []
-        for i, p in enumerate(parts):
-            if i % 2 == 0:
-                if p:
-                    pieces.append('"' + p.replace('"', '\\"') + '"')
-            else:
-                p_stripped = p.strip()
-                if p_stripped:
-                    pieces.append(p_stripped)
-        if len(pieces) < 2:
-            return mm.group(0)
-        return "+".join(pieces)
-    blob = re.sub(r"`([^`]{1,500}?)`", _template_to_plus, blob)
-    for m in _CONCAT_CHAIN.finditer(blob):
-        chain = m.group(0)
-        if len(chain) > 600:
-            continue
-        atoms = _split_concat_atoms(chain)
-        if len(atoms) < 2:
-            continue
-        parts, has_str_slash, had_literal = [], False, False
-        for a in atoms:
-            txt, is_lit = _resolve_atom(a, vars)
-            parts.append(txt)
-            if is_lit:
-                had_literal = True
-                if "/" in txt:
-                    has_str_slash = True
-        if not (had_literal and has_str_slash):
-            continue
-        ep = "".join(parts)
+    for _pos, ep, is_request in _built_strings(js or _js_model(blob)):
+        ep = re.sub(r"^(?:https?|wss?)://\{\}(?=/[^/{])", "", ep)      # unknown host: keep the path
+        if is_request and _RELATIVE_EP.match(ep.replace("{}", "0")):       # fetch("users/list") through a wrapper
+            ep = "/" + ep
         ep = re.sub(r"(?:\{\})+", "{}", ep)
         if ep.startswith("{}"):
             ep = ep[2:]
@@ -528,13 +485,16 @@ def _reconstruct_dynamic(blob, vars):
             continue
         if not re.search(r"[A-Za-z0-9]", core.replace("{}", "")):
             continue
-        if len(ep) < 4 or len(ep) > 200:
+        if len(ep) < 4 or len(ep) > 400:
+            continue
+        # npm registry keys, port-only hosts, glued schemes, "/{}-Regular": not addresses
+        if re.match(r"[a-z]+://(?:[^/]*\{\}|\[)[^/]*/?$|[a-z]+://[a-z]+://|/{1,2}\{\}[^/]*$", ep) or ep.endswith(":") or "\\" in ep:
             continue
         if ep in seen:
             continue
         seen.add(ep)
         out.append(ep)
-        if len(out) >= 200:
+        if len(out) >= MAX_DYNAMIC_EPS:
             break
     return out
 
@@ -551,6 +511,9 @@ TAINT_SOURCES = re.compile(
     r"document\s*\.\s*(?:URL|documentURI|baseURI|referrer)|window\s*\.\s*name|"
     r"history\s*\.\s*state|URLSearchParams|\.searchParams|getParameter|"
     r"decodeURIComponent|(?<![\w.])unescape\s*\(|(?<![\w.])(?:event|evt|msg|e)\s*\.\s*data\b)")
+
+MAX_DYNAMIC_EPS = 5000
+_VALUE_SINKS = {"innerHTML/outerHTML =", "document.write("}
 
 DOM_XSS_SINKS = [
     ("innerHTML/outerHTML =",   re.compile(r"\.(?:inner|outer)HTML\s*\+?=(?!=)")),
@@ -582,6 +545,15 @@ ANALYTICS_INLINE = re.compile(
     r"GoogleAnalyticsObject|ga\s*\(\s*['\"]send|ga\s*\(\s*['\"]create|"
     r"analytics\.js|hotjar|clarity\.ms|segment\.(?:com|io)|mixpanel|amplitude|"
     r"optimizely|intercom|_linkedin|snowplow|pendo\.io)")
+
+_VERSION_LEFT = re.compile(r"(?i)(?:version|build|release|chrome/|safari/|(?<![a-z])(?:ver|rev|v))['\"]?\s*[:=/]?\s*['\"]?$")
+
+def _is_real_ip(blob, a, b):
+    if any(int(o) > 255 for o in blob[a:b].split(".")):
+        return False
+    if blob[a - 1:a] == "." or re.match(r"\.\d", blob[b:b + 2]):
+        return False
+    return not _VERSION_LEFT.search(blob[max(0, a - 24):a])
 
 INFRA_PATTERNS = [
     ("İç IP",          re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")),
@@ -696,64 +668,21 @@ SCRIPT_SRC = re.compile(
 
     r"""<script[^>]+(?<![\w-])src\s*=\s*(?:['"]([^'"]+)['"]|([^\s>'"`]+))""", re.I)
 
-_WP_U = re.compile(r"\.u\s*=\s*(?:function\s*\([a-zA-Z_$][\w$]*\)\s*\{\s*return|"
-                   r"\([a-zA-Z_$][\w$]*\)\s*=>|[a-zA-Z_$][\w$]*\s*=>)")
 
-_WP_MAP = re.compile(r"\{(\s*\d+\s*:\s*[\"'][A-Za-z0-9_\-]+[\"']\s*(?:,\s*\d+\s*:\s*[\"'][A-Za-z0-9_\-]+[\"']\s*)*,?)\}")
-_WP_MAP_ENTRY = re.compile(r"(\d+)\s*:\s*[\"']([A-Za-z0-9_\-]+)[\"']")
 
 _VITE_MAPDEPS = re.compile(r"__vite__mapDeps[^\[]{0,300}\[([^\]]{1,40000})\]")
 _JS_PATH_STR = re.compile(r"""['"]([A-Za-z0-9_./\-%\[\]]+?\.(?:m|c)?js)['"]""")
-_WP_STR = re.compile(r"[\"']([A-Za-z0-9_\-./]*)[\"']")
 
-def _webpack_chunks(content, base_url, domain=None, datastore=None):
+def _webpack_chunks(content, base_url, domain=None, datastore=None, extra_ids=()):
     out = set()
-    if not content or (".u" not in content and "__vite__mapDeps" not in content):
+    if not content or (".u" not in content and ".p" not in content and "__vite__mapDeps" not in content):
         return out
     _pp = extract_public_path(content)
-    try:
-        for um in _WP_U.finditer(content):
-
-            seg = content[um.end():um.end() + 60000]
-            _cut = seg.find('.js"')
-            if _cut == -1:
-                _cut = seg.find(".js'")
-            if _cut != -1:
-                seg = seg[:_cut + 4]
-
-            maps = _WP_MAP.findall(seg)
-            if not maps:
-                continue
-            strs = _WP_STR.findall(seg)
-
-            prefix = next((s for s in strs if ("/" in s or s.endswith("js")) and len(s) >= 2 and not s.startswith(".")), "")
-
-            suffix = next((s for s in reversed(strs) if s.endswith("js") and s != prefix), ".js")
-            if not suffix.startswith("."):
-                suffix = "." + suffix if suffix else ".js"
-            _sep = next((s for s in strs if s in (".", "-", "_")), ".")
-            parsed = []
-            for mp in maps:
-                entries = {int(k): v for k, v in _WP_MAP_ENTRY.findall(mp)}
-                if entries:
-                    parsed.append(entries)
-            if not parsed:
-                continue
-
-            if len(parsed) >= 2:
-                name_map, hash_map = parsed[0], parsed[1]
-            else:
-                name_map, hash_map = None, parsed[0]
-            for cid, h in hash_map.items():
-                name = str(name_map.get(cid, cid)) if name_map else str(cid)
-                path = f"{prefix}{name}{_sep}{h}{suffix}" if prefix else f"{name}{_sep}{h}{suffix}"
-                url = resolve_js_ref(path, base_url, domain, public_path=_pp, ds=datastore)
-                if url and (url.endswith(".js") or ".js?" in url):
-                    out.add(url)
-            if len(out) > 800:
-                break
-    except Exception:
-        pass
+    files, _understood = webpack_chunk_files(content, extra_ids)
+    for path in files:
+        url = resolve_js_ref(path, base_url, domain, public_path=_pp, ds=datastore)
+        if url:
+            out.add(url)
 
     try:
         if "__vite__mapDeps" in content:
@@ -828,12 +757,23 @@ def _is_js(url: str) -> bool:
         return True
     return False
 
+# A whole file name (library + build/version suffixes), or a vendor directory. Never a substring:
+# "bootstrap-app.js" and "/runtime/admin.js" are first-party code.
 VENDOR_FILE = re.compile(
-    r"(?i)(vendor|react[-_.]?(?:dom|vendor)|polyfill|runtime|chunk-vendors|webpack|"
-    r"node_modules|jquery|lodash|underscore|moment|bootstrap|angular|vue\.|three\.|d3\.|chart\.js|chartjs|"
-    r"swiper|slick|select2|gsap|popper|tinymce|ckeditor|dompurify|datatables|fullcalendar|"
-    r"leaflet|handlebars|mustache|backbone|knockout|mootools|tippy|flatpickr|sweetalert|"
-    r"zxcvbn|videojs|highlight\.js|core-js|regenerator|zone\.js|rxjs)")
+    r"(?i:node_modules|/(?:vendors?|third[_-]?party|bower_components)/)|"
+    r"(?:^|/)(?:(?i:(?:chunk-)?vendors?(?:[~.\-][^/]*)?|"
+    r"jquery\.(?!(?:app|main|custom|site|init|script)s?\.)[\w.\-]+|"
+    r"react(?:-dom|-vendor)?|polyfills?|runtime(?:[~\-]main)?|webpack(?:-runtime)?|jquery(?:-ui|-migrate)?|lodash|underscore|"
+    r"moment(?:-with-locales|-timezone(?:-with-data)?)?|bootstrap(?:-select|-datepicker)?|"
+    r"angular(?:-(?:animate|aria|cookies|loader|material|messages|mocks|resource|route|sanitize|touch|translate|ui-router))?|"
+    r"vue(?:-router|x)?|three|d3|chart|chartjs|"
+    r"swiper|slick|select2|gsap|popper|tinymce|ckeditor|dompurify|purify|datatables|fullcalendar|leaflet|handlebars|"
+    r"mustache|backbone|knockout|mootools|tippy|flatpickr|sweetalert2?|zxcvbn|video(?:js)?|highlight|core-js|"
+    r"regenerator(?:-runtime)?|zone|rxjs))"
+    # version / build flavour / content hash, each behind its own separator (no backtracking blow-up)
+    r"(?:[.\-_@~](?:(?i:v?\d[\d.]*|min|slim|bundle|esm|umd|cjs|iife|global|browser|esm-browser|development|production|prod|"
+    r"runtime|full|core|all|pkgd|pack|js)|(?=[a-f]*\d)[0-9a-f]{8,64}|(?=[A-Za-z_]*\d)(?=[a-z0-9_]*[A-Z])[A-Za-z0-9_]{8,10}))*"
+    r"\.(?:m|c)?js(?:$|[?#])")
 
 _LIB_NAMES = (r"jquery-ui|jquery\.validate|jquery|angularjs|angular|react-dom|react|"
               r"vue|bootstrap-select|bootstrap|lodash|underscore|moment|axios|handlebars|"
@@ -843,6 +783,21 @@ _LIB_NAMES = (r"jquery-ui|jquery\.validate|jquery|angularjs|angular|react-dom|re
 _LIB_URL = re.compile(r"(?i)/(?P<name>" + _LIB_NAMES + r")[-.@/]v?(?P<ver>\d+\.\d+(?:\.\d+)?)")
 
 _SOURCEMAP = re.compile(r"//[#@]\s*sourceMappingURL=([^\s'\"]+)")
+
+def _decode_inline_map(ref):
+    """Text of a `data:` source map ('' if it is not one)."""
+    m = re.match(r"data:([^,]{0,200}),([^\s'\"]+)", ref)
+    if not m:
+        return ""
+    try:
+        if ";base64" in m.group(1).lower():
+            txt = base64.b64decode(m.group(2) + "=" * (-len(m.group(2)) % 4)).decode("utf-8", "replace")
+        else:
+            from urllib.parse import unquote
+            txt = unquote(m.group(2))
+    except Exception:
+        return ""
+    return txt if _is_sourcemap(txt) else ""
 
 def _is_sourcemap(text):
     if not text or len(text) < 30:
@@ -966,8 +921,7 @@ def _host_of(url):
     except Exception:
         return "?"
 
-_CACHE_BUSTER_PARAMS = {"ver", "v", "version", "_", "t", "ts", "time", "timestamp", "cache",
-                        "rev", "r", "hash", "h", "cb", "nocache", "d", "rand", "random", "buildid"}
+from core.js_store import is_cache_buster as _is_buster
 
 _JS_HASH_RE = re.compile(r"[.\-][0-9a-f]{8,}(?:\.[0-9a-f]{6,})?\.(?:m?js)(?:$|[?#])", re.I)
 
@@ -1018,10 +972,10 @@ def _dedup_js_urls(urls):
         try:
             sp = urlsplit(u)
             qs = parse_qsl(sp.query, keep_blank_values=True)
-            real = [(k, v) for k, v in qs if k.lower() not in _CACHE_BUSTER_PARAMS]
+            real = [(k, v) for k, v in qs if not _is_buster(k, v)]
             ver = 0
             for k, v in qs:
-                if k.lower() in _CACHE_BUSTER_PARAMS:
+                if _is_buster(k, v):
                     try:
                         ver = max(ver, int(v))
                     except Exception:
@@ -1045,7 +999,7 @@ def _canon_js_url(u):
     try:
         sp = urlsplit(u)
         real = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True)
-                if k.lower() not in _CACHE_BUSTER_PARAMS]
+                if not _is_buster(k, v)]
 
         return _js_content_key(sp.path) or \
             urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(sorted(real)), ""))
@@ -1093,6 +1047,9 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if u == _apex_home:
             return (0, u)
         return (1, u) if _host_of(u) == domain else (2, u)
+    if len(html_pages) > html_cap:
+        progress.warn(t(f"HTML sayfa sınırı: {len(html_pages)} sayfadan {html_cap} tanesi taranacak",
+                        f"HTML page limit: scanning {html_cap} of {len(html_pages)} pages"))
     html_pages = set(sorted(html_pages, key=_hp_rank)[:html_cap])
 
     _ja_offline = False
@@ -1130,7 +1087,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
          "ext_infra": set()}
 
     def _scan_html(page):
-        html = None
+        html, _landed = None, page      # _landed: after redirects; relative addresses start there
         if js_store is not None:
             html = js_store.get_html(page)
         if not html and _ja_offline:
@@ -1144,6 +1101,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 if _d > 0:
                     _tt.sleep(_d + _rnd.uniform(0, _d * 0.25))
             html = get_text(page, timeout=15, retries=2, expect_json=False)
+            _landed = last_fetch_url() or page
         if _throttle_max > 0:
             _ph = _host_of(page)
             with _thr_lock:
@@ -1154,22 +1112,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if not html:
             return
         _harvest_emails(html, domain, datastore, lock)
-        local = set()
-
-        local_script_src = set()
-        for m in SCRIPT_SRC.finditer(html):
-
-            src_val = m.group(1) or m.group(2)
-            if src_val:
-                import html as _htmlmod
-                src_val = _htmlmod.unescape(src_val)
-                local_script_src.add(safe_urljoin(page, src_val))
-        for m in JS_REF.finditer(html):
-            _r = resolve_js_ref(m.group(1), page, domain, ds=datastore)
-            if _r:
-                local.add(_r)
-        for m in JS_REF_ABS.finditer(html):
-            local.add(m.group(1))
+        base, next_root, local_script_src, local = refs_in_html(html, _landed, domain, ds=datastore)
 
         stripped = html.lstrip()[:1]
         if page.split("?")[0].endswith(".json") or stripped in ("{", "["):
@@ -1205,7 +1148,10 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 if not filtered.strip() or len(filtered) < 40:
                     continue
                 code = filtered
-            _analyze(code, page + " (inline)", F, lock)
+            _js = _analyze(code, page + " (inline)", F, lock)
+            if _js:
+                local |= refs_in_js(code, base, domain, ds=datastore, next_root=next_root,
+                                    built=[x[1] for x in _built_strings(_js)])
         with lock:
 
             for j in local_script_src:
@@ -1220,7 +1166,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     _thr_lock = threading.Lock()
     _throttle_max = float(fetch_throttle) if (fetch_throttle and fetch_throttle > 0) else 0.0
     with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
-        list(as_completed([pool.submit(_scan_html, p) for p in html_pages]))
+        _wait_all([pool.submit(_scan_html, p) for p in html_pages])
 
     js_urls, _cb_removed = _dedup_js_urls(js_urls)
     if _cb_removed > 0:
@@ -1234,6 +1180,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
 
     analyzed, queue = set(), set(js_urls)
     _seen_canon = {_canon_js_url(u) for u in js_urls}
+    _wp_state = {}
+    _manifests = set()
     _xdedup_total = 0
     inflight = [0]
     budget_hit = [False]
@@ -1246,7 +1194,27 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
 
     _max_depth = max_depth if (max_depth and max_depth > 0) else MAX_DEPTH
     for depth in range(_max_depth):
-        batch = [u for u in queue if u not in analyzed][:js_cap - len(analyzed)]
+        if map_guess and not har_fetch and not _ja_offline and not skip_requested():
+            _todo = [m for m in manifest_urls(queue) if m not in _manifests and _same_scope(m, domain, scope, datastore)]
+            _todo = _todo[:MAX_MANIFESTS - len(_manifests)]
+            _manifests.update(_todo)
+
+            def _manifest(_mu):
+                if skip_requested():
+                    return ()
+                if _throttle_max > 0:
+                    _time.sleep(_host_delay.get(_host_of(_mu), 0.0))
+                return refs_in_manifest(get_text(_mu, timeout=8, retries=1, expect_json=False) or "", _mu)
+            with ThreadPoolExecutor(max_workers=max(1, min(threads, 4))) as pool:
+                _more = sorted({_u for _s in pool.map(_manifest, _todo) for _u in _s})
+            if _more:
+                for _u in _more:
+                    if _same_scope(_u, domain, scope, datastore) and _canon_js_url(_u) not in _seen_canon:
+                        _seen_canon.add(_canon_js_url(_u))
+                        queue.add(_u)
+        # First-party files first, so that a full --js-max drops libraries and not the application.
+        batch = sorted((u for u in queue if u not in analyzed),
+                       key=lambda u: (bool(VENDOR_FILE.search(safe_urlparse(u).path)), u))[:js_cap - len(analyzed)]
         if not batch or budget_hit[0] or skip_requested():
             break
         progress.info(t(f"JS taranıyor (derinlik {depth+1}): {len(batch)} dosya", f"Scanning JS (depth {depth+1}): {len(batch)} files"))
@@ -1260,7 +1228,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             with fstat_lock:
                 fetch_stat["attempt"] += 1
 
-            content = None
+            content, _landed = None, None
             if js_store is not None:
                 content = js_store.get(jsurl)
                 if content:
@@ -1278,6 +1246,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 content = get_text(jsurl, timeout=(8 if har_fetch else 15),
                                    retries=(1 if har_fetch else 2), expect_json=False,
                                    max_bytes=js_byte_cap, use_cache=True)
+                _landed = last_fetch_url()
 
                 if _throttle_max > 0:
                     _jh = _host_of(jsurl)
@@ -1297,7 +1266,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                                         use_cache=True)
 
                     if _alt:
-                        content = _alt
+                        content, _landed = _alt, None
                         jsurl = _norm
 
             _forced_fst = None
@@ -1361,7 +1330,23 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                         F["hashes"][jsurl] = _hl.sha256(content.encode("utf-8", "replace")).hexdigest()[:16]
                     except Exception:
                         pass
-                _analyze(content, jsurl, F, lock)
+                _inline_map = ""
+                _im = content.rfind("sourceMappingURL=data:")
+                if _im != -1:
+                    _inline_map = _decode_inline_map(content[_im + len("sourceMappingURL="):])
+                    if _inline_map:
+                        content = content[:_im] + re.sub(r"^[^\s'\"]+", "", content[_im:], count=1)
+                _js = _analyze(content, jsurl, F, lock)
+                _built = [x[1] for x in _built_strings(_js)] if _js else ()
+                _js = None
+                if _inline_map:
+                    blob = _app_sources_blob(_inline_map)
+                    with lock:
+                        F["sourcemap"].append((jsurl + "#inline-map", jsurl, bool(blob)))
+                        for nm, ver in _libs_from_sourcemap(_inline_map):
+                            F["library"].append((nm, ver, jsurl))
+                    if blob:
+                        _analyze(blob, jsurl + " (source)", F, lock)
 
                 sm = _SOURCEMAP.search(content[-3000:])
                 declared_map = None
@@ -1412,17 +1397,28 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                             _analyze(blob, map_url + " (source)", F, lock)
                 refs = set()
                 _pp_js = extract_public_path(content)
-                for m in JS_REF.finditer(content):
-
-                    ref = resolve_js_ref(m.group(1), jsurl, domain, public_path=_pp_js, ds=datastore)
-                    if ref and _is_js(ref) and _same_scope(ref, domain, scope, datastore):
-                        refs.add(ref)
-                for m in JS_REF_ABS.finditer(content):
-                    ref = m.group(1)
+                for ref in refs_in_js(content, _landed or jsurl, domain, public_path=_pp_js, ds=datastore, built=_built):
                     if _is_js(ref) and _same_scope(ref, domain, scope, datastore):
                         refs.add(ref)
 
-                for churl in _webpack_chunks(content, jsurl, domain, datastore):
+                _found = _webpack_chunks(content, jsurl, domain, datastore)
+                # The runtime and the import() calls may live in different files.
+                _host, _ids_here = _host_of(jsurl), loaded_chunk_ids(content)
+                with nlock:
+                    _st = _wp_state.setdefault(_host, {"rt": [], "ids": set()})
+                    _new_ids = _ids_here - _st["ids"]
+                    _st["ids"] |= _ids_here
+                    _others, _all_ids = list(_st["rt"]), set(_st["ids"])
+                    if _found or webpack_chunk_files(content, {"0"})[1]:
+                        _st["rt"].append((content, jsurl))
+                        _is_rt = True
+                    else:
+                        _is_rt = False
+                if _is_rt and _all_ids - _ids_here:
+                    _found |= _webpack_chunks(content, jsurl, domain, datastore, extra_ids=_all_ids)
+                for _rc, _ru in (_others[:4] if _new_ids else ()):
+                    _found |= _webpack_chunks(_rc, _ru, domain, datastore, extra_ids=_new_ids)
+                for churl in _found:
                     if _is_js(churl) and _same_scope(churl, domain, scope, datastore):
                         refs.add(churl)
                 with nlock:
@@ -1432,7 +1428,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     inflight[0] -= clen
 
         with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
-            list(as_completed([pool.submit(_scan_js, u) for u in batch]))
+            _wait_all([pool.submit(_scan_js, u) for u in batch])
         analyzed.update(batch)
 
         _new_dd, _xcb = _dedup_js_urls(new - analyzed)
@@ -1471,6 +1467,12 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                           f"JS file limit ({js_max}) reached — remainder skipped "
                           f"(raise with --js-max, --js-max 0 = unlimited)"))
             break
+
+    else:
+        _left = len([u for u in queue if u not in analyzed])
+        if _left:
+            progress.warn(t(f"JS derinlik sınırı ({_max_depth}) doldu — {_left} dosya indirilmedi",
+                            f"JS depth limit ({_max_depth}) reached — {_left} files not downloaded"))
 
     if _xdedup_total > 0:
         try:
@@ -1549,11 +1551,11 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     f.write("\n".join(_nih) + "\n")
             if _failed_urls and not _ja_offline:
                 _bl = [t("# ÇEKİLEMEYEN JS DOSYALARI — host bazlı gruplandı; her URL'de per-URL sebep etiketi.", "# UNFETCHED JS FILES — grouped by host; per-URL reason tag on each URL."),
-                       t("# HOST etiketi: [WAF-BLOKLU]=TÜM JS başarısız+WAF/CF kanıtı · [ÇEKİLEMEDİ]=TÜM JS başarısız,", "# HOST tag: [WAF-BLOKLU]=ALL JS failed+WAF/CF evidence · [ÇEKİLEMEDİ]=ALL JS failed,"),
-                       t("#   WAF kanıtı yok (çoğu 404/ölü) · [KISMİ]=bazı JS geldi.", "#   no WAF evidence (mostly 404/dead) · [KISMİ]=some JS fetched."),
-                       t("# URL etiketi (gerçek HTTP status): [404/ölü]=stale-hash/silinmiş (KAÇINILMAZ, aksiyon yok) ·", "# URL tag (actual HTTP status): [404/ölü]=stale-hash/deleted (UNAVOIDABLE, no action) ·"),
+                       t("# HOST etiketi: [WAF-BLOKLU]=TÜM JS başarısız+WAF/CF kanıtı · [ÇEKİLEMEDİ]=TÜM JS başarısız,", "# HOST tag: [WAF-BLOCKED]=ALL JS failed+WAF/CF evidence · [UNFETCHED]=ALL JS failed,"),
+                       t("#   WAF kanıtı yok (çoğu 404/ölü) · [KISMİ]=bazı JS geldi.", "#   no WAF evidence (mostly 404/dead) · [PARTIAL]=some JS fetched."),
+                       t("# URL etiketi (gerçek HTTP status): [404/ölü]=stale-hash/silinmiş (KAÇINILMAZ, aksiyon yok) ·", "# URL tag (actual HTTP status): [404/dead]=stale-hash/deleted (UNAVOIDABLE, no action) ·"),
                        t("#   [WAF/401|403]=forbidden/challenge (browser-dl / tarayıcı-HAR → `--js-urls` / auth dene) ·", "#   [WAF/401|403]=forbidden/challenge (browser-dl / browser-HAR → `--js-urls` / try auth) ·"),
-                       t("#   [throttle/429|5xx] veya [boş/throttle]=rate-limit/geçici/boş (daha yavaş / taze-IP / retry).", "#   [throttle/429|5xx] or [boş/throttle]=rate-limit/transient/empty (slower / fresh-IP / retry)."), ""]
+                       t("#   [throttle/429|5xx] veya [boş/throttle]=rate-limit/geçici/boş (daha yavaş / taze-IP / retry).", "#   [throttle/429|5xx] or [empty/throttle]=rate-limit/transient/empty (slower / fresh-IP / retry)."), ""]
                 for _h in sorted(_fail_by_host):
                     if _h in _blocked_hosts:
                         _tag = "WAF-BLOKLU" if _waf else "ÇEKİLEMEDİ"
@@ -1723,10 +1725,27 @@ def _decode_b64(s):
         return txt[:120]
     return None
 
+_EVAL_MODULE = re.compile(
+    r"""\beval\(\s*(?:[\w$.]{1,60}\(\s*)?("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)?\s*\)""", re.S)
+
+def _unwrap_eval_modules(text):
+    """webpack devtool "eval*" ships every module as a string; analyse the code inside it."""
+    if "eval(" not in text:
+        return text
+
+    def _open(m):
+        code = m.group(1)[1:-1]
+        if len(code) < 40:
+            return m.group(0)
+        code = re.sub(r"//[#@] sourceMappingURL=data:\S+", "", unescape(code))
+        return "{" + code + "\n}"
+    return _EVAL_MODULE.sub(_open, text)
+
 def _analyze(content, source, F, lock):
     if not content:
         return
-    blob = content
+    blob = _unwrap_eval_modules(content)
+    js = _js_model(blob)
     sec, eps, sinks, infra, logic, comments, hidden, dev = [], [], [], [], [], [], [], []
     route_eps = []
     libs = _detect_libraries(content, source)
@@ -1739,14 +1758,21 @@ def _analyze(content, source, F, lock):
                 continue
             sec.append((label, source, v))
     for m in GENERIC_SECRET.finditer(blob):
-        if _looks_secret(m.group(2)):
-            sec.append((m.group(1), source, m.group(2)))
+        _sv = m.group(2) or m.group(3) or m.group(4)
+        if any(_sv in x[2] for x in sec):       # already reported with a specific label
+            continue
+        if _looks_secret(_sv, m.group(1)):
+            sec.append((m.group(1), source, _sv))
 
     def _placeholder_creds(creds: str) -> bool:
 
         if "<" in creds or ">" in creds:
             return True
-        return _is_example_secret(creds)
+        _u, _, _p = creds.partition(":")
+        if re.fullmatch(r"(?i)(?:user(?:name)?|usr|login|foo|name)", _u) \
+                and re.fullmatch(r"(?i)(?:pass(?:word|wd)?|pwd|pw|secret|bar)", _p):
+            return True
+        return _is_example_secret(creds.split(":", 1)[-1])
     for m in _CONN_STRING.finditer(blob):
         uri = m.group(1)
         _creds = uri.split("://", 1)[-1].split("@", 1)[0]
@@ -1761,9 +1787,15 @@ def _analyze(content, source, F, lock):
         if not _placeholder_creds(_creds):
             sec.append((t("URL'de Basic-Auth kimliği", "Basic-Auth credential in URL"), source, uri))
 
-    for pat in ENDPOINT_PATTERNS:
+    _fragments, _standalone = set(), set()
+    for _pi, pat in enumerate(ENDPOINT_PATTERNS):
         for m in pat.finditer(blob):
             ep = m.group(1).strip()
+            if _pi == 0 and not ep.startswith(("/", "http", "ws", "\\/")) and _is_lookup_call(blob, m.start(), ep):
+                continue
+            if _REGEX_TAIL.match(ep) or _NO_HOST.match(ep):
+                continue
+            _is_frag = _is_continuation(blob, m.start(1) - 1)
 
             if "${" in ep:
                 ep = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", ep)
@@ -1785,6 +1817,7 @@ def _analyze(content, source, F, lock):
             if "{}" in ep and not re.search(r"[A-Za-z0-9]", ep.replace("{}", "")):
                 continue
             if (_is_abs_scheme(ep) or ep.startswith("/")):
+                (_fragments if _is_frag else _standalone).add(ep)
                 eps.append((ep, bool(_INTERESTING_EP.search(ep))))
             elif _RELATIVE_EP.match(ep):
                 ep = "/" + ep
@@ -1793,11 +1826,13 @@ def _analyze(content, source, F, lock):
     _static_eps_seen = {e for e, _ in eps}
 
     _dyn_reconstructed = set()
-    _dyn_vars = _collect_literal_vars(blob)
-    for ep in _reconstruct_dynamic(blob, _dyn_vars):
+    _rebuilt = _reconstruct_dynamic(blob, js)
+    for ep in _rebuilt:
         if "${" in ep:
             ep = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", ep)
         ep = _unslash_scheme(ep)
+        if _REGEX_TAIL.match(ep) or _NO_HOST.match(ep):
+            continue
         if len(ep) < 3 or _ENDPOINT_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep):
             continue
         if _is_route_pattern(ep):
@@ -1829,11 +1864,28 @@ def _analyze(content, source, F, lock):
             eps.append((ep, bool(_INTERESTING_EP.search(ep))))
             _dyn_reconstructed.add(ep)
 
+    # "/users/"+id+"/roles": once "/users/{}/roles" is rebuilt, a bare "/roles" is an invention.
+    # Dropped only when the full path was really rebuilt, so nothing is lost.
+    _fragments -= _standalone
+    _fragments -= set(_rebuilt)     # base unknown: the fragment is all we have, keep it
+    if _fragments:
+        _tails = set()
+        for e in _rebuilt:
+            for i in range(1, len(e)):
+                if e[i] == "/":
+                    _tails.add(e[i:])
+                    if "{}" in e[i:]:
+                        _tails.add(e[i:e.index("{}", i)])
+        eps = [x for x in eps if x[0] not in _fragments or x[0] not in _tails]
+        route_eps = [x for x in route_eps if x[0] not in _fragments or x[0] not in _tails]
+
     for label, pat in INFRA_PATTERNS:
         _seen_mt = set()
         for m in pat.finditer(blob):
             _mt = m.group(0)
             if _mt in _seen_mt:
+                continue
+            if label == "İç IP" and not _is_real_ip(blob, m.start(), m.end()):
                 continue
             _seen_mt.add(_mt)
             infra.append((label, source, _ctx(blob, m.start(), m.group(0))))
@@ -1857,6 +1909,8 @@ def _analyze(content, source, F, lock):
             for label, pat in DOM_XSS_SINKS:
                 cnt = 0
                 for m in pat.finditer(blob):
+                    if label in _VALUE_SINKS and is_constant_rhs(blob, m.end()):
+                        continue
                     near_i = _nearest(src_pos, m.start(), window=600,
                                       exclude_span=(m.start(), m.start() + 1))
                     if near_i is None:
@@ -1872,8 +1926,7 @@ def _analyze(content, source, F, lock):
             for m in list(pat.finditer(blob))[:PER_FILE_CAP["sink"]]:
                 sinks.append((f"Kod exec: {label}", source, _ctx(blob, m.start())))
 
-        pm = POSTMESSAGE.search(blob)
-        if pm:
+        for pm in list(POSTMESSAGE.finditer(blob))[:PER_FILE_CAP["sink"]]:
             sinks.append((t("postMessage handler — origin kontrolü doğrula", "postMessage handler — verify origin check"),
                           source, _ctx(blob, pm.start())))
         for label, pat in LOGIC_PATTERNS:
@@ -1887,6 +1940,8 @@ def _analyze(content, source, F, lock):
     seen_c = set()
     for rx in (LINE_COMMENT, BLOCK_COMMENT):
         for m in rx.finditer(blob):
+            if js.in_string(m.start()):
+                continue
             c = re.sub(r"\s+", " ", m.group(1)).strip()
             if len(c) < 8 or COMMENT_SKIP.search(c) or not COMMENT_INTERESTING.search(c):
                 continue
@@ -1962,6 +2017,7 @@ def _analyze(content, source, F, lock):
         F["hidden"].extend(hidden)
         F["dev"].extend(dev)
         F["library"].extend((name, ver, source) for name, ver in libs)
+    return js
 
 def _jwt_analyze(token):
     try:
@@ -1975,7 +2031,7 @@ def _jwt_analyze(token):
         try:
             hdr = json.loads(_b64d(parts[0]))
         except Exception:
-            return ("info", "JWT header decode edilemedi")
+            return ("info", t("JWT header decode edilemedi", "JWT header could not be decoded"))
         try:
             pl = json.loads(_b64d(parts[1]))
         except Exception:
@@ -2046,6 +2102,20 @@ def _jwt_analyze(token):
     except Exception as e:
         return ("info", t(f"JWT analiz hatası: {str(e)[:60]}", f"JWT analysis error: {str(e)[:60]}"))
 
+_LABEL_EN = {
+    "İç IP": "Internal IP", "İç/test host": "Internal/test host",
+    "Yetki: rol karşılaştırma": "Authz: role comparison", "Yetki: auth fonksiyonu": "Authz: auth function",
+    "Yetki: rol/izin alanı": "Authz: role/permission field", "Yetki: rol alanı": "Authz: role field",
+    "Dev izi: debugger": "Dev trace: debugger", "Dev izi: backdoor/bypass": "Dev trace: backdoor/bypass",
+    "DB Connection String (kimlikli)": "DB Connection String (with credentials)",
+}
+
+def _label(x):
+    """Labels are matched by their Turkish name internally; translate only on output."""
+    if x in _LABEL_EN:
+        return t(x, _LABEL_EN[x])
+    return t(x, x.replace("(değişken)", "(variable)").replace("Kod exec:", "Code exec:"))
+
 def _store(F, ds, domain=None):
 
     seen_s = set()
@@ -2062,10 +2132,10 @@ def _store(F, ds, domain=None):
             ds.add("meta", f"js_secret={_m(enriched_label)}|{_m(source)}|{_m(val)}", "jsanalyzer")
         elif label in _PUBLIC_CLIENT_SECRETS:
 
-            enriched_label = f"PUBLIC[info] {label} (public client-side — frontend'de normal, exploit edilemez)"
+            enriched_label = f"PUBLIC[info] {label} " + t("(public client-side — frontend'de normal, exploit edilemez)", "(public client-side — normal in frontend, not exploitable)")
             ds.add("meta", f"js_secret={_m(enriched_label)}|{_m(source)}|{_m(val)}", "jsanalyzer")
         else:
-            ds.add("meta", f"js_secret={_m(label)}|{_m(source)}|{_m(val)}", "jsanalyzer")
+            ds.add("meta", f"js_secret={_m(_label(label))}|{_m(source)}|{_m(val)}", "jsanalyzer")
 
     seen_ep = set()
     apex = (domain or "").lower().strip()
@@ -2118,7 +2188,7 @@ def _store(F, ds, domain=None):
             if key in seen_f:
                 continue
             seen_f.add(key)
-            ds.add("meta", f"js_finding={cat}|{_m(label)}|{_m(source)}|{_m(snip)}", "jsanalyzer")
+            ds.add("meta", f"js_finding={cat}|{_m(_label(label))}|{_m(source)}|{_m(snip)}", "jsanalyzer")
 
     by_name = {}
     for name, ver, source in F.get("library", []):

@@ -3,11 +3,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os as _os
 from urllib.parse import urlparse as _urlparse
+from core.url_constructor import fill_placeholders, options_only
 from core.i18n import t
+from core.logger import log_exception
 from core.runner import skip_requested, reset_skip
 
-from modules.active.analyzer import _probe_sig, _is_live_ep, _canon_target
+from modules.active.analyzer import _probe_sig, _is_live_ep, _distinct_from_catchall, _canon_target
 from core.url_constructor import is_cdn_or_static_host
+from core.normalizer import origin_of, source_target
 
 def _host_of(url):
     try:
@@ -15,6 +18,12 @@ def _host_of(url):
         return (_urlparse(u).hostname or "").lower()
     except Exception:
         return ""
+
+def _bare(h):
+    return (_urlparse(_origin(h)).hostname or "").lower()
+
+def _origin(h):
+    return h if "://" in h else "https://" + h
 
 def _norm_prefix(base):
     b = base.strip()
@@ -41,6 +50,8 @@ def _norm_path_dedup(p):
 def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                               max_probes=2000, delay=0.0):
     pname = "deep_js_verify"
+    if not max_probes or max_probes < 0:      # 0 = unlimited
+        max_probes = float("inf")
     try:
         progress.start(pname, t("Deep JS canlı-doğrulama (baseURL-aware)",
                                  "Deep JS live-verify (baseURL-aware)"))
@@ -72,6 +83,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                     try:
                         pr = _urlparse(b)
                         bhost = (pr.hostname or "").lower()
+                        borigin = origin_of(b)
                         bprefix = (pr.path or "").rstrip("/")
                     except Exception:
                         continue
@@ -81,9 +93,11 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                         in_scope = datastore._host_in_scope(bhost)
                     except Exception:
                         in_scope = False
-                    if in_scope and (bhost, bprefix) not in seen_abs:
-                        seen_abs.add((bhost, bprefix))
-                        abs_targets.append((bhost, bprefix))
+                    if borigin.startswith("https://"):
+                        borigin = borigin[8:]
+                    if in_scope and borigin and (borigin, bprefix) not in seen_abs:
+                        seen_abs.add((borigin, bprefix))
+                        abs_targets.append((borigin, bprefix))
                 else:
                     nb = _norm_prefix(b)
                     if nb and nb not in rel_prefixes:
@@ -105,8 +119,13 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                                        "[next-action]")):
                 continue
 
+            _tpl_path = url_or_path
             if "{}" in url_or_path:
-                continue
+                _rel = "[relative] " if url_or_path.startswith("[relative] ") else ""
+                _f = fill_placeholders(url_or_path[len(_rel):])
+                if not _f or options_only(_f):      # state-changing names are left to the OPTIONS-only stage
+                    continue
+                url_or_path = _rel + _f
             if url_or_path.startswith("[relative] "):
                 rp = url_or_path[len("[relative] "):].strip()
 
@@ -132,7 +151,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                         continue
                 except Exception:
                     continue
-                if _norm_path_dedup(_pr.path) in known_ep_norms:
+                if _norm_path_dedup(_pr.path) in known_ep_norms or _tpl_path in known_ep_norms:
                     continue
                 key = ("absu", url_or_path)
                 if key not in seen_route:
@@ -145,7 +164,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 if url_or_path.startswith("//"):
                     continue
                 _np = url_or_path.split("#", 1)[0]
-                if _norm_path_dedup(_np) in known_ep_norms:
+                if _norm_path_dedup(_np) in known_ep_norms or _norm_path_dedup(_tpl_path) in known_ep_norms:
                     continue
                 key = ("absp", _np)
                 if key not in seen_route:
@@ -164,19 +183,20 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     if not routes or (not _direct_routes and not rel_prefixes and not abs_targets):
 
         if not routes and (rel_prefixes or abs_targets):
-            _m_tr = ("%d baseURL bulundu ama doğrulanabilir route yok "
-                     "(pascal_route/relative_base gerekli; http_call zaten cross-host verify'da)"
-                     % (len(rel_prefixes) + len(abs_targets)))
-            _m_en = ("%d baseURL found but no verifiable routes (need pascal_route/relative_base; "
-                     "http_call already in cross-host verify)" % (len(rel_prefixes) + len(abs_targets)))
+            _m_tr = ("%d baseURL var; bu aşamaya özel yol yok (sorun değil: yollar sonraki "
+                     "reconstruct + js_endpoint_verify aşamalarında doğrulanır)" % (len(rel_prefixes) + len(abs_targets)))
+            _m_en = ("%d baseURL; no path is left for this stage (not a problem: paths are verified by the next "
+                     "stages, reconstruct + js_endpoint_verify)" % (len(rel_prefixes) + len(abs_targets)))
         elif routes and not (rel_prefixes or abs_targets):
             _m_tr = ("%d route var ama scope-içi baseURL yok "
                      "(deep_js baseURL'leri scope-dışı → js_external'a gitti, verify edilmez)" % len(routes))
             _m_en = ("%d routes but no in-scope baseURL (deep_js baseURLs were out-of-scope → js_external)"
                      % len(routes))
         else:
-            _m_tr = "probe-edilebilir route yok (leading-slash/pascal/relative + baseURL bulunamadı)"
-            _m_en = "no probeable routes (no leading-slash/pascal/relative + baseURL)"
+            _m_tr = ("bu aşamaya özel yol yok (sorun değil: yollar sonraki reconstruct + "
+                     "js_endpoint_verify aşamalarında doğrulanır)")
+            _m_en = ("no path is left for this stage (not a problem: paths are verified by the next "
+                     "stages, reconstruct + js_endpoint_verify)")
         try:
             progress.finish(pname, "skipped", t(_m_tr, _m_en))
         except Exception:
@@ -206,14 +226,14 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             if key in baselines:
                 return baselines[key]
         rnd1 = "/zz9" + _os.urandom(6).hex() + "-notfound"
-        bl1 = _probe_sig("https://" + host + prefix + rnd1, allow_host=datastore._host_in_scope)
+        bl1 = _probe_sig(_origin(host) + prefix + rnd1, allow_host=datastore._host_in_scope)
         np = 1
         stable = True
 
         if bl1 is not None and bl1["status"] >= 400 and bl1["status"] not in (404, 410):
 
             rnd2 = "/qx7" + _os.urandom(6).hex() + "-missing-" + _os.urandom(45).hex()
-            bl2 = _probe_sig("https://" + host + prefix + rnd2, allow_host=datastore._host_in_scope)
+            bl2 = _probe_sig(_origin(host) + prefix + rnd2, allow_host=datastore._host_in_scope)
             np = 2
             stable = (bl2 is not None and bl1["status"] == bl2["status"]
                       and abs(bl1["length"] - bl2["length"]) <= max(80, int((bl1["length"] or 0) * 0.08)))
@@ -228,13 +248,13 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     live_lock = threading.Lock()
 
     def _host_pool(src_js):
-        sh = _host_of(src_js)
+        sh = source_target(src_js)
         pool = []
         for h in (sh, apex, www):
             if h and h not in pool:
 
                 try:
-                    if datastore._host_in_scope(h):
+                    if datastore._host_in_scope(_bare(h)):
                         pool.append(h)
                 except Exception:
                     pass
@@ -245,7 +265,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
         with ra_lock:
             if host in root_anchors:
                 return root_anchors[host]
-        a = _probe_sig("https://" + host + "/", allow_host=datastore._host_in_scope)
+        a = _probe_sig(_origin(host) + "/", allow_host=datastore._host_in_scope)
         with ra_lock:
             root_anchors[host] = a
         return a
@@ -264,7 +284,8 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             if bl is None:
                 continue
 
-            if bl["status"] < 400 and _is_live_ep(bl, None):
+            catchall = bl["status"] < 400 and _is_live_ep(bl, None)
+            if catchall and not bl.get("is_html"):
                 continue
             if bl["status"] >= 400 and not bl_stable:
                 continue
@@ -297,7 +318,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             if delay > 0:
                 import time as _time
                 _time.sleep(delay)
-            sig = _probe_sig("https://" + host + full_path, allow_host=datastore._host_in_scope)
+            sig = _probe_sig(_origin(host) + full_path, allow_host=datastore._host_in_scope)
             with pc_lock:
                 probe_count[0] += 1
                 if sig and (sig.get("blocked") or sig.get("status") == 429):
@@ -307,12 +328,14 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
 
             _ha = _root_anchor(host) if (sig and sig.get("is_html")
                                          and 200 <= (sig.get("status") or 0) < 300) else None
-            if sig and _is_live_ep(sig, bl, home_anchor=_ha):
+            if sig and (_distinct_from_catchall(sig, bl) if catchall else _is_live_ep(sig, bl, home_anchor=_ha)):
                 with pc_lock:
                     _cb["bsl"] = 0
                 with live_lock:
 
-                    _cst, _canon = _canon_target(sig, host, full_path)
+                    _cst, _canon = _canon_target(sig, host.split("://", 1)[-1], full_path)
+                    if (sig.get("final_url") or _origin(host)).startswith("http://"):
+                        _canon = "http://" + _canon
                     live.append((_cst, _canon, src_js, pattern))
                 return True
         return False
@@ -324,12 +347,12 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             return
 
         if pattern == "abs_path":
-            sh = _host_of(src_js)
+            sh = source_target(src_js)
             _ap_hosts = []
             if sh:
                 _ap_hosts.append(sh)
 
-                if is_cdn_or_static_host(sh):
+                if is_cdn_or_static_host(_bare(sh)):
                     for _c in (apex, www):
                         if _c and _c not in _ap_hosts:
                             _ap_hosts.append(_c)
@@ -342,7 +365,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 if skip_requested():
                     return
                 try:
-                    if datastore._host_in_scope(_h):
+                    if datastore._host_in_scope(_bare(_h)):
                         if _try_combo(_h, _parent, pattern, _last, src_js):
                             return
                 except Exception:
@@ -362,7 +385,9 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             except Exception:
                 _port = None
             _ahb = ("[" + _ah + "]") if (":" in _ah) else _ah
-            _authority = _ahb + ((":" + str(_port)) if (_port and _port != 443) else "")
+            _is_http = (_pr.scheme or "").lower() == "http"
+            _authority = ("http://" if _is_http else "") + _ahb + (
+                (":" + str(_port)) if (_port and _port != (80 if _is_http else 443)) else "")
             if _ah:
                 try:
                     if datastore._host_in_scope(_ah):
@@ -386,7 +411,11 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     workers = max(2, min(threads, len(routes)))
     reset_skip()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(as_completed([pool.submit(_verify_route, p, r, s) for p, r, s in routes]))
+        for _f in as_completed([pool.submit(_verify_route, p, r, s) for p, r, s in routes]):
+            try:
+                _f.result()
+            except Exception:
+                log_exception("deep_js_verify: a route could not be checked")
 
     emitted = 0
     seen_live = set()
@@ -394,7 +423,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
         if full_url in seen_live:
             continue
         seen_live.add(full_url)
-        safe_url = ("https://" + full_url).replace("|", "%7C")[:250]
+        safe_url = _origin(full_url).replace("|", "%7C")[:250]
         safe_src = (src_js or "-").replace("|", "%7C")[:200]
         meta_val = "js_candidate_live=%d|%s|%s|%s" % (status, safe_url, safe_src, pattern)
         try:

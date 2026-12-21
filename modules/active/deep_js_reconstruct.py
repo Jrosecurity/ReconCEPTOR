@@ -1,6 +1,9 @@
 
 import re
+from core.url_constructor import FILL_ID, fill_placeholders, options_only
 from core.i18n import t
+from core.js_eval import JsEval
+from core.normalizer import origin_of, source_target
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse as _rawparse
@@ -39,8 +42,9 @@ def _recon_is_mime(p):
     return _s in _KNOWN_MIME_SUB or _s.endswith(("+json", "+xml"))
 
 try:
-    from modules.active.analyzer import (_probe_sig as _ext_probe_sig, _is_live_ep as _ext_is_live,
-                                         _is_junk_endpoint as _ext_junk, _canon_target as _ext_canon_target)
+    from modules.active.analyzer import (_probe_sig as _ext_probe_sig, _probe_once as _ext_probe_once, _is_live_ep as _ext_is_live,
+                                         _is_junk_endpoint as _ext_junk, _canon_target as _ext_canon_target,
+                                         _distinct_from_catchall as _ext_distinct)
     _HAS_PROBE = True
 except Exception:
     _HAS_PROBE = False
@@ -69,6 +73,9 @@ _JUNK_SEG = {
     "undefined", "null", "nan", "true", "false", "0.00", "-0", "prototype", "constructor",
     "__browserlink", "browserlink",
 }
+
+# also ordinary resource names: /api/v1/class, /api/orders/top
+_WORD_SEG = {"width", "height", "top", "left", "right", "bottom", "length", "style", "class"}
 
 def _host_of(url):
     try:
@@ -131,7 +138,7 @@ def _is_junk_url(url):
     if last_raw.startswith(("-", ".")):
         return True
     last = last_raw.lower().lstrip(".")
-    if last in _JUNK_SEG:
+    if last in _JUNK_SEG and not (last in _WORD_SEG and re.search(r"(?i)/(?:api|rest|v\d+|graphql)/", path)):
         return True
 
     if not any(len(re.sub(r"[^a-z0-9]", "", s.lower())) >= 3 or s.lower() in _SHORT_OK_SEG
@@ -156,7 +163,7 @@ def _looks_junk_route(path):
 
 def _literal_re(name):
     esc = re.escape(name)
-    return re.compile(r"""(?<![\w$])""" + esc + r"""['"]?\s*[:=]\s*['"]([^'"]{1,200})['"]""")
+    return re.compile(r"""(?<![\w$])""" + esc + r"""['"]?\s*[:=]\s*(?:"([^"\n]{1,200})"|'([^'\n]{1,200})'|`([^`$\n]{1,200})`)""")
 
 class _Reconstructor:
     def __init__(self, datastore, domain):
@@ -240,6 +247,7 @@ class _Reconstructor:
         src_host = _host_of(src_js)
         out = []
         seen = set()
+        found = [False]      # deep_js_verify already confirmed this path: less likely places need no request
 
         def _add(conf, base, host_override, basis, speculative=False):
 
@@ -250,12 +258,14 @@ class _Reconstructor:
             if not self._in_scope(h) or _is_junk_url(full):
                 return
             key = full.rstrip("/")
-            if key in seen or key in self.live_urls:
+            if key in self.live_urls:
+                found[0] = True
+            if found[0] or key in seen:
                 return
             seen.add(key)
             out.append((conf, full, basis))
 
-        _src_hp = ("https://" + src_host) if src_host else ""
+        _src_hp = _origin(source_target(src_js)) if src_host else ""
         for b in self.base_by_src.get(src_js, []):
             _add("high", b, _src_hp, "same-js-baseURL")
         for b in self.base_by_host.get(src_host, []):
@@ -270,14 +280,19 @@ class _Reconstructor:
                 _add("medium", pref, hp, "api-host:" + host.split(".")[0] + (pref or "/direct"), speculative=True)
 
         if self._in_scope(src_host) and src_host not in self.api_pool:
-            hp = "https://" + src_host
+            hp = _src_hp
             for pref in _API_PREFIXES:
                 _add("low", pref, hp, "src-host" + (pref or "/direct"), speculative=True)
         return out
 
+def _origin(h):
+    return h if "://" in h else "https://" + h
+
 def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=True,
                           cross_verify=True, max_probes=3000, delay=0.0, js_store=None):
     pname = "deep_js_reconstruct"
+    if not max_probes or max_probes < 0:      # 0 = unlimited
+        max_probes = float("inf")
     try:
         progress.start(pname, t("Endpoint yeniden-kurma + cross-verify (universal)",
                                  "Endpoint reconstruction + cross-verify (universal)"))
@@ -299,6 +314,11 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
     for conf0, pattern, src_js, uop, hint in R.cands:
         if not uop:
             continue
+        if "{}" in uop and not uop.startswith("[const") and not uop.startswith("[dotted"):
+            _rel = "[relative] " if uop.startswith("[relative] ") else ""
+            uop = fill_placeholders(uop[len(_rel):])
+            if not uop:
+                continue
         if uop.startswith(("http://", "https://")):
             if R._in_scope(_host_of(uop)) and not _is_junk_url(uop):
                 absolute.append((uop, src_js, pattern))
@@ -342,12 +362,23 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                 except Exception:
                     content = None
             loc = []
+            js = JsEval(content) if content else None
             for last, full, pattern in by_src.get(src_js, []):
                 lits = []
+                # The object the reference really points at, not any "list:" in the file.
+                exact = [v for v in (js.path_values(full) if js else ()) if "/" in v and "{}" not in v]
+                if exact:
+                    for v in exact[:8]:
+                        if re.match(r"^https?://", v, re.I):
+                            if not _is_junk_url(v):
+                                loc.append(("abs", v, src_js, pattern))
+                        elif "://" not in v and not _looks_junk_route(v):
+                            loc.append(("ok", v, src_js, pattern))
+                    continue
                 if content:
                     try:
                         for m in _literal_re(last).finditer(content):
-                            lv = m.group(1).strip()
+                            lv = (m.group(1) or m.group(2) or m.group(3)).strip()
                             if lv and lv not in lits:
                                 lits.append(lv)
                     except Exception:
@@ -408,6 +439,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
     out = {}
     live_n = [0]
     probe_count = [0]
+    over_limit = [0]
+    opt_base = {}
     baseline = {}
     bl_lock = threading.Lock()
     emit_lock = threading.Lock()
@@ -419,7 +452,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
         with _ra_lock:
             if host in _root_anchors:
                 return _root_anchors[host]
-        a = _ext_probe_sig("https://" + host + "/", allow_host=datastore._host_in_scope)
+        a = _ext_probe_sig(_origin(host) + "/", allow_host=datastore._host_in_scope)
         with _ra_lock:
             _root_anchors[host] = a
         return a
@@ -437,7 +470,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
             bl = None
             if _HAS_PROBE:
                 rnd = "/zz9" + os.urandom(5).hex() + "-notfound"
-                bl = _ext_probe_sig("https://" + host + prefix + rnd, allow_host=datastore._host_in_scope)
+                bl = _ext_probe_sig(_origin(host) + prefix + rnd, allow_host=datastore._host_in_scope)
             with bl_lock:
                 baseline[key] = bl
         if bl is None:
@@ -453,7 +486,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                 if _rc == "NA":
                     import os as _os2
                     rnd2 = "/qx7" + _os2.urandom(5).hex() + "-missing-" + _os2.urandom(45).hex()
-                    bl2 = _ext_probe_sig("https://" + host + prefix + rnd2, allow_host=datastore._host_in_scope)
+                    bl2 = _ext_probe_sig(_origin(host) + prefix + rnd2, allow_host=datastore._host_in_scope)
                     _bll = bl.get("length") or 0
 
                     _rc = ((bl2 is None)
@@ -468,6 +501,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
             return False
 
     def _emit(conf, url, src, pattern, basis):
+        if not basis.startswith("✅"):
+            url = url.replace(FILL_ID, "{}")
         key = url.rstrip("/")
         with emit_lock:
             if key in R.live_urls:
@@ -480,6 +515,20 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                 if prev_ok or not new_ok:
                     return
             out[key] = (conf, url, src, pattern, basis)
+
+    def _options_exists(host, prefix, url):
+        key = host + "|" + prefix
+        with bl_lock:
+            ob = opt_base.get(key)
+        if ob is None:
+            import os
+            ob = _ext_probe_once(_origin(host) + prefix + "/zz9" + os.urandom(5).hex() + "-notfnd", method="OPTIONS")
+            with bl_lock:
+                opt_base[key] = ob or {}
+        if not ob or ob.get("blocked") or not (400 <= (ob.get("status") or 0) < 500) or ob.get("status") == 429:
+            return None
+        s = _ext_probe_once(url, method="OPTIONS")
+        return s["status"] if s and not s.get("blocked") and s.get("status") in (200, 201, 202, 204) else None
 
     def _verify_one(src_js, pattern, places):
 
@@ -507,16 +556,39 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
         top_dead = False
         for idx, (conf, url, basis) in enumerate(places):
             with bl_lock:
-                if probe_count[0] >= max_probes:
-                    return
+                _full = probe_count[0] >= max_probes
+            if _full:
+                over_limit[0] += 1
+                _emit("low", places[0][1], src_js, pattern, t("doğrulanmadı(limit)·", "unverified(limit)·") + places[0][2])
+                return
             host = _host_of(url)
             pr = _urlparse(url)
+            _o = origin_of(url)
+            if _o:
+                host = _o[8:] if _o.startswith("https://") else _o
 
             _pth = pr.path or "/"
             prefix = _pth.rsplit("/", 1)[0] if "/" in _pth else ""
-            if _baseline_live(host, prefix):
-                any_blocked = True
+            if options_only(url):       # its name says it changes something: OPTIONS only, never GET
+                _ost = _options_exists(host, prefix, url)
+                with bl_lock:
+                    probe_count[0] += 1
+                if _ost:
+                    _emit("high", url, src_js, pattern, "✅OPTIONS-%s·%s" % (_ost, basis))
+                    with emit_lock:
+                        live_n[0] += 1
+                    return
+                if idx == len(places) - 1:
+                    _emit("low", places[0][1], src_js, pattern, t("doğrulanamadı(ID)·", "unverified(ID)·") + places[0][2])
                 continue
+            _catchall = False
+            if _baseline_live(host, prefix):
+                with bl_lock:
+                    _cb0 = baseline.get(host + "|" + prefix) or {}
+                _catchall = 200 <= (_cb0.get("status") or 0) < 300 and bool(_cb0.get("is_html"))
+                if not _catchall:
+                    any_blocked = True
+                    continue
             if delay > 0:
                 import time as _t; _t.sleep(delay)
             sig = _ext_probe_sig(url, allow_host=datastore._host_in_scope)
@@ -542,7 +614,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
 
                 _ha = _root_anchor(host) if (sig.get("is_html")
                                              and 200 <= (sig.get("status") or 0) < 300) else None
-                live = _ext_is_live(sig, _bl, home_anchor=_ha)
+                live = _ext_distinct(sig, _bl) if _catchall else _ext_is_live(sig, _bl, home_anchor=_ha)
             except Exception:
                 live = False
             if live:
@@ -564,8 +636,19 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                     live_n[0] += 1
                     _cb["bsl"] = 0
                 return
-            if idx == 0:
+            if sig.get("status") == 404 and not _catchall and _evidence_backed(basis):
+                _ost = _options_exists(host, prefix, url)      # POST-only route: GET says 404
+                if _ost:
+                    _emit("high", url, src_js, pattern, "✅OPTIONS-%s·%s" % (_ost, basis))
+                    with emit_lock:
+                        live_n[0] += 1
+                    return
+            if FILL_ID in url and _evidence_backed(basis) and not _catchall:     # 404 may only mean "no such ID"
+                _emit("low", url, src_js, pattern, t("doğrulanamadı(ID)·", "unverified(ID)·") + basis)
+            if idx == 0 and not _catchall:
                 top_dead = True
+            elif _catchall:
+                any_blocked = True
 
         if any_blocked and places and not top_dead:
             conf, url, basis = places[0]
@@ -584,6 +667,14 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
 
     for full_ref, src_js, pattern in unresolved:
         _emit("low", t("[çözülemedi] ", "[unresolved] ") + full_ref, src_js, pattern, "unresolved-ref(manual grep)")
+
+    if over_limit[0]:
+        try:
+            progress.warn(t("%d endpoint istek sınırına (%d) takıldı, doğrulanmadı — --deep-js-verify-max ile artır",
+                            "%d endpoints hit the probe limit (%d) and were not verified — raise --deep-js-verify-max")
+                          % (over_limit[0], max_probes))
+        except Exception:
+            pass
 
     order = {"high": 0, "medium": 1, "low": 2}
     def _sortkey(x):

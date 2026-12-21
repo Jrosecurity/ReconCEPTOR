@@ -403,6 +403,9 @@ def _collect_targets(datastore, domain, threads):
         if len(targets) >= _MAX_TARGETS:
             break
 
+    from core.normalizer import http_only_hosts
+    from core.url_constructor import options_only
+    _http_hosts = http_only_hosts(datastore.get_values("meta"))
     for v in datastore.get_values("meta"):
         if len(targets) >= _MAX_TARGETS:
             break
@@ -417,9 +420,9 @@ def _collect_targets(datastore, domain, threads):
         if status not in ("403", "401"):
             continue
 
-        if not host or not ep or not ep.startswith("/"):
+        if not host or not ep or not ep.startswith("/") or options_only(ep):
             continue
-        url = f"https://{host}{ep}"
+        url = f"{'http' if host in _http_hosts else 'https'}://{host}{ep}"
 
         _add(ep, url, allow_no_sig=True)
 

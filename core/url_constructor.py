@@ -309,3 +309,49 @@ def combine_api_url(
         norm = "/" + norm.lstrip("/")
     cand = origin + norm + (("?" + p_q) if sep else "")
     return cand if in_scope_url(cand, domain, ds) else ""
+
+
+# ------------------------------------------------ unknown parts ("{}") of an endpoint
+FILL_ID = "999999999"       # very unlikely to be a real object, and valid as a number and as a name
+_PAGING = frozenset(("page", "p", "limit", "size", "per_page", "perpage", "pagesize", "page_size", "count", "offset"))
+_NAMED_PART = re.compile(r"(?<=/)(?::[A-Za-z_]\w*\??|\{[A-Za-z_][\w:]*\}|\[[A-Za-z_]\w*\]|<[\w:]+>)(?=/|$|\?)")
+_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+_CHANGES_STATE = frozenset("""delete remove destroy erase purge wipe clear drop cancel ban unban block unblock disable
+    deactivate enable activate suspend revoke reset restart shutdown stop kill terminate close archive approve reject
+    accept decline refund charge pay transfer withdraw send resend invite impersonate logout unsubscribe subscribe
+    confirm verify publish unpublish lock unlock promote demote grant assign unassign merge restore rollback execute
+    run trigger start sync import update edit create add set save submit""".split())
+
+
+def fill_placeholders(ep):
+    """Endpoint with every unknown part replaced by a value that should not exist; "" if the host or the
+    first path part is unknown, because then any request would be a guess."""
+    if "{}" not in ep and not _NAMED_PART.search(ep):
+        return ep
+    head, path = "", ep
+    m = re.match(r"(https?://[^/?#]*)(.*)$", ep, re.I | re.S)
+    if m:
+        head, path = m.groups()
+    path, _, query = path.partition("?")
+    path = _NAMED_PART.sub("{}", path)
+    parts = [x for x in path.split("/") if x]
+    if "{}" in head or not parts or "{}" in parts[0] or path.count("{}") > 6:
+        return ""
+    out = head + path.replace("{}", FILL_ID)
+    if query:
+        pairs = []
+        for kv in query.split("&"):
+            k, eq, v = kv.partition("=")
+            if "{}" in k:
+                continue
+            pairs.append(k + eq + v.replace("{}", "1" if k.lower() in _PAGING else FILL_ID))
+        out += "?" + "&".join(pairs) if pairs else ""
+    return out
+
+
+def options_only(ep):
+    """True for a filled-in endpoint whose name says it changes something: never send GET there."""
+    if FILL_ID not in ep:
+        return False
+    path = re.sub(r"^https?://[^/]*", "", ep)
+    return any(w.lower() in _CHANGES_STATE for w in _WORD.findall(path))

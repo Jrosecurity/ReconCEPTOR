@@ -131,6 +131,21 @@ def _status_rank(status):
     return 0
 
 
+def _says_not_found(body):
+    """A 200 whose own error field says "not found"; the same words inside listed data do not count."""
+    def bad(x):
+        return isinstance(x, str) and re.search(r"no route|not found|does not exist", x[:300], re.I)
+    try:
+        obj = json.loads(body)
+    except (ValueError, RecursionError):
+        return bool(bad(body[:1500]))
+    if not isinstance(obj, dict):
+        return bool(bad(obj))
+    top = [v for k, v in obj.items() if str(k).lower() not in ("title", "name", "description")]
+    top += [w for v in top if isinstance(v, dict) for w in v.values()]
+    return len(obj) <= 6 and any(bad(v) for v in top)
+
+
 class HarTrafficAnalyzer:
 
     def __init__(self, domain, datastore, scope_check, wildcard_scope=False):
@@ -244,6 +259,10 @@ class HarTrafficAnalyzer:
     def _classify_endpoint(self, url, host, method, status, mime, req_hdrs,
                            resp_hdrs, body, resource_type):
         full, path = _no_query(url)
+        if full.startswith(("ws://", "wss://")):
+            if status in (0, 101, 200):         # some browsers leave the status of a socket empty
+                self._live_map[(host, method, _tpl_path(path))] = (5, 101, path, full)
+            return
         if _STATIC_ASSET.search(path) or _STATIC_PATH_EXT.search(path) \
                 or _STATIC_MIME_RE.search(mime or ""):
             self.stats["static_skipped"] += 1
@@ -289,8 +308,7 @@ class HarTrafficAnalyzer:
             return
         if status in (200, 201, 202, 203, 204, 206) and body and _BODY_404_STRONG.search(body[:1500]) \
                 and _is_api_mime(mime):
-            low = body[:1500].lower()
-            if "no route" in low or "not found" in low or "does not exist" in low:
+            if _says_not_found(body):
                 self.stats["dead_skipped"] += 1
                 return
 
@@ -372,7 +390,7 @@ def analyze_har_file(har_path, domain, datastore, scope_check, wildcard_scope=Fa
             _scheme = (urlsplit(url).scheme or "").lower()
         except Exception:
             _scheme = ""
-        if _scheme not in ("http", "https"):
+        if _scheme not in ("http", "https", "ws", "wss"):
             continue
         method = (req.get("method") or "GET").upper()
         try:

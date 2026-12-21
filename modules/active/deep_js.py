@@ -4,36 +4,13 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse as _urlparse
 from core.http_client import get_text
+from core.js_eval import JsEval
 from core.url_constructor import classify_base_role
 from modules.active.spa_routes import extract_spa_routes as _extract_spa_routes
 from core.i18n import t
 from core.runner import skip_requested, reset_skip
 
-_URL_VAR_ASSIGN = re.compile(
-    r"""
-    (?:^|[\s,;{(])                       # baslangic siniri (virgul multi-decl icin)
-    (?:(?:const|let|var)\s+)?            # deklarasyon OPSIYONEL (minified support)
-    ([A-Za-z_$][A-Za-z0-9_$]{0,30})      # variable adi ($1)
-    \s*=\s*
-    (['"`])                              # acilis tirnagi ($2)
-    ((?:https?://[^'"`\s]{4,200}|/[A-Za-z0-9_\-./%~]{1,150}))  # URL veya path ($3)
-    \2                                   # kapanis tirnagi
-    """,
-    re.VERBOSE
-)
-
-_URL_VAR_RELATIVE_BASE = re.compile(
-    r"""
-    (?:^|[\s,;{(])
-    (?:(?:const|let|var)\s+)?
-    ([A-Za-z_$][A-Za-z0-9_$]{0,30})      # var name ($1)
-    \s*=\s*
-    (['"`])                              # quote ($2)
-    ([A-Za-z][A-Za-z0-9_\-]{1,40}(?:/[A-Za-z0-9_\-]{1,40})*/)   # stem/ veya api/v1/ (çok-segment, slash-terminated) ($3)
-    \2
-    """,
-    re.VERBOSE
-)
+_REL_BASE_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{1,40}(?:/[A-Za-z0-9_\-]{1,40})*/$")
 
 _HTTP_CALL_LITERAL = re.compile(
     r"""
@@ -803,62 +780,27 @@ def _extract_candidates_from_blob(blob, src_js):
 
     base_urls = _collect_base_urls(blob)
 
-    url_vars = {}
-    _amb = set()
+    _vars = JsEval(blob) if _CONCAT_PATTERN.search(blob) or _TEMPLATE_LITERAL.search(blob) else None
 
-    def _put_urlvar(name, val):
-        if name in _amb:
-            return
-        if name in url_vars:
-            if url_vars[name] != val:
-                _amb.add(name)
-                url_vars.pop(name, None)
-            return
-        url_vars[name] = val
+    def _url_var(name, pos):
+        v = _vars.get(name, pos)
+        if v and re.match(r"https?://[^'\"`\s]{4,200}$|/[A-Za-z0-9_\-./%~]{1,150}$", v) \
+                and not _STATIC_ASSET.search(v) and not _XML_NAMESPACE_HOST.search(v):
+            return v
+        return None
 
-    for m in _URL_VAR_ASSIGN.finditer(blob):
-        var_name = m.group(1)
-        url_value = m.group(3)
-
-        if not url_value.startswith(("http", "/")):
-            continue
-
-        if _STATIC_ASSET.search(url_value):
-            continue
-
-        if _XML_NAMESPACE_HOST.search(url_value):
-            continue
-        _put_urlvar(var_name, url_value)
-
-    rel_base_vars = {}
-    _amb_rel = set()
-
-    def _put_relvar(name, val):
-        if name in _amb_rel:
-            return
-        if name in rel_base_vars:
-            if rel_base_vars[name] != val:
-                _amb_rel.add(name)
-                rel_base_vars.pop(name, None)
-            return
-        rel_base_vars[name] = val
-
-    for m in _URL_VAR_RELATIVE_BASE.finditer(blob):
-        var_name = m.group(1)
-        stem_slash = m.group(3)
-        if _STATIC_ASSET.search(stem_slash):
-            continue
-
-        if var_name in url_vars or var_name in _amb:
-            continue
-        _put_relvar(var_name, stem_slash)
+    def _rel_var(name, pos):
+        v = _vars.get(name, pos)
+        if v and _REL_BASE_VALUE.match(v) and not _STATIC_ASSET.search(v):
+            return v
+        return None
 
     for m in _CONCAT_PATTERN.finditer(blob):
         var_name = m.group(1)
         endpoint_str = m.group(3)
 
-        if var_name in url_vars:
-            base = url_vars[var_name]
+        base = _url_var(var_name, m.start())
+        if base:
             full = _join_url(base, endpoint_str)
             if _STATIC_ASSET.search(full):
                 continue
@@ -873,8 +815,8 @@ def _extract_candidates_from_blob(blob, src_js):
             candidates.append((conf, "var_concat", full, hint))
             continue
 
-        if var_name in rel_base_vars:
-            base = rel_base_vars[var_name]
+        base = _rel_var(var_name, m.start())
+        if base:
             rel_path = base.rstrip("/") + "/" + endpoint_str.lstrip("/") if endpoint_str.startswith("/") else base + endpoint_str
             if _STATIC_ASSET.search(rel_path):
                 continue
@@ -893,9 +835,9 @@ def _extract_candidates_from_blob(blob, src_js):
         var_name = m.group(1)
         path = m.group(2)
         tail = m.group(3) or ""
-        if var_name not in url_vars:
+        base = _url_var(var_name, m.start())
+        if not base:
             continue
-        base = url_vars[var_name]
 
         tail_norm = _TEMPLATE_PLACEHOLDER.sub("{}", tail)
         full_path = path + tail_norm
@@ -926,6 +868,8 @@ def _extract_candidates_from_blob(blob, src_js):
                 url = _TEMPLATE_PLACEHOLDER.sub("{}", url)
             if "{" in url:
                 url = re.sub(r"\{[^{}]*\}", "{}", url)
+            if "${" in url:        # nested template cut in half; the evaluator handles it
+                continue
             if not re.search(r"[^\W_]", url):
                 continue
 

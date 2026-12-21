@@ -60,6 +60,35 @@ def safe_netloc(url, default_scheme="https"):
     std = 443 if scheme == "https" else 80
     return f"{hb}:{port}" if (port and port != std) else hb
 
+def origin_of(url):
+    """'https://h', 'https://h:8443' or 'http://h:8080' ('' if not an http(s) URL)."""
+    scheme = (safe_urlparse(url or "").scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    net = safe_netloc(url, scheme)
+    return f"{scheme}://{net}" if net else ""
+
+def source_target(src):
+    """Probe target for paths found in a JS file: 'host', 'host:8443' or 'http://host:8080'."""
+    src = (src or "").strip()
+    o = origin_of(src[6:] if src.startswith("[dyn] ") else src)
+    return o[8:] if o.startswith("https://") else o
+
+def http_only_hosts(meta_values):
+    """host[:port] values the JS referenced with http:// and never with https://.
+
+    js_live/js_candidate records store no scheme; consumers that send requests use this
+    instead of assuming https.
+    """
+    seen = {"http": set(), "https": set()}
+    for v in meta_values:
+        if v.startswith("js_endpoint="):
+            o = origin_of(v.rsplit("|", 1)[-1])
+            if o:
+                sch, net = o.split("://", 1)
+                seen[sch].add(net)
+    return seen["http"] - seen["https"]
+
 def normalize(data_type: str, value: str) -> str:
     if not value or not isinstance(value, str):
         raise NormalizeError(f"Boş veya geçersiz değer: {repr(value)}")

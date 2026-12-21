@@ -350,6 +350,10 @@ _JS_MAX_BYTES      = 16 * 1024 * 1024
 
 _LAST_STATUS = threading.local()
 
+def last_fetch_url():
+    """Address the last body of this thread really came from (after redirects); None if it was not fetched."""
+    return getattr(_LAST_STATUS, "url", None)
+
 def last_fetch_status():
     return getattr(_LAST_STATUS, "code", None)
 
@@ -450,6 +454,7 @@ def _js_cache_write(p, text):
 def get_text(url, timeout=None, retries=None, headers=None, expect_json=False,
              max_bytes=None, use_cache=False) -> str | None:
     _LAST_STATUS.code = None
+    _LAST_STATUS.url = None
 
     _cpath = _js_cache_path(url) if use_cache else None
     if _cpath:
@@ -509,6 +514,7 @@ def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
         try:
             code = resp.status_code
             _LAST_STATUS.code = code
+            _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
             if code in (400, 401, 403, 404, 410):
                 return None
             if code == 429 or code >= 500:
@@ -578,6 +584,7 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
         try:
             code = resp.status_code
             _LAST_STATUS.code = code
+            _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
             if code in (400, 401, 403, 404, 410):
                 return None
             if code == 429 or code >= 500:

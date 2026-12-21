@@ -438,11 +438,11 @@ def build_parser():
                              "extracted from JS (/api/proxy) and live-verify them. The main verifier misses "
                              "naive prefixes (/api,/v1); this module uses the correct prefix "
                              "(no FP/FN, baseline-protected). Prerequisite: --deep-js. Produces extra probes (opt-in)."))
-    g_js.add_argument("--deep-js-verify-max", type=int, default=0, metavar="N",
+    g_js.add_argument("--deep-js-verify-max", type=int, default=2000, metavar="N",
                       help=t("Deep JS verify azami toplam probe sayisi (volume korumasi). "
-                             "0 = varsayilan 2000. Cok endpoint'li hedefte 3000-5000 yap.",
+                             "Vars: 2000. 0 = SINIRSIZ (rate-limit riski). deep_js_verify ve reconstruct icin ayri ayri gecerli.",
                              "Max total probes for deep JS verify (volume guard). "
-                             "0 = default 2000. Raise to 3000-5000 on endpoint-heavy targets."))
+                             "Default: 2000. 0 = UNLIMITED (rate-limit risk). Applies to deep_js_verify and reconstruct separately."))
     g_js.add_argument("--js-only", action="store_true",
                       help=t("SADECE JS analizi modu: normal akış çalışır (pasif kaynaklar + subdomain "
                              "enum + crawler'lar katana/hakrawler/gau + historical) ama YALNIZCA JS'le "
@@ -1699,8 +1699,7 @@ def main():
                 try:
                     from modules.active.deep_js_verify import verify_deep_js_candidates
                     verify_deep_js_candidates(ds, prog, domain, threads=args.threads,
-                                              max_probes=(args.deep_js_verify_max
-                                                          if args.deep_js_verify_max > 0 else 2000),
+                                              max_probes=args.deep_js_verify_max,
                                               delay=args.js_verify_delay)
                     _deep_verify_ran = True
                 except Exception as e:
@@ -1722,8 +1721,7 @@ def main():
                                       delay=args.js_verify_delay,
 
                                       cross_verify=(args.deep_js_verify and not _skip_deepverify),
-                                      max_probes=(args.deep_js_verify_max
-                                                  if args.deep_js_verify_max > 0 else 2000),
+                                      max_probes=args.deep_js_verify_max,
                                       js_store=_js_store)
             except Exception as e:
                 prog.error(t(f"Endpoint reconstruct hatası: {e}", f"Endpoint reconstruct error: {e}"))
