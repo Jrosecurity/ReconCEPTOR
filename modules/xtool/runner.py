@@ -1352,7 +1352,7 @@ class XToolRunner:
         if ck and "cookie" not in seen:
             seen.add("cookie")
             out += ["-H", f"Cookie: {ck}"]
-        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.1"
+        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.2"
         ua = dh.get("User-Agent")
         if ua and ua != _BOT_UA and "user-agent" not in seen:
             out += ["-H", f"User-Agent: {ua}"]

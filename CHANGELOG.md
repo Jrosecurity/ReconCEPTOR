@@ -5,7 +5,22 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.1] - 2026-12-21
+## [1.2.2] - 2026-12-21
+
+### Fixed
+- **JavaScript analysis false negatives** — improved extraction of webpack and
+  Next.js chunks (named chunks, hashless references, numeric-id variants, and
+  cache-busted URLs) and broader secret detection (more key names, backtick
+  values, trailing-character keys) with fewer example/placeholder false drops.
+- **Endpoint verification targeting** — absolute-URL endpoints now keep their
+  original scheme and port, so live/dead results are attributed to the correct
+  service instead of a default `https` host.
+- Additional false-positive and parsing fixes across `deep_js`, `spa_routes`,
+  endpoint reconstruction, and the HAR analyzer.
+
+### Added
+- `core/js_parse.py`, `core/js_eval.py`, and `core/js_refs.py` — JavaScript
+  parsing, evaluation, and reference-resolution helpers.
 
 ### Fixed
 - **Complete English localization of report content** — all user-facing
