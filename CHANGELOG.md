@@ -1,0 +1,82 @@
+# Changelog
+
+All notable changes to ReconCEPTOR are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.2.0] - 2026-12-21
+
+### Changed
+- **Rebuilt the HTML report viewer** — the interactive `report.html` is now a
+  single self-contained, offline viewer with a dense professional UI: a
+  hierarchical/layered path-tree filter (include/exclude globs, e.g. only
+  `/api/v2/**` not `/api/v1/**`), multi-select category/severity/status chips
+  with live counts, plain+regex search, per-row selection with TXT/CSV/JSON
+  export, an always-visible Source column, sortable columns, virtualized
+  rendering for tens of thousands of rows, dark/light themes, keyboard
+  shortcuts, and a fixed results-scroll container (no more jump-to-top). The
+  viewer ships as `core/report_template.html`; `save_html` injects the scan
+  data into it. Bilingual (TR/EN) UI, XSS-safe (no `innerHTML` for data).
+
+## [1.1.3] - 2026-12-21
+
+### Fixed
+- **Reconstructed/Manual-Review merge** — endpoints that were reconstructed and
+  live-verified (e.g. `https://host/api/info`) are no longer also listed as
+  unresolved relative twins (`/api/info`) under Manual Review. The two sections
+  are now de-duplicated (verified-only, path/host-aware) across the terminal,
+  Markdown, and HTML reports, so a resolved endpoint appears once.
+- **WAF challenge parameter noise** — Incapsula/Imperva and Cloudflare challenge
+  query parameters (`cwudnsai`, `cinfo`, `incident_id`, `__cf_chl_*`, …) and
+  their challenge-resource URLs are filtered from discovered parameters, keeping
+  the parameter list to real application inputs.
+
+### Changed
+- **Passive subdomain robustness** — flaky passive sources now retry once more on
+  HTTP 429/5xx with backoff, reducing run-to-run subdomain variance.
+
+## [1.1.2] - 2026-12-16
+
+Reset release — repository re-initialized with fresh history under semantic
+versioning starting at 1.1.2.
+
+### Added
+- **Deep JS analysis** — literal and dynamic endpoint discovery across modern
+  frameworks (Nuxt, Next, Vite, React, Vue, Angular), Pinia/Vuex constant
+  tables, Supabase `.from()/.rpc()`, Firestore, baseURL reconstruction, SPA
+  route extraction, and source maps.
+- **Multi-apex scope** — authorize several apex domains in a single engagement
+  with strict, scope-aware host attribution.
+- **Offline HAR mode** (`--js-har`) — analyze JavaScript bodies captured from a
+  browser HAR with zero network traffic; optional `--js-har-fetch` and
+  `--js-har-verify` tiers for nested fetch and live endpoint verification.
+- **Standalone HAR endpoint verifier** — HAR-driven, offline endpoint
+  classification that distinguishes blocked, redirected, and live responses
+  behind WAF/Cloudflare without re-crawling.
+- **Isolated JS modes** — `--js-only` (JS-focused pipeline) and `--js-urls`
+  (analyze a supplied URL list).
+- **Live endpoint verification** — status-aware liveness probing that
+  distinguishes authenticated, blocked, and dead endpoints.
+- **Passive and active discovery** — subdomain enumeration, historical URL
+  mining, permutation, cloud bucket exposure (S3/GCS/Azure/Firebase), DNS
+  security intelligence (SPF/DMARC/CAA/MTA-STS/BIMI/DKIM/DNSSEC), subdomain
+  takeover, exposure, CORS, GraphQL, and 403 bypass checks.
+- **Secret detection** — content-verified key/token/connection-string finders
+  with optional live verification.
+- **Reporting** — interactive HTML report plus JSON, Markdown, and JSONL
+  outputs, with a diff/baseline monitoring mode.
+- Bilingual output (Turkish / English) and a live elapsed-time counter.
+- MIT License.
+
+### Changed
+- Extensive false-positive / false-negative hardening of the JavaScript
+  pipeline (literal/dynamic extraction, Supabase/Firestore detection, secret
+  classification, live verification, and HAR challenge detection) verified
+  against real-world targets and locked with behavioral regression tests.
+
+### Security
+- Strict scope enforcement: out-of-scope hosts are never probed, and
+  cloud-metadata / link-local hosts are blocked from HAR seeding.
+- Offline HAR and cache-only modes make no network requests, including
+  skipping API-key verification.

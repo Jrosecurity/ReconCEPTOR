@@ -1,0 +1,191 @@
+
+import re
+import ipaddress
+import hashlib
+from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
+
+class NormalizeError(Exception):
+    pass
+
+def safe_urlparse(url):
+    from urllib.parse import urlparse as _urlparse
+    try:
+        return _urlparse(url)
+    except Exception:
+        return _urlparse("")
+
+def safe_urljoin(base, url):
+    from urllib.parse import urljoin as _urljoin
+    try:
+        return _urljoin(base or "", url or "")
+    except Exception:
+        return ""
+
+def safe_host(url):
+    if not url or not isinstance(url, str):
+        return ""
+    try:
+        h = safe_urlparse(url if "//" in url else "//" + url).hostname
+    except ValueError:
+        return ""
+    return (h or "").lower().rstrip(".")
+
+def safe_host_port(url, default_scheme="https"):
+    if not url or not isinstance(url, str):
+        return "", (443 if default_scheme == "https" else 80)
+    pr = safe_urlparse(url if "//" in url else "//" + url)
+    scheme = (pr.scheme or default_scheme).lower()
+    try:
+        host = (pr.hostname or "").lower().rstrip(".")
+        port = pr.port
+    except ValueError:
+        host, port = "", None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return host, port
+
+def safe_netloc(url, default_scheme="https"):
+    if not url or not isinstance(url, str):
+        return ""
+    pr = safe_urlparse(url if "//" in url else "//" + url)
+    scheme = (pr.scheme or default_scheme).lower()
+    try:
+        host = (pr.hostname or "").lower().rstrip(".")
+        port = pr.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    hb = f"[{host}]" if ":" in host else host
+    std = 443 if scheme == "https" else 80
+    return f"{hb}:{port}" if (port and port != std) else hb
+
+def normalize(data_type: str, value: str) -> str:
+    if not value or not isinstance(value, str):
+        raise NormalizeError(f"Boş veya geçersiz değer: {repr(value)}")
+    value = value.strip()
+    if not value:
+        raise NormalizeError("Boşluktan ibaret değer")
+    dispatch = {
+        "subdomain": _normalize_subdomain, "url": _normalize_url,
+        "port": _normalize_port, "ip": _normalize_ip,
+        "technology": _normalize_technology, "secret": _normalize_secret,
+        "parameter": _normalize_parameter, "email": _normalize_email,
+        "meta": _normalize_meta,
+    }
+    fn = dispatch.get(data_type)
+    if not fn:
+        raise NormalizeError(f"Bilinmeyen veri tipi: {data_type}")
+    try:
+        return fn(value)
+    except NormalizeError:
+        raise
+    except Exception as e:
+        raise NormalizeError(f"Normalize hatası [{data_type}] {repr(value)}: {e}")
+
+def _normalize_subdomain(value: str) -> str:
+    value = re.sub(r"^https?://", "", value, flags=re.IGNORECASE)
+    value = value.split("/")[0].split("?")[0].split("#")[0].split(":")[0]
+    value = value.lower().rstrip(".").lstrip("*.")
+    if not value:
+        raise NormalizeError("Subdomain boş")
+    if ".." in value or value.startswith(".") or value.endswith("."):
+        raise NormalizeError(f"Geçersiz nokta dizilimi: {value}")
+
+    labels = value.split(".")
+    if len(labels) < 2:
+        raise NormalizeError(f"Tek etiketli host: {value}")
+    for lbl in labels:
+
+        if not re.match(r"^(?![-_])[a-z0-9_-]{1,63}(?<!-)$", lbl):
+            raise NormalizeError(f"Geçersiz etiket: {lbl!r} ({value})")
+    return value
+
+def _normalize_url(value: str) -> str:
+    import posixpath
+
+    if value.startswith("//"):
+        value = "https:" + value
+    elif not value.lower().startswith(("http://", "https://")):
+        value = "https://" + value
+    parts = urlsplit(value)
+
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path or "/"
+
+    path = posixpath.normpath(path)
+    if value.rstrip("/").endswith(path) and value.endswith("/") and path != "/":
+        pass
+    path = re.sub(r"/{2,}", "/", path)
+    if path != "/":
+        path = path.rstrip("/")
+
+    q = parse_qsl(parts.query, keep_blank_values=True)
+    query = urlencode(sorted(q), doseq=True)
+    out = urlunsplit((scheme, netloc, path, query, ""))
+    if not out:
+        raise NormalizeError(f"URL normalize edilemedi: {value}")
+    return out
+
+def _normalize_port(value: str) -> str:
+    digits = re.sub(r"[^0-9]", "", value.split("/")[0])
+    if not digits:
+        raise NormalizeError("Port boş")
+    port = int(digits)
+    if not (1 <= port <= 65535):
+        raise NormalizeError(f"Geçersiz port: {port}")
+    return str(port)
+
+def _normalize_ip(value: str) -> str:
+    value = value.strip()
+    parts = value.split(".")
+    if len(parts) == 4:
+        try:
+            value = ".".join(str(int(p)) for p in parts)
+        except ValueError:
+            pass
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise NormalizeError(f"Geçersiz IP: {value}")
+
+def _normalize_technology(value: str) -> str:
+    value = re.sub(r"\s+", " ", value.strip())
+    if not value:
+        raise NormalizeError("Teknoloji boş")
+    return value[:120]
+
+def _normalize_secret(value: str) -> str:
+    if ":" in value:
+        label, raw = value.split(":", 1)
+        label = label.strip() or "secret"
+    else:
+        label, raw = "secret", value
+    raw = raw.strip()
+    if len(raw) < 6:
+        raise NormalizeError("Secret çok kısa, muhtemelen false positive")
+    return f"{label} = {raw}"
+
+def _normalize_parameter(value: str) -> str:
+    value = value.lstrip("?&").split("=")[0].lower().strip()
+    if not value:
+        raise NormalizeError("Parametre boş")
+    if not re.match(r"^[a-z0-9_\-\[\]\.]+$", value):
+        raise NormalizeError(f"Geçersiz parametre: {value}")
+    if len(value) > 60:
+        raise NormalizeError("Parametre fazla uzun")
+    return value
+
+def _normalize_email(value: str) -> str:
+    value = value.lower().strip()
+    if not re.match(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$", value):
+        raise NormalizeError(f"Geçersiz email: {value}")
+    return value
+
+def _normalize_meta(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise NormalizeError("Meta değer boş")
+
+    return value[:4000]

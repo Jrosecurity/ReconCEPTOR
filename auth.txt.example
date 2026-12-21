@@ -1,0 +1,28 @@
+# ══════════════════════════════════════════════════════════════════════════
+#  ReconCEPTOR — authenticated-scan header file (--headers-file auth.txt)
+# ══════════════════════════════════════════════════════════════════════════
+#  RULES:
+#   • One header per line:   Name: Value     (first ':' splits; ':' in value kept)
+#   • Lines starting with '#' and BLANK lines are skipped
+#   • An invalid line (no ':') is warned about and skipped — the scan continues
+#   • Headers are sent ONLY to the target apex + its subdomains
+#     (never to 3rd parties like crt.sh/wayback/AWS/GitHub/Shodan → no token leak)
+#   • Merged with CLI -H / --cookie; if the SAME header conflicts, CLI wins
+# ──────────────────────────────────────────────────────────────────────────
+
+# ── 1) Session cookie (most common) ────────────────────────────────────────
+# Browser DevTools → Network → any request → Request Headers → Cookie
+Cookie: session=eyJhbGciOiJIUzI1NiJ9...; csrftoken=abc123; remember_me=xyz
+
+# ── 2) OR a Bearer / JWT token (for API-based SPAs) ────────────────────────
+# Note: you can provide both Cookie and Authorization; both are sent.
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SIGNATURE
+
+# ── 3) API key / app-specific headers ──────────────────────────────────────
+X-Api-Key: <your-api-key>
+X-Client-Id: web-dashboard
+X-Tenant: acme-corp
+
+# ── 4) IP / forwarded headers (some authenticated bypass scenarios) ────────
+# X-Forwarded-For: 127.0.0.1
+# X-Real-IP: 10.0.0.1

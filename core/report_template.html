@@ -1,0 +1,2344 @@
+<!--
+  ReconCEPTOR offline report viewer
+  The sole injection marker is /* + __RECONCEPTOR_DATA__ + */ without spaces or plus signs.
+  Replace it with const META = {...}; const UI = {...}; const DATA = [...]; in that order.
+  Serialize as JSON, escaping every < as \u003c before embedding in the HTML script element
+  (including in UI and META). Only the generator may supply code. Missing inputs give an empty report.
+
+  Additional UI keys, with built-in English and Turkish fallbacks
+  report, filters, results, close, clearSelection, clearSearch, loading, indexing, exactCodes,
+  critical, high, medium, low, info, priority, extra, links, matched, paths, findPath, onlyPath,
+  expandBranch, collapseBranch,
+  treeHint, pathHint, pathRules, noPaths, noBranches, pathHelp, showDetail, hideDetail,
+  invalidRegex, slowRegex, searching, filtered, textField, urls, copied, manualCopy,
+  noUrls, saved, keyboard, move, toggleRow, open, escape, sort, ascending, descending,
+  resize, rows, moreCategories, previousCategories, other, reconSurface, jsAnalysis,
+  secrets, vulnerabilities, and type_<raw category id> for category names.
+
+  Rows keep their input index as ID. Empty severity is None. Priority is shown separately.
+  Counts inside a facet include all other filters, so unselected alternatives remain available.
+  All explicitly enables every category. Initially and with zero choices, categories are unrestricted.
+  Paths are case-sensitive, exclude query and fragment, preserve percent encoding, and ignore
+  empty segments. Include rules form a union, excludes win. Only an include requires an endpoint.
+  Escape literal commas, backslashes and asterisks with a backslash. A branch includes its root.
+  Exports preserve raw JSON rows. CSV includes input columns and extracted status, with spreadsheet
+  formula protection. URL lists use nonempty primary links, and text records occupy one line each.
+-->
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2310161b'/%3E%3Cpath d='M6 25V7h14l5 5-5 5H10m6 0 9 9' fill='none' stroke='%2356e1bb' stroke-width='3'/%3E%3C/svg%3E">
+<title>ReconCEPTOR</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg:#0e1116; --panel:#13171d; --sub:#171c23; --field:#0e1218; --raised:#1c222b;
+  --hover:#202730; --line:#2b323c; --hair:#212731; --edge:#414b59;
+  --text:#e9edf3; --ink:#cbd2dc; --muted:#9ba8b9; --dim:#8a97aa; --ghost:#69788c;
+  --accent:#62e1c0; --accentText:#09261e; --fill:#16322f; --active:#214740; --outline:#357f70;
+  --critical:#ff7587; --high:#ffa263; --medium:#f1ce68; --low:#80b8ff; --info:#b5c1d1;
+  --r:#391f2a; --o:#382820; --y:#332e1d; --b:#192c43; --g:#242c37;
+  --mark:#ffd676; --markInk:#251c09; --shadow:0 12px 40px #0006;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Lato",Arial,sans-serif;
+  --mono:"SFMono-Regular",Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;
+  --side:310px; --rh:40px; --th:36px; --twig:29px;
+}
+:root[data-theme="light"] {
+  color-scheme:light;
+  --bg:#fff; --panel:#f6f8fa; --sub:#f0f3f6; --field:#fff; --raised:#fff;
+  --hover:#eaf0f5; --line:#d6dde5; --hair:#e5e9ef; --edge:#a8b4c3;
+  --text:#17212c; --ink:#354151; --muted:#516175; --dim:#5b697b; --ghost:#737f8c;
+  --accent:#006951; --accentText:#fff; --fill:#def5ec; --active:#c7ecdf; --outline:#58a792;
+  --critical:#b11d3c; --high:#a14208; --medium:#835907; --low:#165caf; --info:#4d5d71;
+  --r:#ffe8ed; --o:#ffefe2; --y:#fcf3d9; --b:#e4efff; --g:#e9eef4;
+  --mark:#ffe189; --markInk:#251c09; --shadow:0 12px 42px #23334820;
+}
+* {box-sizing:border-box; scrollbar-width:thin; scrollbar-color:var(--edge) transparent}
+html,body {margin:0; height:100%; overflow:hidden}
+body {font:13px/1.4 var(--sans); background:var(--bg); color:var(--text); font-variant-numeric:tabular-nums; -webkit-font-smoothing:antialiased}
+button,input,textarea,select {font:inherit; color:inherit; margin:0}
+button,select,input[type="checkbox"],a {cursor:pointer; touch-action:manipulation}
+button {border:1px solid transparent; border-radius:5px; background:none; display:inline-flex; align-items:center;
+  justify-content:center; gap:7px; color:var(--ink); font-weight:600; padding:0 8px; height:30px; white-space:nowrap; flex-shrink:0}
+button:hover:not(:disabled) {background:var(--hover); color:var(--text)}
+button:disabled, input:disabled {opacity:.46; cursor:default}
+button[aria-pressed="true"],button[aria-pressed="true"]:hover {color:var(--accent); background:var(--fill); border-color:var(--outline)}
+a {color:var(--accent); text-decoration:none}
+a:hover {text-decoration:underline}
+:focus-visible {outline:2px solid var(--accent); outline-offset:-2px; border-radius:4px}
+::selection {background:var(--accent); color:var(--accentText)}
+::placeholder {color:var(--dim); opacity:1}
+input,textarea,select {background:var(--field); border:1px solid var(--edge); border-radius:5px; min-width:0}
+input[type="checkbox"] {appearance:none; width:15px; height:15px; background:var(--field); display:grid; place-content:center;
+  border:1px solid var(--ghost); border-radius:3px; flex:none}
+input[type="checkbox"]:hover {border-color:var(--accent)}
+input[type="checkbox"]:checked,input[type="checkbox"]:indeterminate {background:var(--accent); border-color:var(--accent)}
+input[type="checkbox"]:checked::before {content:""; width:7px; height:4px; border:solid var(--accentText);
+  border-width:0 0 2px 2px; transform:translateY(-1px) rotate(-45deg)}
+input[type="checkbox"]:indeterminate::before {content:""; width:8px; height:2px; background:var(--accentText); transform:none; border:0}
+input[type="checkbox"]:focus-visible {outline-offset:2px}
+[hidden] {display:none!important}
+h1,h2,h3,p {margin:0}
+svg.ico {width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none; pointer-events:none}
+.sr {position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+.num,code,kbd,.mono {font-family:var(--mono); font-variant-ligatures:none}
+.num {font-size:12px; font-weight:500; letter-spacing:-.25px}
+.trunc {overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; unicode-bidi:isolate}
+.flex {display:flex; align-items:center}
+.spacer {flex:1}
+.iconBtn {width:31px; padding:0; color:var(--muted)}
+.iconBtn .ico {width:18px; height:18px}
+.small {width:24px; height:24px; border-radius:4px; padding:0}
+.small .ico {width:14px; height:14px}
+.solid,.solid:hover:not(:disabled) {background:var(--accent); color:var(--accentText); border-color:transparent; font-weight:700}
+.solid:hover:not(:disabled) {filter:brightness(1.09)}
+.solid:focus-visible {outline-color:var(--accentText); outline-offset:-4px}
+.minor {border-color:var(--line); background:var(--sub)}
+.textBtn {font-size:12px; padding:0 5px; height:24px; color:var(--muted); font-weight:500}
+.textBtn:hover:not(:disabled) {color:var(--accent)}
+.kicker {text-transform:uppercase; font-weight:750; font-size:10.5px; letter-spacing:1.05px; color:var(--muted)}
+kbd {display:inline-flex; align-items:center; justify-content:center; min-width:19px; height:20px; padding:0 5px;
+  background:var(--sub); border:1px solid var(--edge); border-radius:4px; font-size:11px; color:var(--ink)}
+[data-tone="critical"] {--tone:var(--critical); --tint:var(--r)}
+[data-tone="high"] {--tone:var(--high); --tint:var(--o)}
+[data-tone="medium"] {--tone:var(--medium); --tint:var(--y)}
+[data-tone="low"] {--tone:var(--low); --tint:var(--b)}
+[data-tone="info"] {--tone:var(--info); --tint:var(--g)}
+[data-tone="none"] {--tone:var(--muted); --tint:transparent}
+[data-tone="ok"] {--tone:var(--accent); --tint:var(--fill)}
+.dot {display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--tone,var(--muted)); flex:none}
+[data-tone="none"] .dot {border:1px solid var(--dim)}
+#app {height:100%; display:flex; flex-direction:column; min-width:0}
+header {flex:none; background:var(--panel)}
+.top {gap:12px; padding:0 20px; height:62px; border-bottom:1px solid var(--line)}
+.brand {gap:9px; flex:none; user-select:none}
+.logo {color:var(--accent); width:29px; height:29px}
+.word {font-size:17px; font-weight:680; letter-spacing:-.5px}
+.word b {font-weight:850; letter-spacing:-.35px}
+.sep {height:20px; width:1px; background:var(--line); margin:0 5px; flex:none}
+.scope {gap:9px; min-width:0; margin-right:auto}
+.scope .ico {color:var(--muted); width:17px; height:17px}
+#domain {font-size:15px; font-weight:600; letter-spacing:-.4px}
+#searchBox {flex:0 1 472px; min-width:205px; gap:3px; border:1px solid var(--edge); background:var(--field);
+  height:36px; padding:0 4px 0 10px; border-radius:6px; position:relative; color:var(--muted)}
+#searchBox:focus-within {border-color:var(--accent); box-shadow:0 0 0 2px var(--fill)}
+#searchBox.error {border-color:var(--critical)}
+#searchInput {border:0; background:none; padding:0 5px; flex:1; outline:none; color:var(--text); height:100%}
+#searchBox kbd {margin-right:5px}
+#searchBox button {height:26px; width:28px; color:var(--muted); font:600 13px var(--mono); padding:0; border-radius:4px}
+#searchBox button[aria-pressed="true"] {color:var(--accent)}
+#searchBox .sep {margin:0 2px; height:17px}
+#searchError {position:absolute; top:calc(100% + 6px); left:0; min-width:100%; padding:8px 12px; background:var(--r);
+  border:1px solid var(--critical); border-radius:5px; color:var(--critical); z-index:12; box-shadow:var(--shadow); overflow-wrap:anywhere}
+#exportTop {height:36px; padding:0 12px}
+#exportTop .ico:last-child {width:13px}
+.utility {gap:3px}
+#helpBtn {font:600 14px var(--sans)}
+#helpBtn .ico {width:19px; height:19px}
+.overview {height:47px; padding:0 20px; gap:13px; border-bottom:1px solid var(--line); background:var(--bg)}
+.overviewLeft {gap:14px; flex:1; overflow-x:auto; scrollbar-width:none; white-space:nowrap}
+.total {gap:9px; color:var(--muted); font-weight:600}
+#total {font-weight:700; font-size:16px; color:var(--text); letter-spacing:-.6px}
+#summary {gap:6px}
+.pill {font-size:12px; height:25px; padding:0 8px; gap:6px; background:var(--tint); color:var(--tone); border-radius:5px; font-weight:650}
+.pill:hover:not(:disabled),.pill[aria-pressed="true"],.pill[aria-pressed="true"]:hover {background:var(--tint); border-color:var(--tone); color:var(--tone)}
+.pill .num {font-weight:700}
+.pill .dot {width:6px; height:6px}
+.stamp {gap:6px; white-space:nowrap; color:var(--dim); font-size:12px; margin-left:auto; flex:none}
+.stamp time {color:var(--muted)}
+.stamp .ico {width:14px; height:14px}
+.jump {position:relative; font-size:12px; font-weight:600; padding:0 9px; height:29px; gap:7px; color:var(--ink); border:1px solid var(--line); border-radius:5px}
+.jump .ico {width:14px; height:14px; color:var(--muted)}
+.jump select {position:absolute; inset:0; width:100%; opacity:0}
+.jump:hover {background:var(--hover)}
+.jump:focus-within {outline:2px solid var(--accent)}
+
+.rail {display:flex; position:relative; background:var(--panel); height:80px; border-bottom:1px solid var(--line); flex:none}
+.railGroup {flex:none; padding:10px 15px 9px; align-self:stretch}
+.railGroup+.railGroup {border-left:1px solid var(--line)}
+.railGroup .kicker {gap:6px; height:16px; margin-bottom:8px}
+#categories .kicker {position:sticky; left:10px; width:fit-content}
+.railGroup .kicker .ico {width:14px; height:14px}
+#pinned {background:var(--panel); position:sticky; left:0; z-index:1; border-right:1px solid var(--line); padding-left:19px}
+#categories {display:flex; overflow:auto hidden; flex:1; overscroll-behavior-x:contain; scrollbar-width:thin}
+.chips {gap:6px}
+.chip {flex:none; height:29px; gap:9px; color:var(--ink); background:var(--sub); border:1px solid var(--line);
+  padding:0 9px; font-size:12px; font-weight:550; border-radius:5px}
+.chip .num {color:var(--muted); font-size:11px; font-weight:500}
+.chip[aria-pressed="true"] .num {color:inherit}
+.chip:hover:not(:disabled) {border-color:var(--edge)}
+#allChip {min-width:80px; justify-content:space-between}
+#railNav {border-left:1px solid var(--line); padding:0 7px; gap:2px; flex:none}
+#railNav button {width:26px}
+#railNav .ico {width:16px; height:16px}
+
+.workspace {flex:1; display:flex; min-height:0; position:relative}
+#filters {width:var(--side); flex:none; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0}
+.bar {display:flex; align-items:center; padding:0 14px; gap:9px; border-bottom:1px solid var(--line); height:47px; flex:none}
+.bar h2 {font-size:14px; font-weight:700; letter-spacing:-.15px}
+.bar>.ico {color:var(--muted)}
+#sideHead {padding:0 12px 0 17px}
+#sideHead .iconBtn {width:26px}
+#filterCount {background:var(--fill); color:var(--accent); font-size:11px; border-radius:4px; padding:2px 6px}
+#filterScroll {flex:1; display:flex; min-height:0; flex-direction:column; overflow:auto; overscroll-behavior:contain}
+.block {padding:11px 15px 14px; border-bottom:1px solid var(--line); flex:none}
+.sectionTitle {height:24px; gap:6px; margin-bottom:8px}
+.disclosure {color:var(--muted); gap:5px; height:24px; padding:0 3px; margin-left:-4px}
+.disclosure .ico {width:13px; height:13px}
+[aria-expanded="false"]>.down {transform:rotate(-90deg)}
+.block.fold {padding-top:7px; padding-bottom:7px}
+.block.fold .sectionTitle {margin:0}
+.block.fold .facetGrid,.block.fold .textBtn,.block.fold #codes {display:none}
+.facetGrid {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px 6px}
+.facetGrid .chip {gap:7px; justify-content:flex-start; min-width:0; height:28px; background:var(--field)}
+.facetGrid .num {margin-left:auto}
+.facetGrid [aria-pressed="true"] {background:var(--tint,var(--fill)); border-color:var(--tone,var(--outline)); color:var(--tone,var(--accent))}
+.facetGrid [data-tone="none"][aria-pressed="true"] {background:var(--g)}
+#buckets {grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px}
+#buckets .chip {flex-direction:column; align-items:center; justify-content:center; padding:2px; height:44px; gap:1px}
+#buckets .num {margin:0}
+#buckets .name,#codes .name {font-family:var(--mono); color:var(--tone,var(--ink)); font-size:12px; font-weight:700}
+#statusList [data-partial="true"] {border-color:var(--tone); border-style:dashed}
+#showCodes {gap:3px; padding-right:0}
+#showCodes .ico {height:13px; width:13px}
+#codes {margin-top:7px; display:flex; flex-wrap:wrap; gap:5px; max-height:105px; overflow:auto}
+#codes button {height:25px; padding:0 7px; gap:6px}
+#pathSection {display:flex; flex-direction:column; flex:1 0 248px; min-height:248px}
+.pathHead {padding:12px 12px 5px 16px; gap:6px; flex:none}
+.pathHead>.ico {width:15px; color:var(--muted)}
+#pathCount {color:var(--accent); margin-left:3px}
+.legend {padding:0 16px 7px; gap:13px; color:var(--muted); font-size:11.5px}
+.legend span {gap:4px}
+.legend .ico {width:13px; height:13px; stroke-width:2.2}
+.positive {color:var(--accent)}
+.negative {color:var(--critical)}
+#pathFind {margin:2px 14px 8px; padding:5px 8px; font-size:12px}
+#tree {position:relative; flex:1; min-height:74px; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; padding:0 7px}
+#treeBody {position:relative}
+.branch {display:flex; align-items:center; height:var(--twig); position:absolute; width:100%; top:0; border-radius:4px; padding-right:5px; gap:2px}
+.branch:hover,.branch:focus-within {background:var(--hover)}
+#tree:focus-visible .branch.current {outline:1px solid var(--accent); outline-offset:-1px}
+.branch.inPath {background:var(--fill)}
+.branch.outPath {background:var(--r)}
+.branch .name {justify-content:flex-start; color:var(--ink); flex:1; min-width:0; padding:0 3px; font:12.5px var(--mono); height:26px; gap:6px}
+.branch .name:hover {background:transparent; color:var(--accent)}
+.branch .name .ico {height:14px; width:14px; color:var(--dim)}
+.branch .opener {width:19px; height:23px}
+.branch .opener .ico {width:13px; height:13px}
+.branch .num {font-size:11px; color:var(--muted); margin:0 7px}
+.branch .add,.branch .sub {width:22px; height:22px; border-radius:4px; color:var(--muted)}
+.branch .add:hover,.branch .add[aria-pressed="true"],.inPath .name,.branch.through .name .ico {color:var(--accent)}
+.branch .sub:hover,.branch .sub[aria-pressed="true"],.outPath .name,.branch.banned .name .ico {color:var(--critical)}
+.branch .sub[aria-pressed="true"] {border-color:var(--critical); background:var(--r)}
+.branch .add[aria-pressed="true"] {border-color:var(--accent)}
+.branch .name .ico,.branch .add .ico,.branch .sub .ico {width:14px; height:14px}
+.branch .guide {height:100%; flex:none; background:repeating-linear-gradient(90deg, transparent 0 9px,var(--line) 9px 10px,transparent 10px 15px)}
+#treeMsg {position:absolute; inset:10px; display:grid; place-content:center; color:var(--muted); text-align:center; font-size:12px}
+.patterns {padding:9px 15px 12px; border-top:1px solid var(--line); flex:none}
+.patterns label {font-size:12px; font-weight:650; color:var(--ink); margin-right:auto}
+.patterns .textBtn {height:21px}
+#apply {color:var(--accent)}
+#raw {display:block; width:100%; margin-top:6px; height:50px; resize:vertical; min-height:36px; max-height:24vh;
+  font:12px/1.45 var(--mono); border-color:var(--edge); padding:7px 9px; color:var(--ink)}
+#shade {position:fixed; inset:0; background:#02050988; z-index:18}
+
+main {flex:1; min-width:0; display:flex; flex-direction:column; background:var(--bg)}
+#resultsBar {padding:0 16px; gap:9px}
+#resultsCount {color:var(--accent); background:var(--fill); padding:2px 6px; border-radius:4px; font-size:12px; font-weight:650}
+#openPanel {margin-left:-5px}
+#activeFilters {flex:1; min-width:0; overflow-x:auto; gap:5px; scrollbar-width:none; padding-left:3px}
+#activeFilters button {height:24px; padding:0 6px; font-size:11.5px; color:var(--ink); background:var(--sub); border-color:var(--line); gap:5px}
+#activeFilters button:hover {border-color:var(--edge)}
+#activeFilters .trunc {max-width:145px}
+#activeFilters .ico {width:12px; height:12px; color:var(--muted)}
+#picked {gap:6px; color:var(--accent); white-space:nowrap; font-size:12px; font-weight:650}
+#picked button {color:var(--accent)}
+#picked .sep {margin-right:1px}
+#expandAll {font-size:12px; color:var(--muted); gap:6px; padding:0 4px; height:28px}
+#expandAll .ico {width:15px; height:15px}
+#results {position:relative; min-height:0; flex:1; overflow:auto; overflow-anchor:none; overscroll-behavior:contain; scrollbar-gutter:stable}
+#table {min-width:var(--gridMin); width:100%}
+.grid {display:grid; grid-template-columns:var(--cols); align-items:center}
+#head {position:sticky; top:0; z-index:4; background:var(--sub); height:var(--th); border-bottom:1px solid var(--line); box-shadow:0 2px 3px #0000000a}
+.hcell {position:relative; min-width:0; height:100%; display:flex; align-items:center}
+.hcell:first-child {padding-left:15px}
+.sort {height:100%; justify-content:flex-start; border-radius:0; padding:0 9px; gap:5px; width:100%; color:var(--muted); font-size:12px; font-weight:650}
+.hcell:first-child .sort {width:18px; padding:0 2px}
+.sort .ico {width:12px; height:12px; color:var(--ghost)}
+[aria-sort]:not([aria-sort="none"]) .sort,[aria-sort]:not([aria-sort="none"]) .sort .ico {color:var(--accent)}
+.resize {position:absolute; z-index:1; right:-3px; top:4px; bottom:4px; width:7px; cursor:col-resize; touch-action:none}
+.resize::after {content:""; width:1px; background:var(--line); height:60%; top:20%; left:3px; position:absolute}
+.resize:hover::after,.resize:focus::after,.resize.drag::after {background:var(--accent); height:100%; top:0}
+body.dragging {cursor:col-resize; user-select:none}
+#body {position:relative; overflow-anchor:none}
+.record {position:absolute; left:0; right:0; top:0; background:var(--bg); contain:layout style}
+.record:hover,.record:focus-within {background:var(--panel)}
+.record.picked {background:var(--fill)}
+.record.picked:hover {background:var(--active)}
+.record.cursor {box-shadow:inset 3px 0 var(--accent); background-color:var(--sub)}
+.record.cursor.picked {background:var(--active)}
+.cells {height:var(--rh); border-bottom:1px solid var(--hair)}
+.cell {display:flex; align-items:center; gap:6px; min-width:0; padding:0 10px; white-space:nowrap; overflow:hidden; color:var(--ink)}
+.cell:first-child {padding-left:15px}
+.badge {display:inline-flex; align-items:center; max-width:100%; height:21px; padding:0 7px; gap:6px; font-size:11.5px; font-weight:650; border-radius:4px; color:var(--tone); background:var(--tint)}
+.badge .dot {width:6px; height:6px}
+.kind {max-width:100%; padding:2px 6px; border:1px solid var(--line); background:var(--sub); color:var(--ink); font-size:11.5px; line-height:15px; font-weight:550; border-radius:4px}
+.value,.host,.source,.http {font:12px/1.5 var(--mono); font-variant-ligatures:none}
+.value {font-size:12.5px; color:var(--text)}
+.value a {display:inline-flex; gap:6px; align-items:center; min-width:0; color:inherit; height:28px}
+.value .ico {color:var(--dim); width:13px; height:13px}
+.value a:hover,.value a:hover .ico {color:var(--accent)}
+.http {color:var(--tone); font-weight:600; gap:7px}
+.http .dot {height:5px; width:5px; border-radius:1px}
+.host,.detail {color:var(--muted)}
+.detail {font-size:12.5px; gap:2px; padding-right:8px}
+.detail>.trunc {flex:1}
+.missing {color:var(--dim); font-size:13px; font-weight:400}
+.detailToggle {width:25px; height:25px; color:var(--dim)}
+.detailToggle .ico {width:15px; height:15px}
+.detailToggle[aria-expanded="true"] {color:var(--accent)}
+mark {background:var(--mark); color:var(--markInk); border-radius:2px}
+.inspect {display:grid; grid-template-columns:116px minmax(0,1fr); gap:7px 12px; padding:14px 22px 16px 55px;
+  background:var(--panel); border-bottom:1px solid var(--line); box-shadow:inset 3px 0 var(--outline); font-size:13px}
+.inspect .key {color:var(--muted); font-size:12px; padding-top:1px; overflow-wrap:anywhere}
+.inspect .data {overflow-wrap:anywhere; white-space:pre-wrap; color:var(--text); unicode-bidi:plaintext}
+.inspect .mono {font-size:12.5px}
+.inspect .data a,.inspect .data .address {display:block; width:fit-content; max-width:100%}
+#tableArea {display:flex; flex-direction:column; flex:1; min-height:0; position:relative}
+#empty {position:absolute; inset:var(--th) 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:14px; padding:15px; pointer-events:none}
+#empty .ico {width:42px; height:42px; stroke-width:1.15; color:var(--dim)}
+#empty h3 {font-size:15px; color:var(--muted); letter-spacing:-.15px}
+#empty button {pointer-events:auto}
+footer {height:33px; border-top:1px solid var(--line); flex:none; background:var(--panel); padding:0 15px; color:var(--muted); font-size:11.5px; gap:12px}
+#range {display:flex; gap:8px; align-items:center; white-space:nowrap}
+#spanRows {font:11.5px var(--mono); color:var(--ink)}
+#hints {margin-left:auto; gap:16px; overflow:hidden; white-space:nowrap}
+#hints span {gap:5px}
+#hints kbd {height:17px; padding:0 3px; min-width:16px; font-size:10px; border-color:var(--line); border-radius:3px}
+
+dialog {color:var(--text); background:var(--panel); border:1px solid var(--edge); border-radius:9px; padding:0; width:min(440px,94vw); max-height:90vh; box-shadow:var(--shadow)}
+dialog::backdrop {background:#04080e9c}
+.dialogHead {padding:12px 14px 12px 20px; border-bottom:1px solid var(--line); gap:10px}
+.dialogHead .ico {color:var(--muted)}
+.dialogHead h2 {font-size:16px}
+.dialogMain {padding:18px 20px 20px}
+.dialogMain h3 {margin-bottom:10px}
+#helpRows {display:grid; grid-template-columns:auto 1fr; gap:9px 18px; align-items:center; margin-bottom:18px}
+#helpRows .flex {gap:5px}
+.pathHelp {color:var(--ink); padding-top:15px; border-top:1px solid var(--line)}
+.pathHelp p {margin:8px 0; line-height:1.55}
+.pathHelp code {color:var(--accent); font-size:12px; overflow-wrap:anywhere}
+#exportScope {display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:15px}
+#exportScope .chip {justify-content:center; height:35px; font-size:13px}
+.exportAction {justify-content:flex-start; text-align:left; height:36px; width:100%; font-weight:550; gap:11px}
+.exportAction .ico {color:var(--muted)}
+.exportAction:hover .ico {color:var(--accent)}
+.exportAction .suffix {margin-left:auto; color:var(--dim); font:11px var(--mono)}
+.exportSection {border-top:1px solid var(--line); padding:11px 0 0; margin-top:10px}
+.txtRow {gap:8px}
+.txtRow .exportAction {flex:1}
+#txtField {font-size:12px; padding:4px; max-width:45%}
+#copyFallback {width:100%; height:112px; padding:8px; font:12px var(--mono); margin-top:10px}
+#exportMsg {font-size:12px; color:var(--accent); overflow-wrap:anywhere}
+#exportMsg:not(:empty) {padding-top:10px}
+#toast {position:fixed; bottom:48px; left:50%; transform:translateX(-50%); background:var(--raised); border:1px solid var(--edge); color:var(--text); box-shadow:var(--shadow); padding:10px 14px; border-radius:6px; z-index:25}
+#loader {position:fixed; inset:0; background:var(--bg); display:grid; place-content:center; justify-items:center; z-index:30; gap:12px}
+#loader .logo {width:42px; height:42px}
+#loader .word {font-size:19px}
+#loadText {font-size:12px; color:var(--muted)}
+progress {height:4px; width:220px; accent-color:var(--accent)}
+.busy {width:14px; height:14px; border-radius:50%; border:2px solid var(--edge); border-top-color:var(--accent); animation:spin .75s linear infinite; flex:none}
+@keyframes spin {to{transform:rotate(360deg)}}
+@media (min-width:1650px) {
+  :root {--side:336px}
+  .value {font-size:13px}
+}
+@media (max-width:1240px) {
+  :root {--side:286px}
+  #searchBox {flex-basis:380px}
+  .stamp span {display:none}
+}
+@media (max-width:1120px) {
+  #filters {position:fixed; top:0; bottom:0; left:0; width:min(340px,94vw); z-index:20; box-shadow:var(--shadow)}
+  #searchBox {flex-basis:320px}
+}
+@media (max-width:850px) {
+  .top {gap:8px; padding:0 12px}
+  .word {font-size:15px}
+  .brand {gap:6px}
+  .top .sep {margin:0}
+  .scope .ico,#exportTop span,#exportTop .ico:last-child {display:none}
+  #searchBox {flex-basis:260px}
+  .overview {padding:0 12px; gap:9px}
+  .jump span {display:none}
+  #hints {gap:9px}
+  #filters .block {padding-left:16px; padding-right:16px}
+}
+@media (max-width:680px) {
+  .top {height:96px; display:grid; grid-template-columns:auto 1px 1fr auto auto; grid-template-rows:40px 36px; padding:6px 11px 10px; gap:4px 8px}
+  .brand .logo {width:24px; height:24px}
+  .scope {margin:0}
+  #domain {font-size:13px}
+  #searchBox {grid-row:2; grid-column:1/-1; width:100%; height:34px}
+  #exportTop {height:30px; width:32px; padding:0}
+  .utility {gap:0}
+  .utility button {width:28px}
+  .overview {height:40px}
+  .overviewLeft {gap:8px}
+  .overviewLeft .sep {display:none}
+  .pill {height:22px; font-size:11px; gap:4px; padding:0 6px}
+  #total {font-size:14px}
+  .total {gap:5px}
+  .jump {padding:0 5px; gap:2px; height:26px}
+  .rail {height:68px}
+  .railGroup {padding:6px 10px}
+  .railGroup .kicker {margin-bottom:6px; font-size:10px}
+  #pinned {padding-left:10px}
+  #allChip {min-width:68px}
+  #railNav {padding:0 1px; flex-direction:column; justify-content:center}
+  #railNav button {height:27px}
+  #railNav button:last-child {order:-1}
+  #resultsBar {height:41px; padding:0 8px; gap:5px}
+  #openPanel {margin:0}
+  #expandAll span,#hints,#picked .sep {display:none}
+  #picked {gap:2px}
+  #picked button {width:22px}
+  #picked {font-size:11px}
+  #pickedCount {max-width:100px}
+  #resultsBar h2 {font-size:13px}
+  footer {height:29px; padding:0 12px}
+}
+@media (max-width:410px) {
+  .brand .word {display:none}
+  #resultsBar {gap:3px}
+  #pickedCount {max-width:78px}
+}
+@media (max-height:820px) {
+  :root {--rh:37px}
+  .block {padding-top:7px; padding-bottom:10px}
+  .sectionTitle {margin-bottom:6px}
+  .facetGrid .chip {height:26px}
+  .pathHead {padding-top:8px}
+  .patterns {padding-top:6px; padding-bottom:9px}
+  .bar {height:42px}
+}
+@media (max-height:600px) and (min-width:681px) {
+  .top {height:45px}
+  .overview {height:36px}
+  .rail {height:64px}
+  .railGroup {padding-block:5px}
+  .railGroup .kicker {margin-bottom:5px}
+  footer {height:25px}
+}
+@media (prefers-reduced-motion:reduce) {.busy {animation:none}}
+@media (forced-colors:active) {
+  input[type="checkbox"] {appearance:auto}
+  button[aria-pressed="true"],.record.cursor {outline:2px solid Highlight; outline-offset:-2px}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <symbol id="brand" viewBox="0 0 32 32" fill="none">
+    <g stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M2 10V4h6M24 4h6v6M30 22v6h-6M8 28H2v-6"/>
+      <path d="M10 23V9h9l4 4-4 4h-5m3 0 6 6" stroke-width="2.7"/>
+    </g>
+  </symbol>
+</svg>
+<div id="loader" role="status">
+  <svg class="logo" aria-hidden="true"><use href="#brand"/></svg>
+  <div class="word">Recon<b>CEPTOR</b></div>
+  <progress id="progress"></progress>
+  <span id="loadText">…</span>
+</div>
+<div id="app" inert aria-busy="true">
+  <header id="topHeader">
+    <div class="top flex">
+      <div class="brand flex">
+        <svg class="logo" aria-hidden="true"><use href="#brand"/></svg>
+        <span class="word">Recon<b>CEPTOR</b></span>
+      </div>
+      <span class="sep"></span>
+      <div class="scope flex"><i data-icon="globe"></i><h1 id="domain" class="mono trunc"></h1></div>
+      <div id="searchBox" role="search" class="flex">
+        <i data-icon="search"></i>
+        <input id="searchInput" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" data-label="search" aria-keyshortcuts="/" aria-describedby="searchError">
+        <span id="spinner" class="busy" hidden></span>
+        <kbd id="slash" aria-hidden="true">/</kbd>
+        <button id="clearSearch" data-label="clearSearch" hidden><i data-icon="x"></i></button>
+        <span class="sep"></span>
+        <button id="matchCase" data-label="caseSensitive" aria-pressed="false">Aa</button>
+        <button id="regex" data-label="searchRegex" aria-pressed="false">.*</button>
+        <div id="searchError" role="alert" hidden></div>
+      </div>
+      <button id="exportTop" class="solid" data-label="export" aria-keyshortcuts="e" aria-haspopup="dialog">
+        <i data-icon="download"></i><span data-i="export"></span><i data-icon="chevronDown"></i>
+      </button>
+      <div class="utility flex">
+        <button id="theme" class="iconBtn" data-label="theme"></button>
+        <button id="helpBtn" class="iconBtn" data-label="help" aria-haspopup="dialog" aria-keyshortcuts="?"><i data-icon="help"></i></button>
+      </div>
+    </div>
+    <div class="overview flex">
+      <div class="overviewLeft flex">
+        <div class="total flex"><span data-i="total"></span><strong id="total" class="mono"></strong></div>
+        <span class="sep"></span>
+        <div class="flex" id="summary" role="group" data-label="severity"></div>
+        <div class="stamp flex"><i data-icon="clock"></i><span data-i="generatedAt"></span><time id="generated"></time></div>
+      </div>
+      <label class="jump flex">
+        <i data-icon="jump"></i><span data-i="jumpTo"></span><i data-icon="chevronDown"></i>
+        <select id="jump" data-label="jumpTo"></select>
+      </label>
+    </div>
+  </header>
+  <nav class="rail" id="rail" aria-labelledby="categoryTitle">
+    <div id="pinned" class="railGroup">
+      <h2 class="flex kicker" id="categoryTitle" data-i="category"></h2>
+      <button class="chip" id="allChip" aria-pressed="true"><span data-i="all"></span><span class="num"></span></button>
+    </div>
+    <div id="categories" tabindex="0" role="group" data-label="category"></div>
+    <div id="railNav" class="flex">
+      <button id="prevCats" class="iconBtn" data-label="previousCategories"><i data-icon="left"></i></button>
+      <button id="nextCats" class="iconBtn" data-label="moreCategories"><i data-icon="right"></i></button>
+    </div>
+  </nav>
+  <div id="rcNewWrap" style="flex:none;max-height:40vh;overflow:auto"><!--__RECONCEPTOR_NEWFINDINGS__--></div>
+  <div class="workspace">
+    <div id="shade" hidden></div>
+    <aside id="filters" aria-labelledby="filtersTitle">
+      <div class="bar" id="sideHead">
+        <i data-icon="filters"></i><h2 id="filtersTitle" data-i="filters"></h2>
+        <span id="filterCount" class="num" hidden></span>
+        <span class="spacer"></span>
+        <button class="textBtn" id="clear" data-i="clearFilters"></button>
+        <button id="closePanel" class="iconBtn" data-label="close" aria-controls="filters"><i data-icon="panelLeft"></i></button>
+      </div>
+      <div id="filterScroll">
+        <section class="block" id="severitySection">
+          <h3 class="sectionTitle flex">
+            <button class="disclosure kicker" aria-expanded="true" aria-controls="levels">
+              <span data-i="severity"></span><i data-icon="chevronDown"></i>
+            </button>
+          </h3>
+          <div class="facetGrid" id="levels" role="group" data-label="severity"></div>
+        </section>
+        <section class="block" id="statusSection">
+          <div class="sectionTitle flex">
+            <h3>
+              <button class="disclosure kicker" aria-expanded="true" aria-controls="statusList">
+                <span data-i="status"></span><i data-icon="chevronDown"></i>
+              </button>
+            </h3>
+            <span class="spacer"></span>
+            <button id="showCodes" class="textBtn" aria-controls="codes" aria-expanded="false">
+              <span data-i="exactCodes"></span><i data-icon="chevronDown"></i>
+            </button>
+          </div>
+          <div id="statusList">
+            <div class="facetGrid" id="buckets" role="group" data-label="status"></div>
+            <div id="codes" role="group" data-label="exactCodes" hidden></div>
+          </div>
+        </section>
+        <section id="pathSection" aria-labelledby="pathTitle">
+          <div class="pathHead flex">
+            <i data-icon="tree"></i><h3 id="pathTitle" class="kicker" data-i="pathFilter"></h3>
+            <span class="num" id="pathCount" aria-live="polite"></span>
+            <span class="spacer"></span>
+            <button id="findBranch" class="iconBtn small" data-label="findPath" aria-expanded="false" aria-controls="pathFind"><i data-icon="search"></i></button>
+            <button id="spread" class="iconBtn small" data-label="expandAll"><i data-icon="spread"></i></button>
+            <button id="fold" class="iconBtn small" data-label="collapseAll"><i data-icon="fold"></i></button>
+          </div>
+          <div class="flex legend">
+            <span class="flex"><i data-icon="plus" class="positive"></i><span data-i="include"></span></span>
+            <span class="flex"><i data-icon="minus" class="negative"></i><span data-i="exclude"></span></span>
+            <span class="spacer"></span>
+            <span class="trunc" data-i="treeHint"></span>
+          </div>
+          <input type="text" id="pathFind" data-label="findPath" autocomplete="off" spellcheck="false" hidden>
+          <div id="tree" role="tree" tabindex="0" aria-multiselectable="true" data-label="paths">
+            <div id="treeBody" role="presentation"></div>
+            <div id="treeMsg" role="presentation" hidden></div>
+          </div>
+          <div class="patterns">
+            <div class="flex">
+              <label for="raw" data-i="rawPatterns"></label>
+              <button class="textBtn" id="resetPaths" data-i="reset"></button>
+              <button class="textBtn" id="apply" data-i="apply"></button>
+            </div>
+            <textarea id="raw" rows="2" placeholder="+/api/v2/**, -/api/v1/**, +/v1/*" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="patternHint"></textarea>
+            <span class="sr" id="patternHint" data-i="pathHint"></span>
+          </div>
+        </section>
+      </div>
+    </aside>
+    <main id="main">
+      <div class="bar" id="resultsBar">
+        <button class="iconBtn" id="openPanel" data-label="filters" aria-controls="filters" aria-expanded="false" hidden><i data-icon="panelRight"></i></button>
+        <h2 id="resultsTitle" data-i="results"></h2>
+        <span id="resultsCount" class="num" aria-live="polite">—</span>
+        <div id="activeFilters" class="flex" role="group" data-label="filters"></div>
+        <button id="clearMini" class="iconBtn small" data-label="clearFilters" hidden><i data-icon="reset"></i></button>
+        <div id="picked" class="flex" hidden>
+          <span class="sep"></span>
+          <span id="pickedCount" aria-live="polite" class="trunc"></span>
+          <button class="iconBtn small" id="copyPicked" data-label="copyValues"><i data-icon="copy"></i></button>
+          <button class="iconBtn small" id="exportPicked" data-label="export" aria-haspopup="dialog"><i data-icon="download"></i></button>
+          <button class="iconBtn small" id="unpick" data-label="clearSelection"><i data-icon="x"></i></button>
+          <span class="sep"></span>
+        </div>
+        <button id="expandAll"><i data-icon="spread"></i><span data-i="expandAll"></span></button>
+      </div>
+      <div id="tableArea">
+        <div id="results" role="region" aria-labelledby="resultsTitle" tabindex="0">
+          <div id="table" role="table" aria-labelledby="resultsTitle" aria-colcount="8">
+            <div class="grid" role="row" id="head" aria-rowindex="1"></div>
+            <div id="body" role="rowgroup"></div>
+          </div>
+        </div>
+        <div id="empty" role="status" hidden>
+          <i data-icon="empty"></i><h3 id="emptyText"></h3><button id="emptyClear" class="minor" data-i="clearFilters"></button>
+        </div>
+      </div>
+      <footer class="flex">
+        <div id="range"><span data-i="rows"></span><span id="spanRows"></span></div>
+        <span id="cursorReadout" class="sr" aria-live="polite"></span>
+        <div class="flex" id="hints"></div>
+      </footer>
+    </main>
+  </div>
+</div>
+<dialog id="helpDialog" aria-labelledby="helpTitle">
+  <div class="flex dialogHead">
+    <i data-icon="keyboard"></i><h2 id="helpTitle" data-i="help"></h2><span class="spacer"></span>
+    <button class="iconBtn close" data-label="close"><i data-icon="x"></i></button>
+  </div>
+  <div class="dialogMain">
+    <h3 class="kicker" data-i="keyboard"></h3>
+    <div id="helpRows"></div>
+    <div class="pathHelp">
+      <h3 class="kicker" data-i="pathFilter"></h3>
+      <p data-i="pathHelp"></p>
+      <code>+/api/v2/**, -/api/v2/test/**, +/v1/*</code>
+      <p data-i="pathHint"></p>
+      <p data-i="pathRules"></p>
+    </div>
+  </div>
+</dialog>
+<dialog id="exportDialog" aria-labelledby="exportTitle">
+  <div class="flex dialogHead">
+    <i data-icon="download"></i><h2 id="exportTitle" data-i="export"></h2><span class="spacer"></span>
+    <button class="iconBtn close" data-label="close"><i data-icon="x"></i></button>
+  </div>
+  <div class="dialogMain">
+    <div role="group" id="exportScope" data-label="export">
+      <button id="filteredMode" class="chip" aria-pressed="true"><span data-i="filtered"></span><span class="num"></span></button>
+      <button id="selectedMode" class="chip" aria-pressed="false"><span data-i="selected"></span><span class="num"></span></button>
+    </div>
+    <div class="exportSection">
+      <button class="exportAction" data-action="values"><i data-icon="copy"></i><span data-i="copyValues"></span></button>
+      <button class="exportAction" data-action="urls"><i data-icon="link"></i><span data-i="copyUrls"></span></button>
+    </div>
+    <div class="exportSection">
+      <div class="txtRow flex">
+        <button class="exportAction" data-action="txt"><i data-icon="file"></i><span data-i="downloadTxt"></span></button>
+        <select id="txtField" data-label="textField"><option value="value" data-i="value"></option><option value="link" data-i="urls"></option></select>
+      </div>
+      <button class="exportAction" data-action="csv"><i data-icon="grid"></i><span data-i="downloadCsv"></span></button>
+      <button class="exportAction" data-action="json"><i data-icon="code"></i><span data-i="downloadJson"></span></button>
+    </div>
+    <div id="exportMsg" role="status"></div>
+    <textarea id="copyFallback" data-label="copy" readonly hidden></textarea>
+  </div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<script>
+(() => {
+  'use strict';
+  function inputs() {
+    /*__RECONCEPTOR_DATA__*/
+    return [
+      typeof META === 'object' && META || {},
+      typeof UI === 'object' && UI || {},
+      typeof DATA !== 'undefined' && Array.isArray(DATA) ? DATA : []
+    ];
+  }
+  const [meta, ui, data] = inputs();
+  const lang = meta.lang === 'tr' ? 'tr' : 'en';
+  const locale = lang === 'tr' ? 'tr-TR' : 'en-US';
+  document.documentElement.lang = lang;
+  const $ = id => document.getElementById(id);
+  const all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const str = v => typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '';
+  const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
+  const number = new Intl.NumberFormat(locale);
+  const fmt = n => number.format(n);
+  const tick = () => new Promise(resolve => setTimeout(resolve,0));
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  function label(node, text) {
+    node.title = text;
+    node.setAttribute('aria-label', text);
+  }
+  const press = (node,on) => node.setAttribute('aria-pressed',String(on));
+  const expand = (node,on) => node.setAttribute('aria-expanded',String(on));
+  const pressed = node => node.getAttribute('aria-pressed') === 'true';
+  const toggle = (set, key) => set.has(key) ? set.delete(key) : set.add(key);
+  function getPref(key) {
+    try { return localStorage.getItem('reconceptor.' + key); } catch { return null; }
+  }
+  function savePref(key,value) {
+    try { localStorage.setItem('reconceptor.' + key, value); } catch { /* local files may be sandboxed */ }
+  }
+  const labels = {
+    search:['Search','Ara'], searchRegex:['Regular expression','Düzenli ifade'],
+    caseSensitive:['Case sensitive','Büyük/küçük harfe duyarlı'], clearFilters:['Clear filters','Filtreleri temizle'],
+    selectAllVisible:['Select all visible','Görünenlerin tümünü seç'], selected:['Selected','Seçili'],
+    export:['Export','Dışa aktar'], copy:['Copy','Kopyala'], copyValues:['Copy values','Değerleri kopyala'],
+    copyUrls:['Copy URLs','URL’leri kopyala'], downloadTxt:['Download TXT','TXT indir'],
+    downloadCsv:['Download CSV','CSV indir'], downloadJson:['Download JSON','JSON indir'],
+    category:['Category','Kategori'], severity:['Severity','Önem'], status:['Status','Durum'],
+    pathFilter:['Path filter','Yol filtresi'], include:['Include','Dahil et'], exclude:['Exclude','Hariç tut'],
+    rawPatterns:['Raw patterns','Ham desenler'], expandAll:['Expand all','Tümünü genişlet'],
+    collapseAll:['Collapse all','Tümünü daralt'], noMatches:['No matching results','Eşleşen sonuç yok'],
+    emptyData:['No data in this report','Bu raporda veri yok'], all:['All','Tümü'], none:['None','Yok'],
+    source:['Source','Kaynak'], host:['Host','Sunucu'], detail:['Detail','Ayrıntı'], value:['Value','Değer'],
+    type:['Type','Tür'], theme:['Theme','Tema'], help:['Help','Yardım'], total:['Total','Toplam'],
+    generatedAt:['Generated','Oluşturulma'], jumpTo:['Jump to category','Kategoriye git'], apply:['Apply','Uygula'],
+    reset:['Reset','Sıfırla'], report:['Report','Rapor'], filters:['Filters','Filtreler'], results:['Results','Sonuçlar'],
+    close:['Close','Kapat'], clearSelection:['Clear selection','Seçimi temizle'], clearSearch:['Clear search','Aramayı temizle'],
+    loading:['Loading report…','Rapor yükleniyor…'], indexing:['Indexing rows','Satırlar dizine ekleniyor'],
+    exactCodes:['Exact codes','Durum kodları'], critical:['Critical','Kritik'], high:['High','Yüksek'],
+    medium:['Medium','Orta'], low:['Low','Düşük'], info:['Info','Bilgi'], priority:['Priority','Öncelik'],
+    extra:['Extra','Ek bilgi'], links:['Links','Bağlantılar'], matched:['Matched endpoints','Eşleşen uç noktalar'], paths:['Paths','Yollar'],
+    findPath:['Find a segment','Yol parçası bul'], onlyPath:['Only this branch','Yalnız bu dal'],
+    expandBranch:['Expand branch','Dalı genişlet'], collapseBranch:['Collapse branch','Dalı daralt'],
+    treeHint:['Click to isolate','Tek dal için tıkla'],
+    pathHint:['Use * for one segment and ** for zero or more. Separate rules with commas. Prefix includes with + and exclusions with −.',
+              '* tek bir parçayı, ** sıfır veya daha fazla parçayı eşleştirir. Desenleri virgülle ayırın. Dahil etmek için +, hariç tutmak için − kullanın.'],
+    pathRules:['Exclusions take precedence. Without an include rule, rows without a path stay visible.',
+               'Hariç tutma kuralları önceliklidir. Dahil etme kuralı yoksa yolu olmayan satırlar görünür kalır.'],
+    pathHelp:['Click a name to show only that branch. Use + or − to combine branches. In the tree, use arrow keys to navigate, Enter to isolate, and + or − to toggle a rule.',
+              'Yalnızca bir dalı görmek için adına tıklayın. Dalları + veya − ile birleştirin. Ağaçta ok tuşlarıyla gezinin, tek dal için Enter’a, kuralları açıp kapamak için + veya − tuşuna basın.'],
+    noPaths:['No endpoint paths','Uç nokta yolu yok'], noBranches:['No matching branches','Eşleşen dal yok'],
+    showDetail:['Show details','Ayrıntıları göster'], hideDetail:['Hide details','Ayrıntıları gizle'],
+    invalidRegex:['Invalid regular expression','Geçersiz düzenli ifade'],
+    slowRegex:['Search timed out. Try a simpler expression.','Arama zaman aşımına uğradı. Daha basit bir ifade deneyin.'],
+    searching:['Searching…','Aranıyor…'], filtered:['Filtered','Filtrelenen'], textField:['Text field','Metin alanı'],
+    urls:['URLs','URL’ler'], copied:['Copied','Kopyalandı'], manualCopy:['Select and copy the text below.','Aşağıdaki metni seçip kopyalayın.'],
+    noUrls:['No URLs in these rows','Bu satırlarda URL yok'], saved:['Download started','İndirme başladı'],
+    keyboard:['Keyboard shortcuts','Klavye kısayolları'], move:['Move','Gezin'], toggleRow:['Select','Seç'],
+    open:['Open link','Bağlantıyı aç'], escape:['Clear search or selection','Aramayı veya seçimi temizle'],
+    sort:['Sort','Sırala'], ascending:['Ascending','Artan'], descending:['Descending','Azalan'],
+    resize:['Resize column','Sütun genişliğini değiştir'], rows:['Rows','Satırlar'],
+    moreCategories:['Next categories','Sonraki kategoriler'], previousCategories:['Previous categories','Önceki kategoriler'],
+    other:['Other','Diğer'], reconSurface:['Recon surface','Keşif yüzeyi'], jsAnalysis:['JS analysis','JS analizi'],
+    secrets:['Secrets','Gizli bilgiler'], vulnerabilities:['Vulnerabilities','Zafiyetler']
+  };
+  function t(key, fallback) {
+    const entry = own(labels,key) ? labels[key] : fallback;
+    return (own(ui,key) && str(ui[key])) || (entry ? entry[lang === 'tr' ? 1 : 0] : key);
+  }
+  $('loadText').textContent = t('loading');
+
+  const paths = {
+    globe:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M2 12h20M12 2c-5.7 5-5.7 15 0 20 5.7-5 5.7-15 0-20Z',
+    search:'M18 10.5A7.5 7.5 0 1 1 3 10.5a7.5 7.5 0 0 1 15 0ZM16 16l5 5',
+    x:'M6 6l12 12M18 6 6 18', plus:'M5 12h14M12 5v14', minus:'M5 12h14',
+    help:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 1 1 5 2.2Q12 12 12 14m0 3h.01',
+    moon:'M20.5 14.8A9.2 9.2 0 0 1 9.2 3.5a9.1 9.1 0 1 0 11.3 11.3Z',
+    sun:'M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.5 1.5m11.2 11.2 1.5 1.5M4.9 19.1l1.5-1.5M17.6 6.4l1.5-1.5',
+    clock:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 6v6l4 2',
+    jump:'M4 5v8a2 2 0 0 0 2 2h14m-5-5 5 5-5 5',
+    download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+    left:'m15 6-6 6 6 6', right:'m9 6 6 6-6 6', chevronDown:'m6 9 6 6 6-6', up:'m6 15 6-6 6 6',
+    filters:'M3 6h5m4 0h9M3 18h10m4 0h4M8 3v6h4V3H8Zm5 12v6h4v-6h-4Z',
+    panelLeft:'M3 4h18v16H3zM9 4v16m7-11-3 3 3 3', panelRight:'M3 4h18v16H3zM9 4v16m5-11 3 3-3 3',
+    tree:'M4 3h6v5H4zM7 8v9h7m0-3h6v6h-6zM7 11h10V8m-3-5h6v5h-6z',
+    spread:'m7 7 5-5 5 5M7 17l5 5 5-5M4 12h16',
+    fold:'m7 3 5 5 5-5M7 21l5-5 5 5M4 12h16',
+    layers:'m2 7 10-5 10 5-10 5L2 7Zm0 5 10 5 10-5M2 17l10 5 10-5',
+    key:'M21 8a6 6 0 1 1-11.4 2.6L3 17.2V21h4v-3h3v-3l1.3-1.3A6 6 0 0 1 21 8ZM16 7h.01',
+    warning:'M12 3 2 21h20L12 3Zm0 6v5m0 3h.01',
+    code:'M7 7 2 12l5 5M17 7l5 5-5 5M14 4l-4 16',
+    folder:'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6Z',
+    file:'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4',
+    grid:'M3 4h18v16H3zM3 10h18M3 15h18M10 4v16',
+    link:'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 1 0 7 7l2-2',
+    external:'M14 4h6v6m0-6L10 14m9 0v6H4V5h6',
+    copy:'M8 8h13v13H8zM15 5V3H3v12h2',
+    reset:'M4 11a8 8 0 1 1 1 6M4 5v6h6',
+    sort:'m8 9 4-5 4 5m-8 6 4 5 4-5',
+    asc:'M12 20V4m-6 6 6-6 6 6', desc:'M12 4v16m-6-6 6 6 6-6',
+    keyboard:'M2 5h20v14H2zM6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8',
+    empty:'M3 13 7 4h10l4 9v7H3zM3 13h6l1 3h4l1-3h6'
+  };
+  function icon(name, cls = '') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('class','ico ' + (name === 'chevronDown' ? 'down ' : '') + cls);
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    const p = document.createElementNS(svg.namespaceURI,'path');
+    p.setAttribute('d',paths[name]);
+    svg.append(p);
+    return svg;
+  }
+  function iconBtn(name, title, cls = '') {
+    const btn = el('button','iconBtn small ' + cls);
+    if (title) label(btn,title);
+    btn.append(icon(name));
+    return btn;
+  }
+  function initTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    $('theme').replaceChildren(icon(theme === 'dark' ? 'sun' : 'moon'));
+  }
+  initTheme(getPref('theme') === 'light' ? 'light' : 'dark');
+  $('theme').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    initTheme(next);
+    savePref('theme',next);
+  };
+  for (const n of all('[data-i]')) n.textContent = t(n.dataset.i);
+  for (const n of all('[data-label]')) label(n,t(n.dataset.label));
+  for (const n of all('[data-icon]')) n.replaceWith(icon(n.dataset.icon,n.className));
+  $('searchInput').placeholder = t('search');
+  $('pathFind').placeholder = t('findPath');
+  $('raw').title = t('pathHint');
+  label($('spinner'),t('searching'));
+  const domain = str(meta.domain) || t('report');
+  document.title = domain + ' · ReconCEPTOR';
+  $('domain').textContent = $('domain').title = domain;
+  const stamp = str(meta.generated_at);
+  const date = new Date(stamp);
+  $('generated').title = stamp;
+  $('generated').textContent = Number.isFinite(date.getTime()) ?
+    new Intl.DateTimeFormat(locale,{year:'numeric', month:'short', day:'numeric', hour:'2-digit',
+      minute:'2-digit', hourCycle:'h23', timeZone:'UTC'}).format(date) + ' UTC' : stamp || '—';
+  if (stamp) $('generated').dateTime = stamp;
+
+  const groups = [
+    ['reconSurface','layers',[
+      ['subdomain','Subdomain','Alt alan adı'],['url','URL','URL'],['ip','IP','IP'],['port','Port','Port'],
+      ['technology','Technology','Teknoloji'],['attack_surface','Attack Surface','Saldırı yüzeyi'],
+      ['asn_prefix','ASN IP block','ASN IP bloğu'],['email','E-mail','E-posta'],['favicon','Favicon','Site simgesi'],
+      ['parameter','Parameter','Parametre'],['discovery','Content discovery','İçerik keşfi'],['fuzz','Dir/File','Dizin/Dosya'],
+      ['dnsintel','DNS intelligence','DNS istihbaratı']
+    ]],
+    ['jsAnalysis','code',[
+      ['js_live','JS live endpoint','Canlı JS uç noktası'],['js_endpoint','JS endpoint','JS uç noktası'],
+      ['js_candidate','Manual-review candidate','Elle inceleme adayı'],
+      ['js_candidate_live','Deep-JS verified endpoint','Deep-JS doğrulanmış uç nokta'],
+      ['js_reconstructed','Reconstructed endpoint','Yeniden kurulan uç nokta'],
+      ['js_param_endpoint','JS param endpoint','JS parametre uç noktası'],['js_route','SPA page route','SPA sayfa rotası'],
+      ['js_finding','JS finding','JS bulgusu'],['js_library','JS library','JS kütüphanesi'],
+      ['js_sourcemap','JS source map','JS kaynak haritası'],['js_external','External reference','Harici referans'],
+      ['js_blocked_host','Unfetchable JS host — WAF','Erişilemeyen JS sunucusu — WAF'],
+      ['js_blocked_endpoint','WAF-blocked endpoint','WAF engelli uç nokta'],
+      ['openapi_op','OpenAPI/Swagger endpoint','OpenAPI/Swagger uç noktası'],['auth_surface','OIDC/OAuth','OIDC/OAuth']
+    ]],
+    ['secrets','key',[
+      ['secret','Secret','Gizli bilgi'],['secret_verified','Verified secret','Doğrulanmış gizli bilgi'],
+      ['js_secret','JS secret','JS gizli bilgisi'],['github_leak','GitHub match','GitHub eşleşmesi']
+    ]],
+    ['vulnerabilities','warning',[
+      ['nuclei','Nuclei','Nuclei'],['takeover','Subdomain takeover','Alt alan adı ele geçirme'],
+      ['exposure','Sensitive file exposure','Hassas dosya ifşası'],['exposure_info','Public build','Herkese açık derleme'],
+      ['cors','CORS','CORS'],['graphql','GraphQL introspection','GraphQL içgözlem'],['dalfox','XSS','XSS'],
+      ['oob_ssrf','Blind SSRF','Kör SSRF'],['cachedeception','Web cache deception','Web önbellek aldatması'],
+      ['cachepoisoning','Web cache poisoning','Web önbellek zehirlenmesi'],['supplychain','Supply chain','Tedarik zinciri'],
+      ['cloud_bucket','Cloud bucket','Bulut depolama'],['origin_verified','Verified origin IP','Doğrulanmış kaynak IP'],
+      ['favicon_origin','Origin candidate','Kaynak IP adayı'],['bypass','403 bypass','403 atlatma']
+    ]]
+  ];
+  const types = new Map();
+  for (const [,,list] of groups) for (const [id,en,tr] of list) types.set(id,t('type_' + id,[en,tr]));
+  const typeName = id => types.get(id) || id || '—';
+  const endpointTypes = new Set(['js_endpoint','js_live','js_candidate','js_candidate_live','js_reconstructed',
+    'js_param_endpoint','js_blocked_endpoint','url','discovery','openapi_op','fuzz']);
+  const levels = ['none','info','low','medium','high','critical'];
+  const rank = s => Math.max(0,levels.indexOf(str(s).toLowerCase()));
+  function stripIcons(s) {
+    const lead = /^\s*(?:[\u2190-\u21FF\u2300-\u27BF\u2B00-\u2BFF\u{1F000}-\u{1FAFF}\u{1F1E6}-\u{1F1FF}]\uFE0F?\s*)+/u.test(s);
+    s = s.replace(/[\u2190-\u21FF\u2300-\u27BF\u2B00-\u2BFF\uFE00-\uFE0F\u{1F000}-\u{1FAFF}\u{1F1E6}-\u{1F1FF}\u{20E3}]/gu,'')
+         .replace(/[ \t]{2,}/g,' ').replace(/\s+·/g,' ·').trim();
+    return lead && s ? '\u203A ' + s : s;
+  }
+  function statusOf(text) {
+    const marked = /\bHTTP(?:\/\d+(?:\.\d+)?)?(?:\s+status(?:\s+code)?)?[\s:=#\[(\-]*([1-5]\d{2})\b/i.exec(text)
+      || /(?:\[|✅\uFE0F?)\s*([1-5]\d{2})\b/u.exec(text);
+    return marked ? Number(marked[1]) : 0;
+  }
+  const toneOf = bucket => ['none','info','ok','low','medium','critical'][bucket];
+  const bucketName = n => n ? n + 'xx' : t('none');
+  function httpUrl(s) {
+    if (!/^https?:\/\/[^\s/]/i.test(s) || /[\u0000-\u001f\u007f]/.test(s)) return '';
+    try {
+      const u = new URL(s);
+      return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : '';
+    } catch { return ''; }
+  }
+  function linkNode(href) {
+    const a = el('a');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer nofollow';
+    return a;
+  }
+
+  // The preorder interval [index,end) lets collapsed branches skip all their descendants.
+  const rows = [], availableTypes = new Set(), availableCodes = new Set();
+  const totals = new Uint32Array(6);
+  const nodes = [];
+  function makeBranch(segment,parent) {
+    return {segment,parent,depth:parent ? parent.depth+1 : 0, children:null, count:0, total:0,
+      open:!parent, index:-1, end:0, direct:0, inherited:0, pass:true, found:true};
+  }
+  const root = makeBranch('/',null);
+  function pathParts(value,link) {
+    let path = '';
+    for (let s of [value,link]) {
+      s = s.trim().replace(/^(?:GET|POST|PUT|HEAD|OPTIONS|PATCH|DELETE|TRACE|CONNECT)\s+/i,'');
+      if (!s) continue;
+      if (/^(?:https?:)?\/\//i.test(s)) {
+        try {
+          const u = new URL(s.startsWith('//') ? 'https:' + s : s);
+          path = u.pathname;
+          if (path !== '/') break;
+        } catch { continue; }
+      } else if (s.startsWith('/')) {
+        path = s.split(/[?#]/,1)[0];
+        break;
+      } else if (s === link || !link) {
+        if (!/^[\w+.-]+:/.test(s) && !/\s/.test(s)) path = s.split(/[?#]/,1)[0];
+      }
+    }
+    return path ? path.split('/').filter(Boolean) : null;
+  }
+  function addPath(parts) {
+    let b = root;
+    b.total++;
+    for (const seg of parts) {
+      if (!b.children) b.children = new Map();
+      if (!b.children.has(seg)) b.children.set(seg,makeBranch(seg,b));
+      b = b.children.get(seg);
+      b.total++;
+    }
+    return b;
+  }
+  function normalize(raw,id) {
+    const r = raw || {};
+    const type = str(r.type), value = str(r.value);
+    const rawDetail = str(r.detail);
+    const detail = stripIcons(rawDetail), extra = stripIcons(str(r.extra));
+    const link = str(r.link), host = str(r.host), source = str(r.source);
+    const severity = rank(r.severity), priority = rank(r.priority), status = statusOf(rawDetail);
+    const parts = endpointTypes.has(type) ? pathParts(value,link) : null;
+    const branch = parts ? addPath(parts) : null;
+    availableTypes.add(type);
+    availableCodes.add(status);
+    totals[severity]++;
+    return {id,type,value,detail,extra,link,host,source,severity,priority,status,parts,branch,
+      href:httpUrl(link.trim()) || httpUrl(value.trim()), fields:[value,detail,extra,host,source]};
+  }
+  const collator = new Intl.Collator(locale,{numeric:true,sensitivity:'base'});
+  async function indexData() {
+    const length = data.length;
+    $('progress').max = length || 1;
+    let last = performance.now();
+    for (let i=0; i<length; i++) {
+      rows.push(normalize(data[i],i));
+      if ((i & 255) === 255 && performance.now()-last > 10) {
+        $('progress').value = i+1;
+        $('loadText').textContent = t('indexing') + '  ' + fmt(i+1) + ' / ' + fmt(length);
+        await tick();
+        last = performance.now();
+      }
+    }
+    const stack = [root];
+    while (stack.length) {
+      const b = stack.pop();
+      if (b.index >= 0) { b.end = nodes.length; continue; }
+      b.index = nodes.length;
+      nodes.push(b);
+      stack.push(b);
+      if (b.children) {
+        if (b.depth === 1 && root.children.size <= 12 && b.children.size <= 16) b.open = true;
+        const kids = Array.from(b.children.values()).sort((a,c) => c.total-a.total || collator.compare(a.segment,c.segment));
+        for (let j=kids.length-1; j>=0; j--) stack.push(kids[j]);
+      }
+      if (!(nodes.length % 2048) && performance.now()-last > 10) { await tick(); last = performance.now(); }
+    }
+    const others = Array.from(availableTypes).filter(k=>!types.has(k));
+    if (others.length) groups.push(['other','layers',others.map(k=>[k])]);
+  }
+
+  const categories = new Set(), severities = new Set(), codes = new Set(), picked = new Set();
+  let filtered = [], ordered = [], cursor = -1;
+  let sortKey = '', direction = 1, visiblePicked = 0;
+  let searchMask = null, appliedSearch = '';
+  let rules = [], requiresPath = false;
+  const ONE = Symbol('one'), MANY = Symbol('many');
+  const rawBox = $('raw'), tree = $('tree'), treeBody = $('treeBody');
+  function branchPath(b, escape = false) {
+    const parts = [];
+    while (b && b.parent) {
+      parts.push(escape ? b.segment.replace(/[\\*,]/g,'\\$&') : b.segment);
+      b = b.parent;
+    }
+    return '/' + parts.reverse().join('/');
+  }
+  function parseRules(text) {
+    const items = [];
+    let item = '';
+    for (let i=0; i<text.length; i++) {
+      if (text[i] === '\\' && i+1 < text.length) item += text[i] + text[++i];
+      else if (text[i] === ',') { items.push(item); item = ''; }
+      else item += text[i];
+    }
+    items.push(item);
+    const parsed = [];
+    for (let entry of items) {
+      entry = entry.trim();
+      const negative = entry.startsWith('-') || entry.startsWith('−');
+      const pattern = entry.replace(/^[+\-−]/,'').trim();
+      if (!pattern) continue;
+      const tokens = pattern.split('/').filter(Boolean).map(seg =>
+        seg === '*' ? ONE : seg === '**' ? MANY : seg.replace(/\\(.)/g,'$1'));
+      let branch = root;
+      const recursive = tokens[tokens.length-1] === MANY;
+      for (let i=0; i<tokens.length-Number(recursive) && branch; i++) {
+        branch = branch.children && branch.children.get(tokens[i]);
+      }
+      parsed.push({negative,pattern,tokens,branch:recursive ? branch : null});
+    }
+    return parsed;
+  }
+  // Match whole path segments. Retrying only the last recursive wildcard avoids regex backtracking.
+  function glob(tokens, parts) {
+    let i=0, j=0, last=-1, next=0;
+    while (j<parts.length) {
+      if (tokens[i] === MANY) { last=i++; next=j; }
+      else if (tokens[i] === ONE || tokens[i] === parts[j]) { i++; j++; }
+      else if (last>=0) { i=last+1; j=++next; }
+      else return false;
+    }
+    while (tokens[i] === MANY) i++;
+    return i === tokens.length;
+  }
+  function setRules(text, sync = true) {
+    if (sync) rawBox.value = text;
+    rules = parseRules(text);
+    requiresPath = rules.some(r=>!r.negative);
+    const flexible = [];
+    for (const b of nodes) b.direct = 0;
+    for (const rule of rules) {
+      if (rule.branch) rule.branch.direct |= rule.negative ? 2 : 1;
+      else flexible.push(rule);
+    }
+    for (const b of nodes) {
+      b.inherited = b.direct | (b.parent ? b.parent.inherited : 0);
+      b.pass = !(b.inherited & 2) && (!requiresPath || !!(b.inherited & 1));
+      b.tested = false;
+    }
+    if (flexible.length) for (const row of rows) {
+      const b = row.branch;
+      if (!b || b.tested || (b.inherited & 2)) continue;
+      b.tested = true;
+      for (const r of flexible) {
+        if (!r.negative && b.pass) continue;
+        if (glob(r.tokens,row.parts)) {
+          b.pass = !r.negative;
+          if (!b.pass) break;
+        }
+      }
+    }
+    $('resetPaths').disabled = !text.length;
+    refresh();
+  }
+  const ruleText = r => (r.negative ? '-' : '+') + r.pattern;
+  function editBranch(b,action) {
+    const negative = action === 'sub';
+    const applying = (b.direct & (negative ? 2 : 1)) === 0;
+    const pattern = (b.parent ? branchPath(b,true) : '') + '/**';
+    if (action === 'only') {
+      setRules(!applying && rules.length === 1 ? '' : '+' + pattern);
+    } else {
+      const next = rules.filter(r=>r.branch !== b).map(ruleText);
+      if (applying) next.push((negative ? '-' : '+') + pattern);
+      setRules(next.join(', '));
+    }
+  }
+  rawBox.oninput = () => setRules(rawBox.value,false);
+  rawBox.onkeydown = e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); setRules(rawBox.value,false); }
+  };
+  $('apply').onclick = () => setRules(rawBox.value,false);
+  $('resetPaths').onclick = () => setRules('');
+  const twig = 29;
+  let branches = [], branchIndex = 0, treeFrame = 0, treeQuery = '';
+  const tempClosed = new Set();
+  const isOpen = b => treeQuery ? !tempClosed.has(b) : b.open;
+  const treeSlots = [];
+  function flatten() {
+    const prior = branches[branchIndex];
+    branches = [];
+    if (root.total) for (let i=0;i<nodes.length;) {
+      const b = nodes[i];
+      const show = b.found && b.count > 0;
+      if (show) branches.push(b);
+      i = show && isOpen(b) ? i+1 : b.end;
+    }
+    branchIndex = Math.max(0, branches.indexOf(prior));
+    treeBody.style.height = branches.length*twig + 'px';
+    $('treeMsg').hidden = !!branches.length;
+    $('treeMsg').textContent = t(root.total ? 'noBranches' : 'noPaths');
+    paintTree();
+  }
+  function findPaths() {
+    treeQuery = $('pathFind').value.trim().toLowerCase();
+    tempClosed.clear();
+    for (const b of nodes) b.found = !treeQuery || b.segment.toLowerCase().includes(treeQuery);
+    if (treeQuery) for (let i=nodes.length-1;i>0;i--) {
+      if (nodes[i].found) nodes[i].parent.found = true;
+    }
+    tree.scrollTop = 0;
+    flatten();
+  }
+  function branchToggle(b,open) {
+    if (!b.children) return;
+    if (treeQuery) {
+      if (open) tempClosed.delete(b); else tempClosed.add(b);
+    } else b.open = open;
+    flatten();
+  }
+  $('findBranch').onclick = () => {
+    const input = $('pathFind');
+    input.hidden = !input.hidden;
+    expand($('findBranch'),!input.hidden);
+    if (input.hidden) { input.value = ''; findPaths(); }
+    else input.focus();
+  };
+  $('pathFind').oninput = findPaths;
+  $('spread').onclick = () => {
+    for (const b of nodes) b.open = true;
+    tempClosed.clear();
+    flatten();
+  };
+  $('fold').onclick = () => {
+    for (const b of nodes) {
+      b.open = false;
+      if (treeQuery && b.children) tempClosed.add(b);
+    }
+    flatten();
+  };
+  function makeTreeSlot() {
+    const row = el('div','branch'), guide = el('span','guide');
+    row.setAttribute('role','treeitem');
+    const opener = iconBtn('chevronDown','','opener');
+    const name = el('button','name'), text = el('span','trunc');
+    const count = el('span','num'), add = iconBtn('plus','','add'), sub = iconBtn('minus','','sub');
+    name.append(icon('folder'),text);
+    row.append(guide,opener,name,count,add,sub);
+    treeBody.append(row);
+    return {row,guide,opener,name,text,count,add,sub};
+  }
+  function paintTree() {
+    const top = tree.scrollTop, height = tree.clientHeight;
+    const start = Math.max(0,Math.floor(top/twig)-3);
+    const end = height ? Math.min(branches.length, Math.ceil((top+height)/twig)+3) : 0;
+    if (branchIndex < start || branchIndex >= end) branchIndex = Math.max(0,Math.floor(top/twig));
+    tree.removeAttribute('aria-activedescendant');
+    for (let i=start;i<end;i++) {
+      const b = branches[i], active = i === branchIndex;
+      const s = treeSlots[i-start] || (treeSlots[i-start] = makeTreeSlot());
+      s.row.hidden = false;
+      s.row.style.transform = 'translateY(' + i*twig + 'px)';
+      s.row.id = 'node-' + b.index;
+      s.row.dataset.pos = i;
+      s.row.className = 'branch' + (active ? ' current' : '') +
+        ((b.direct & 2) ? ' outPath' : b.direct ? ' inPath' : (b.inherited & 2) ? ' banned' : b.inherited ? ' through' : '');
+      const path = branchPath(b);
+      s.row.setAttribute('aria-level',b.depth+1);
+      s.row.setAttribute('aria-selected',String(!!b.direct));
+      s.row.setAttribute('aria-label',path + ' · ' + fmt(b.count) + (b.direct ? ' · ' + t(b.direct & 2 ? 'exclude' : 'include') : ''));
+      if (active) tree.setAttribute('aria-activedescendant',s.row.id);
+      s.guide.style.width = Math.min(7,b.depth)*15 + 'px';
+      s.opener.style.visibility = b.children ? 'visible' : 'hidden';
+      if (b.children) {
+        expand(s.row,isOpen(b));
+        expand(s.opener,isOpen(b));
+        label(s.opener,t(isOpen(b) ? 'collapseBranch' : 'expandBranch') + ' ' + path);
+      } else s.row.removeAttribute('aria-expanded');
+      s.text.textContent = b.segment;
+      if (s.folder !== !!b.children) {
+        s.folder = !!b.children;
+        s.name.firstChild.replaceWith(icon(s.folder ? 'folder' : 'file'));
+      }
+      s.count.textContent = fmt(b.count);
+      label(s.name,t('onlyPath') + ' · ' + path);
+      label(s.add,t('include') + ' ' + path);
+      label(s.sub,t('exclude') + ' ' + path);
+      press(s.add,!!(b.direct & 1));
+      press(s.sub,!!(b.direct & 2));
+      for (const btn of [s.opener,s.name,s.add,s.sub]) btn.tabIndex = active ? 0 : -1;
+    }
+    for (let i=Math.max(0,end-start);i<treeSlots.length;i++) {
+      treeSlots[i].row.hidden = true;
+      treeSlots[i].row.removeAttribute('id');
+    }
+  }
+  function queueTree() {
+    if (!treeFrame) treeFrame = requestAnimationFrame(() => { treeFrame = 0; paintTree(); });
+  }
+  tree.addEventListener('scroll',queueTree,{passive:true});
+  new ResizeObserver(queueTree).observe(tree);
+  tree.onclick = e => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    branchIndex = Number(btn.closest('.branch').dataset.pos);
+    const b = branches[branchIndex];
+    if (btn.classList.contains('opener')) branchToggle(b,!isOpen(b));
+    else editBranch(b,btn.classList.contains('add') ? 'add' : btn.classList.contains('sub') ? 'sub' : 'only');
+  };
+  tree.onkeydown = e => {
+    const b = branches[branchIndex];
+    if (!b || e.altKey || e.ctrlKey || e.metaKey) return;
+    const key = e.key;
+    if (key === 'ArrowDown') branchIndex++;
+    else if (key === 'ArrowUp') branchIndex--;
+    else if (key === 'Home') branchIndex = 0;
+    else if (key === 'End') branchIndex = branches.length-1;
+    else if (key === 'ArrowLeft') {
+      if (b.children && isOpen(b)) branchToggle(b,false);
+      else if (b.parent) branchIndex = branches.indexOf(b.parent);
+    } else if (key === 'ArrowRight') {
+      if (b.children && !isOpen(b)) branchToggle(b,true);
+      else if (branches[branchIndex+1]?.parent === b) branchIndex++;
+    } else if (key === '+' || key === '=') editBranch(b,'add');
+    else if (key === '-') editBranch(b,'sub');
+    else if (e.target === tree && (key === 'Enter' || key === ' ')) editBranch(b,'only');
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    tree.focus({preventScroll:true});
+    branchIndex = Math.max(0,Math.min(branchIndex,branches.length-1));
+    const y = branchIndex*twig;
+    if (y<tree.scrollTop) tree.scrollTop = y;
+    else if (y+twig>tree.scrollTop+tree.clientHeight) tree.scrollTop = y+twig-tree.clientHeight;
+    paintTree();
+  };
+
+  const categoryChips = new Map(), severityChips = [], summaryChips = [];
+  const bucketChips = new Map(), codeChips = new Map(), byBucket = new Map();
+  const rail = $('categories');
+  function chip(name, action, tone, dot=false, cls='chip') {
+    const button = el('button',cls);
+    if (tone) button.dataset.tone = tone;
+    if (dot) button.append(el('span','dot'));
+    button.append(el('span','name trunc',name),el('span','num','0'));
+    press(button,false);
+    button.onclick = action;
+    return button;
+  }
+  function updateChip(btn,count,on) {
+    const text = fmt(count);
+    if (btn.lastElementChild.textContent !== text) btn.lastElementChild.textContent = text;
+    if (btn.getAttribute('aria-pressed') !== String(on)) press(btn,on);
+  }
+  function railButtons() {
+    const max = rail.scrollWidth-rail.clientWidth;
+    $('prevCats').disabled = rail.scrollLeft <= 1;
+    $('nextCats').disabled = rail.scrollLeft >= max-1;
+  }
+  function moveRail(amount) {
+    rail.scrollBy({left:amount,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+  }
+  $('prevCats').onclick = () => moveRail(-rail.clientWidth*.8);
+  $('nextCats').onclick = () => moveRail(rail.clientWidth*.8);
+  rail.addEventListener('scroll',railButtons,{passive:true});
+  new ResizeObserver(railButtons).observe(rail);
+  rail.addEventListener('wheel',e => {
+    if (!e.ctrlKey && !e.shiftKey && Math.abs(e.deltaY)>Math.abs(e.deltaX) && rail.scrollWidth>rail.clientWidth) {
+      e.preventDefault();
+      rail.scrollLeft += e.deltaY*(e.deltaMode ? 30 : 1);
+    }
+  },{passive:false});
+  rail.onkeydown = e => {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
+    const chips = Array.from(categoryChips.values());
+    let index = chips.indexOf(document.activeElement);
+    if (e.key === 'Home') index = 0;
+    else if (e.key === 'End') index = chips.length-1;
+    else index += e.key === 'ArrowRight' ? 1 : -1;
+    e.preventDefault();
+    chips[Math.min(chips.length-1,Math.max(index,0))]?.focus();
+  };
+  function chooseAll() {
+    categories.clear();
+    for (const id of availableTypes) categories.add(id);
+    refresh();
+  }
+  $('allChip').onclick = chooseAll;
+  $('jump').onchange = e => {
+    const choice = e.target.selectedOptions[0];
+    e.target.selectedIndex = 0;
+    if (choice.value === 'all') { chooseAll(); rail.scrollLeft = 0; return; }
+    if (!choice.value) return;
+    const key = choice.value.slice(1);
+    categories.clear();
+    categories.add(key);
+    refresh();
+    const box = categoryChips.get(key).getBoundingClientRect();
+    moveRail(box.left-rail.getBoundingClientRect().left-12);
+  };
+  function toggleSeverity(i) {
+    toggle(severities,i);
+    refresh();
+  }
+  function toggleBucket(n) {
+    const list = byBucket.get(n);
+    const remove = list.every(c=>codes.has(c));
+    for (const c of list) {
+      if (remove) codes.delete(c); else codes.add(c);
+    }
+    refresh();
+  }
+  function buildChips() {
+    const jump = $('jump');
+    jump.append(new Option(t('jumpTo'),''),new Option(t('all'),'all'));
+    for (const [heading,glyph,items] of groups) {
+      const group = el('section','railGroup');
+      const title = el('h3','flex kicker');
+      title.append(icon(glyph),t(heading));
+      const strip = el('div','flex chips');
+      strip.setAttribute('role','group');
+      strip.setAttribute('aria-label',t(heading));
+      const options = el('optgroup');
+      options.label = t(heading);
+      for (const [id] of items) {
+        if (rows.length && !availableTypes.has(id)) continue;
+        const btn = chip(typeName(id),()=>{ toggle(categories,id); refresh(); });
+        btn.title = typeName(id) + ' · ' + (id || '—');
+        btn.disabled = !rows.length;
+        categoryChips.set(id,btn);
+        strip.append(btn);
+        options.append(new Option(typeName(id),'#'+id));
+      }
+      if (!strip.childElementCount) continue;
+      group.append(title,strip);
+      rail.append(group);
+      jump.append(options);
+    }
+    jump.disabled = !rows.length;
+    const countFor = (k,fallback) => {
+      const n = meta.counts && meta.counts[k];
+      return Number.isFinite(n) && n>=0 ? n : fallback;
+    };
+    $('total').textContent = fmt(countFor('total',rows.length));
+    for (let i=levels.length-1;i>=0;i--) {
+      const key = levels[i];
+      if (i) {
+        const pill = chip(t(key),()=>toggleSeverity(i),key,true,'pill');
+        pill.lastChild.textContent = fmt(countFor(key,totals[i]));
+        summaryChips[i] = pill;
+        $('summary').append(pill);
+      }
+      const btn = chip(t(key),()=>toggleSeverity(i),key,true);
+      severityChips[i] = btn;
+      $('levels').append(btn);
+    }
+    const sortedCodes = Array.from(availableCodes).sort((a,b)=>a-b);
+    for (const n of [2,3,4,5,1,0]) {
+      const values = sortedCodes.filter(k=>Math.floor(k/100)===n);
+      if (!values.length && n<2) continue;
+      byBucket.set(n,values);
+      const btn = chip(bucketName(n),()=>toggleBucket(n),toneOf(n));
+      btn.disabled = !values.length;
+      bucketChips.set(n,btn);
+      $(n<2 ? 'codes' : 'buckets').append(btn);
+    }
+    for (const code of sortedCodes) {
+      if (!code) continue;
+      const btn = chip(String(code),()=>{ toggle(codes,code); refresh(); },toneOf(Math.floor(code/100)));
+      codeChips.set(code,btn);
+      $('codes').append(btn);
+    }
+    $('showCodes').disabled = !$('codes').childElementCount;
+    $('allChip').disabled = !rows.length;
+    railButtons();
+  }
+  $('showCodes').onclick = () => {
+    $('codes').hidden = !$('codes').hidden;
+    expand($('showCodes'),!$('codes').hidden);
+  };
+  for (const button of all('.disclosure')) {
+    button.onclick = () => {
+      const folded = button.closest('.block').classList.toggle('fold');
+      $(button.getAttribute('aria-controls')).hidden = folded;
+      expand(button,!folded);
+    };
+  }
+  function filterSummary() {
+    const bar = $('activeFilters');
+    const fragment = document.createDocumentFragment();
+    let count = 0;
+    function token(name,remove,amount=1) {
+      count+=amount;
+      const b = el('button');
+      b.append(el('span','trunc',name),icon('x'));
+      label(b,t('reset') + ' · ' + name);
+      b.onclick = remove;
+      fragment.append(b);
+    }
+    function group(set,name,display) {
+      if (set.size>8) {
+        token(t(name) + ' · ' + fmt(set.size),()=>{set.clear();refresh();},set.size);
+      } else for (const k of set) {
+        token(display(k),()=>{set.delete(k);refresh();});
+      }
+    }
+    if (appliedSearch) token('“' + appliedSearch + '”',()=>clearSearch(false));
+    if (categories.size && categories.size<availableTypes.size) {
+      if (categories.size > 8 && availableTypes.size-categories.size <= 8) {
+        for (const k of availableTypes) if (!categories.has(k)) {
+          token('− ' + typeName(k),()=>{categories.add(k);refresh();});
+        }
+      } else group(categories,'category',typeName);
+    }
+    group(severities,'severity',i=>t(levels[i]));
+    for (const [n,list] of byBucket) {
+      const chosen = list.filter(k=>codes.has(k));
+      if (!chosen.length) continue;
+      if (chosen.length === list.length && (chosen.length>1 || !n)) {
+        token(bucketName(n),()=>toggleBucket(n));
+      } else if (chosen.length>6) {
+        token(bucketName(n)+' · '+fmt(chosen.length),()=>{for(const k of chosen) codes.delete(k);refresh();},chosen.length);
+      } else for (const c of chosen) token(String(c),()=>{ codes.delete(c);refresh(); });
+    }
+    if (rules.length>6) token(t('pathFilter')+' · '+fmt(rules.length),()=>setRules(''),rules.length);
+    else for (const rule of rules) token(ruleText(rule),()=>setRules(rules.filter(r=>r!==rule).map(ruleText).join(', ')));
+    bar.replaceChildren(fragment);
+    $('filterCount').hidden = !count;
+    $('filterCount').textContent = fmt(count);
+    $('clear').disabled = !count && !categories.size && !$('searchInput').value && !rawBox.value;
+    $('clearMini').hidden = !count || !$('filters').hidden;
+  }
+
+  // All facets and the visible list are accumulated in one pass. Each bit marks one failed facet.
+  function refresh() {
+    const catTotals = new Map(), levelTotals = new Uint32Array(6), httpTotals = new Uint32Array(600);
+    let allCount=0, endpointCount=0;
+    filtered = [];
+    for (const b of nodes) b.count = 0;
+    const restrictType = categories.size && categories.size !== availableTypes.size;
+    for (const r of ordered) {
+      if (searchMask && !searchMask[r.id]) continue;
+      let fail = 0;
+      if (restrictType && !categories.has(r.type)) fail |= 1;
+      if (severities.size && !severities.has(r.severity)) fail |= 2;
+      if (codes.size && !codes.has(r.status)) fail |= 4;
+      if (r.branch ? !r.branch.pass : requiresPath) fail |= 8;
+      if (!(fail & 14)) { catTotals.set(r.type,(catTotals.get(r.type)||0)+1); allCount++; }
+      if (!(fail & 13)) levelTotals[r.severity]++;
+      if (!(fail & 11)) httpTotals[r.status]++;
+      if (!(fail & 7) && r.branch) r.branch.count++;
+      if (!fail) {
+        filtered.push(r);
+        if (r.branch) endpointCount++;
+      }
+    }
+    for (let i=nodes.length-1;i>0;i--) nodes[i].parent.count += nodes[i].count;
+    updateChip($('allChip'),allCount,!restrictType);
+    for (const [id,btn] of categoryChips) updateChip(btn,catTotals.get(id)||0,categories.has(id));
+    for (let i=0;i<levels.length;i++) {
+      updateChip(severityChips[i],levelTotals[i],severities.has(i));
+      if (i) press(summaryChips[i],severities.has(i));
+    }
+    for (const [n,list] of byBucket) {
+      const btn = bucketChips.get(n);
+      const on = list.filter(k=>codes.has(k)).length;
+      const hits = list.reduce((sum,k)=>sum+httpTotals[k],0);
+      updateChip(btn,hits,on && on<list.length ? 'mixed' : !!on);
+      btn.dataset.partial = String(on>0 && on<list.length);
+      btn.hidden = n<2 && !hits && !on;
+    }
+    let hasExact = false;
+    for (const [code,btn] of codeChips) {
+      btn.hidden = !httpTotals[code] && !codes.has(code);
+      if (!btn.hidden) hasExact = true;
+      updateChip(btn,httpTotals[code],codes.has(code));
+    }
+    $('showCodes').disabled = !(hasExact || httpTotals[0] || codes.has(0));
+    $('pathCount').textContent = fmt(endpointCount);
+    label($('pathCount'),t('matched') + ' · ' + fmt(endpointCount));
+    $('resultsCount').textContent = fmt(filtered.length);
+    $('empty').hidden = !!filtered.length;
+    $('emptyText').textContent = t(rows.length ? 'noMatches' : 'emptyData');
+    $('emptyClear').hidden = !rows.length;
+    $('table').setAttribute('aria-rowcount',filtered.length+1);
+    filterSummary();
+    selectionInfo();
+    queueTree();
+    resetWindow();
+    requestAnimationFrame(railButtons);
+  }
+
+  // Untrusted data and user regexes can be an expensive combination. Isolate regex work
+  // in a disposable local worker, including the match offsets used for highlighting.
+  function rangesFor(text, re) {
+    re.lastIndex = 0;
+    let match = re.exec(text);
+    if (!match) return null;
+    const out = [];
+    while (match) {
+      const start = match.index, end = start+match[0].length;
+      if (end === start) {
+        if (start >= text.length) break;
+        re.lastIndex = start + (text.codePointAt(start)>65535 ? 2 : 1);
+      } else if (out.length && start===out[out.length-1]) out[out.length-1] = end;
+      else out.push(start,end);
+      if (out.length >= 512) break;
+      match = re.exec(text);
+    }
+    return out;
+  }
+  function regexWorker() {
+    let source;
+    self.onmessage = ({data}) => {
+      if (data.fields) {source = data.fields; return;}
+      const re = new RegExp(data.pattern,data.flags);
+      const mask = new Uint8Array(source.length);
+      const offsets = new Array(source.length);
+      for (let i=0;i<source.length;i++) {
+        const fields = source[i];
+        for (let k=0;k<fields.length;k++) {
+          const points = rangesFor(fields[k],re);
+          if (!points) continue;
+          mask[i] = 1;
+          if (!offsets[i]) offsets[i] = [];
+          offsets[i][k] = points;
+        }
+      }
+      self.postMessage({mask,offsets},[mask.buffer]);
+    };
+  }
+  const input = $('searchInput');
+  let delay, watchdog, worker, running = false, regexOffsets, literal, searchVersion = 0;
+  function cancelSearch() {
+    clearTimeout(delay);
+    clearTimeout(watchdog);
+    if (running && worker) {worker.terminate(); worker=null;}
+    running = false;
+    $('spinner').hidden = true;
+  }
+  function searchError(message='') {
+    input.setAttribute('aria-invalid',String(!!message));
+    $('searchError').textContent = message;
+    $('searchError').hidden = !message;
+    $('searchBox').classList.toggle('error',!!message);
+  }
+  function useSearch(q,mask,offsets,re) {
+    cancelSearch();
+    appliedSearch = q;
+    searchMask = mask;
+    regexOffsets = offsets;
+    literal = re;
+    searchVersion++;
+    refresh();
+  }
+  function runSearch() {
+    const q = input.value;
+    if (!q) {useSearch('',null,null,null);return;}
+    const regex = pressed($('regex'));
+    const flags = pressed($('matchCase')) ? 'gu' : 'giu';
+    const pattern = regex ? q : q.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&');
+    let re;
+    try { re = new RegExp(pattern,flags); }
+    catch {
+      cancelSearch();
+      searchError(t('invalidRegex'));
+      return;
+    }
+    if (!regex) {
+      const mask = new Uint8Array(rows.length);
+      for (const r of rows) {
+        for (const f of r.fields) {
+          re.lastIndex = 0;
+          if (re.test(f)) {mask[r.id]=1; break;}
+        }
+      }
+      useSearch(q,mask,null,re);
+      return;
+    }
+    function failed() {
+      cancelSearch();
+      searchError(t('slowRegex'));
+    }
+    try {
+      if (!worker) {
+        const script = new Blob([rangesFor.toString(),'\n(',regexWorker.toString(),')();'],{type:'text/javascript'});
+        const url = URL.createObjectURL(script);
+        try { worker = new Worker(url); } finally { URL.revokeObjectURL(url); }
+        worker.postMessage({fields:rows.map(r=>r.fields)});
+      }
+      const current = worker;
+      running = true;
+      worker.onmessage = e => {
+        if (current !== worker) return;
+        running = false;
+        useSearch(q,e.data.mask,e.data.offsets,null);
+      };
+      worker.onerror = e => { e.preventDefault(); if (current === worker) failed(); };
+      watchdog = setTimeout(failed,2500);
+      worker.postMessage({pattern,flags});
+    } catch { failed(); }
+  }
+  function searchControls() {
+    $('slash').hidden = !!input.value;
+    $('clearSearch').hidden = !input.value;
+    if (input.value) $('clear').disabled = false;
+    searchError();
+  }
+  function scheduleSearch(now=false) {
+    cancelSearch();
+    searchControls();
+    if (now || !input.value) runSearch();
+    else {
+      $('spinner').hidden = false;
+      delay = setTimeout(runSearch,150);
+    }
+    if (running) $('spinner').hidden = false;
+  }
+  function clearSearch(focus) {
+    input.value = '';
+    scheduleSearch(true);
+    if (focus) input.focus();
+  }
+  input.oninput = () => scheduleSearch();
+  input.onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) scheduleSearch(true);
+  };
+  $('clearSearch').onclick = () => clearSearch(true);
+  for (const btn of [$('regex'),$('matchCase')]) btn.onclick = () => {
+    press(btn,!pressed(btn));
+    scheduleSearch(true);
+    input.focus();
+  };
+  function clearFilters() {
+    cancelSearch();
+    categories.clear();
+    severities.clear();
+    codes.clear();
+    input.value = appliedSearch = '';
+    searchMask = regexOffsets = literal = null;
+    searchVersion++;
+    press($('regex'),false);
+    press($('matchCase'),false);
+    searchControls();
+    if ($('pathFind').value) { $('pathFind').value = ''; findPaths(); }
+    setRules('');
+  }
+  for (const id of ['clear','clearMini','emptyClear']) $(id).onclick = clearFilters;
+  function highlight(node,row,field) {
+    const text = row.fields[field];
+    const ranges = regexOffsets ? regexOffsets[row.id]?.[field] : literal ? rangesFor(text,literal) : null;
+    node.classList.toggle('missing',!text);
+    if (!ranges || !ranges.length) {node.textContent = text || '—'; return;}
+    node.replaceChildren();
+    let offset = 0;
+    for (let i=0;i<ranges.length;i+=2) {
+      const start = ranges[i], end = ranges[i+1];
+      if (start>offset) node.append(text.slice(offset,start));
+      node.append(el('mark','',text.slice(start,end)));
+      offset = end;
+    }
+    if (offset<text.length) node.append(text.slice(offset));
+  }
+
+  // Once sorted, a filtered view is always a subsequence of this order.
+  const columns = [
+    ['selected',50,0],['severity',100,0],['type',116,1.08],['value',218,2.4],
+    ['status',78,0],['source',105,1],['host',114,1.12],['detail',175,1.65]
+  ];
+  const head = $('head'), viewport = $('results'), table = $('table'), body = $('body');
+  const master = el('input');
+  master.type = 'checkbox';
+  master.id = 'selectVisible';
+  label(master,t('selectAllVisible'));
+  const headers = [], customWidths = [];
+  function setWidths() {
+    let width = 0;
+    const tracks = columns.map(([,min,weight],i) => {
+      width += customWidths[i] || min;
+      if (customWidths[i]) return customWidths[i] + 'px';
+      return weight ? 'minmax(' + min + 'px,' + weight + 'fr)' : min + 'px';
+    });
+    table.style.setProperty('--cols',tracks.join(' '));
+    table.style.setProperty('--gridMin',width + 'px');
+  }
+  function resizeHandle(cell,index) {
+    const handle = el('span','resize');
+    const name = t(columns[index][0]);
+    const min = [50,85,86,120,68,85,85,124][index];
+    handle.tabIndex = 0;
+    handle.setAttribute('role','separator');
+    handle.setAttribute('aria-orientation','vertical');
+    handle.setAttribute('aria-valuemin',min);
+    handle.setAttribute('aria-valuemax','1000');
+    handle.setAttribute('aria-valuenow',columns[index][1]);
+    label(handle,t('resize') + ' · ' + name);
+    let start, original;
+    function resize(width) {
+      customWidths[index] = width === 0 ? 0 : Math.min(1000,Math.max(min,Math.round(width)));
+      handle.setAttribute('aria-valuenow',customWidths[index] || columns[index][1]);
+      setWidths();
+    }
+    handle.onpointerdown = e => {
+      if (e.button !== 0) return;
+      start = e.clientX;
+      original = cell.offsetWidth;
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add('drag');
+      document.body.classList.add('dragging');
+    };
+    handle.onpointermove = e => {
+      if (handle.hasPointerCapture(e.pointerId)) resize(original+e.clientX-start);
+    };
+    handle.onlostpointercapture = () => {
+      document.body.classList.remove('dragging');
+      handle.classList.remove('drag');
+    };
+    handle.ondblclick = () => resize(0);
+    handle.onkeydown = e => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home') {
+        e.preventDefault();
+        resize(e.key === 'Home' ? 0 : cell.offsetWidth + (e.key === 'ArrowLeft' ? -16 : 16));
+      }
+    };
+    cell.append(handle);
+  }
+  function sortRows() {
+    if (!sortKey) return;
+    const k = sortKey;
+    const numeric = k === 'severity' || k === 'status';
+    const compare = k === 'selected' ? (a,b)=>Number(picked.has(a.id))-Number(picked.has(b.id)) :
+      numeric ? (a,b)=>a[k]-b[k] || (k==='severity' ? a.priority-b.priority : 0) :
+      k === 'type' ? (a,b)=>collator.compare(typeName(a.type),typeName(b.type)) :
+      (a,b)=>collator.compare(a[k],b[k]);
+    ordered.sort((a,b)=>direction*compare(a,b) || a.id-b.id);
+  }
+  function changeSort(key) {
+    direction = sortKey === key ? -direction : ['selected','severity'].includes(key) ? -1 : 1;
+    sortKey = key;
+    for (const {key:k,cell,btn} of headers) {
+      const current = k === key;
+      const order = direction === 1 ? 'ascending' : 'descending';
+      cell.setAttribute('aria-sort',current ? order : 'none');
+      btn.lastChild.replaceWith(icon(current ? direction === 1 ? 'asc' : 'desc' : 'sort'));
+      label(btn,t('sort') + ' · ' + t(k) + (current ? ' · ' + t(order) : ''));
+    }
+    sortRows();
+    refresh();
+  }
+  function buildHead() {
+    setWidths();
+    columns.forEach(([key],i) => {
+      const cell = el('div','hcell');
+      cell.setAttribute('role','columnheader');
+      cell.setAttribute('aria-sort','none');
+      const btn = el('button','sort');
+      if (!i) cell.append(master);
+      else btn.append(el('span','trunc',t(key)));
+      label(btn,t('sort') + ' · ' + t(key));
+      btn.append(icon('sort'));
+      btn.onclick = () => changeSort(key);
+      cell.append(btn);
+      if (i) resizeHandle(cell,i);
+      headers.push({key,btn,cell});
+      head.append(cell);
+    });
+  }
+
+  const live = new Map(), pool = [], expandedChanges = new Set();
+  const measured = new Float64Array(data.length);
+  const offsets = new Float64Array(data.length+1);
+  let expandDefault = false, rowHeight = 40, bodyHeight = 0, viewportHeight = 0;
+  let desiredTop = 0, seenTop = 0, frame = 0, ready = false;
+  const isExpanded = id => expandedChanges.has(id) !== expandDefault;
+  function createRecord() {
+    const box = el('div','record'), line = el('div','cells grid');
+    box.setAttribute('role','presentation');
+    line.setAttribute('role','row');
+    const cells = columns.map(([k]) => {
+      const cell = el('div','cell ' + (k === 'status' ? 'http' : k));
+      cell.setAttribute('role','cell');
+      line.append(cell);
+      return cell;
+    });
+    const check = el('input');
+    check.type = 'checkbox';
+    cells[0].append(check);
+    const badge = el('span','badge'), level = el('span','trunc');
+    badge.append(el('span','dot'),level);
+    cells[1].append(badge);
+    const type = el('span','kind trunc');
+    cells[2].append(type);
+    const value = el('span','trunc');
+    const status = el('span');
+    cells[4].append(el('span','dot'),status);
+    const source = el('span','trunc'), host = el('span','trunc'), detail = el('span','trunc');
+    const button = iconBtn('chevronDown',t('showDetail'),'detailToggle');
+    cells[5].append(source);
+    cells[6].append(host);
+    cells[7].append(detail,button);
+    box.append(line);
+    return {box,line,cells,check,badge,level,type,value,status,source,host,detail,button,
+      info:null,id:-1,version:-1,open:false};
+  }
+  function makeDetails(r) {
+    const info = el('div','inspect');
+    info.id = 'detail-' + r.id;
+    info.setAttribute('role','region');
+    info.setAttribute('aria-label',t('detail') + ' · ' + fmt(r.id+1));
+    function pair(key,mono=true) {
+      const value = el('div',mono ? 'data mono' : 'data');
+      info.append(el('div','key',t(key)),value);
+      return value;
+    }
+    highlight(pair('detail',false),r,1);
+    if (r.extra) highlight(pair('extra',false),r,2);
+    highlight(pair('value'),r,0);
+    pair('type').textContent = typeName(r.type) + (r.type ? ' · ' + r.type : '');
+    if (r.priority) pair('priority').textContent = t(levels[r.priority]);
+    highlight(pair('source'),r,4);
+    if (r.host) highlight(pair('host'),r,3);
+    const extras = data[r.id]?.links;
+    const urls = new Set([r.link,...(Array.isArray(extras) ? extras.map(str) : [])].filter(Boolean));
+    if (urls.size) {
+      const links = pair('links');
+      for (const address of urls) {
+        const url = httpUrl(address.trim());
+        const item = url ? linkNode(url) : el('span','address');
+        item.textContent = address;
+        links.append(item);
+      }
+    }
+    return info;
+  }
+  function populate(s,r) {
+    s.id = r.id;
+    s.version = searchVersion;
+    s.box.dataset.id = r.id;
+    s.line.id = 'row-' + r.id;
+    label(s.check,t('toggleRow') + ' · ' + (r.value || fmt(r.id+1)));
+    s.badge.dataset.tone = levels[r.severity];
+    s.level.textContent = t(levels[r.severity]);
+    s.badge.title = t('severity') + ' · ' + s.level.textContent + '   ' + t('priority') + ' · ' + t(levels[r.priority]);
+    s.type.textContent = typeName(r.type);
+    s.type.title = typeName(r.type) + ' · ' + r.type;
+    highlight(s.value,r,0);
+    if (r.href) {
+      const anchor = linkNode(r.href);
+      anchor.append(s.value,icon('external'));
+      anchor.title = r.value && r.value !== r.href ? r.value + '\n' + r.href : r.href;
+      if (!r.value) s.value.textContent = r.link;
+      s.cells[3].replaceChildren(anchor);
+    } else {
+      s.cells[3].replaceChildren(s.value);
+      s.value.title = r.value;
+    }
+    s.status.textContent = r.status || '—';
+    s.cells[4].firstChild.hidden = !r.status;
+    s.cells[4].dataset.tone = toneOf(Math.floor(r.status/100));
+    highlight(s.source,r,4);
+    highlight(s.host,r,3);
+    s.host.title = r.host;
+    s.source.title = r.source || '—';
+    const matchExtra = appliedSearch && r.extra && (regexOffsets ? regexOffsets[r.id]?.[2] :
+      literal && (literal.lastIndex=0,literal.test(r.extra)));
+    highlight(s.detail,r,(matchExtra || (!r.detail && r.extra)) ? 2 : 1);
+    s.detail.title = [r.detail,r.extra].filter(Boolean).join('\n');
+  }
+  function syncSelection(s) {
+    const checked = picked.has(s.id);
+    if (s.check.checked !== checked) s.check.checked = checked;
+    if (s.line.getAttribute('aria-selected') !== String(checked)) {
+      s.line.setAttribute('aria-selected',String(checked));
+      s.box.classList.toggle('picked',checked);
+    }
+    s.box.classList.toggle('cursor',cursor === s.id);
+  }
+  function positionRecord(s,i) {
+    if (s.y !== offsets[i]) {
+      s.y = offsets[i];
+      s.box.style.transform = 'translateY(' + s.y + 'px)';
+    }
+  }
+  function bindRecord(s,i) {
+    const r = filtered[i];
+    const changed = s.id !== r.id || s.version !== searchVersion;
+    if (changed) populate(s,r);
+    if (s.index !== i) {
+      s.index = i;
+      s.line.setAttribute('aria-rowindex',i+2);
+    }
+    positionRecord(s,i);
+    syncSelection(s);
+    const open = isExpanded(r.id);
+    if (changed || s.open !== open) {
+      if (s.info) {s.info.remove(); s.info = null;}
+      s.open = open;
+      expand(s.button,open);
+      label(s.button,t(open ? 'hideDetail' : 'showDetail') + ' · ' + (r.value || fmt(r.id+1)));
+      s.button.firstChild.replaceWith(icon(open ? 'up' : 'chevronDown'));
+      if (open) {
+        s.info = makeDetails(r);
+        s.button.setAttribute('aria-controls',s.info.id);
+        s.box.append(s.info);
+        sizes.observe(s.box);
+      } else {
+        sizes.unobserve(s.box);
+        s.button.removeAttribute('aria-controls');
+      }
+    }
+  }
+
+  // Scroll coordinates are independent of the sidebar and chip rail. Keep the requested
+  // pixel offset even when a short result list temporarily clamps the browser's scrollTop.
+  function readTop() {
+    const top = Math.max(0,viewport.scrollTop);
+    if (Math.abs(top-seenTop)>.5) desiredTop = seenTop = top;
+    return top;
+  }
+  function updateOffsets() {
+    let y = 0;
+    for (let i=0;i<filtered.length;i++) {
+      const id = filtered[i].id;
+      offsets[i] = y;
+      y += isExpanded(id) ? measured[id] || rowHeight+168 : rowHeight;
+    }
+    offsets[filtered.length] = bodyHeight = y;
+    body.style.height = y + 'px';
+  }
+  function indexAt(top) {
+    let lo = 0, hi = filtered.length;
+    while (lo<hi) {
+      const mid = (lo+hi)>>>1;
+      if (offsets[mid+1]<=top) lo=mid+1; else hi=mid;
+    }
+    return Math.max(0,Math.min(filtered.length-1,lo));
+  }
+  function restoreTop(y) {
+    const bounded = Math.min(Math.max(0,bodyHeight-viewportHeight),Math.max(0,y));
+    if (viewport.scrollTop !== bounded) viewport.scrollTop = bounded;
+    seenTop = viewport.scrollTop;
+  }
+  function paintRows() {
+    if (!ready) return;
+    const top = readTop();
+    const first = indexAt(top), last = indexAt(top+Math.max(0,viewportHeight-1));
+    const start = Math.max(0,first-7), end = Math.min(filtered.length,last+8);
+    for (const [i,s] of live) if (i<start || i>=end) {
+      if (s.box.contains(document.activeElement)) viewport.focus({preventScroll:true});
+      sizes.unobserve(s.box);
+      s.box.remove();
+      s.version = -1;
+      pool.push(s);
+      live.delete(i);
+    }
+    let previous = null;
+    for (let i=start;i<end;i++) {
+      let s = live.get(i);
+      if (!s) {
+        s = pool.pop() || createRecord();
+        live.set(i,s);
+        body.insertBefore(s.box,previous ? previous.nextSibling : body.firstChild);
+      }
+      bindRecord(s,i);
+      previous = s.box;
+    }
+    const range = filtered.length ? fmt(first+1) + '–' + fmt(last+1) + ' / ' + fmt(filtered.length) : '0';
+    if ($('spanRows').textContent !== range) $('spanRows').textContent = range;
+  }
+  function scheduleRows() {
+    if (!frame) frame = requestAnimationFrame(()=>{frame=0;paintRows();});
+  }
+  function resetWindow() {
+    readTop();
+    updateOffsets();
+    restoreTop(desiredTop);
+    paintRows();
+  }
+  function keepAnchor(change) {
+    const top = readTop(), i = indexAt(top), within = top-offsets[i];
+    if (change) change();
+    updateOffsets();
+    if (filtered.length && Math.abs(desiredTop-top)<1) {
+      desiredTop = offsets[i]+Math.min(within,Math.max(0,offsets[i+1]-offsets[i]-1));
+    }
+    restoreTop(desiredTop);
+    if (change) paintRows();
+    else {
+      // Move existing rows before paint. Observe newly visible rows on the next frame,
+      // outside the ResizeObserver delivery cycle.
+      for (const [j,s] of live) positionRecord(s,j);
+      scheduleRows();
+    }
+  }
+  const sizes = new ResizeObserver(entries => {
+    let changed = false;
+    for (const entry of entries) {
+      const id = Number(entry.target.dataset.id);
+      if (!isExpanded(id) || !entry.target.isConnected) continue;
+      const h = Math.ceil(entry.contentRect.height);
+      if (h>rowHeight && measured[id]!==h) { measured[id]=h; changed = true; }
+    }
+    if (changed) keepAnchor();
+  });
+  const dimensions = new ResizeObserver(() => {
+    if (!ready) return;
+    viewportHeight = Math.max(0,viewport.clientHeight-head.offsetHeight);
+    const height = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--rh'),10);
+    if (rowHeight!==height) {
+      rowHeight = height;
+      measured.fill(0);
+      updateOffsets();
+    }
+    restoreTop(desiredTop);
+    paintRows();
+  });
+  dimensions.observe(viewport);
+  viewport.addEventListener('scroll',scheduleRows,{passive:true});
+  function setExpandAll(open) {
+    keepAnchor(()=>{
+      expandedChanges.clear();
+      expandDefault=open;
+    });
+    const key = open ? 'collapseAll' : 'expandAll';
+    $('expandAll').replaceChildren(icon(open ? 'fold' : 'spread'),el('span','',t(key)));
+    label($('expandAll'),t(key));
+    expand($('expandAll'),open);
+  }
+  $('expandAll').onclick = () => setExpandAll(!expandDefault);
+  function toggleDetails(id) {
+    keepAnchor(()=>toggle(expandedChanges,id));
+  }
+
+  function selectionInfo() {
+    visiblePicked = 0;
+    if (picked.size) for (const r of filtered) if (picked.has(r.id)) visiblePicked++;
+    master.disabled = !filtered.length;
+    master.checked = !!filtered.length && visiblePicked === filtered.length;
+    master.indeterminate = visiblePicked>0 && visiblePicked<filtered.length;
+    $('picked').hidden = !picked.size;
+    $('pickedCount').textContent = fmt(picked.size) + ' ' + t('selected');
+    $('pickedCount').title = $('pickedCount').textContent;
+    $('exportTop').disabled = !filtered.length && !picked.size;
+    $('expandAll').disabled = !filtered.length;
+  }
+  function selectionChanged() {
+    if (sortKey === 'selected') {sortRows();refresh();}
+    else {
+      selectionInfo();
+      for (const s of live.values()) syncSelection(s);
+    }
+  }
+  function clearSelection() {picked.clear();selectionChanged();}
+  master.onchange = () => {
+    for (const r of filtered) {
+      if (master.checked) picked.add(r.id); else picked.delete(r.id);
+    }
+    selectionChanged();
+  };
+  $('unpick').onclick = clearSelection;
+  body.onchange = e => {
+    if (e.target.type !== 'checkbox') return;
+    cursor = Number(e.target.closest('.record').dataset.id);
+    if (e.target.checked) picked.add(cursor); else picked.delete(cursor);
+    selectionChanged();
+  };
+  body.onclick = e => {
+    const box = e.target.closest('.record');
+    if (!box) return;
+    cursor = Number(box.dataset.id);
+    for (const s of live.values()) s.box.classList.toggle('cursor',s.id===cursor);
+    if (e.target.closest('.detailToggle')) toggleDetails(cursor);
+  };
+  body.ondblclick = e => {
+    if (e.target.closest('a,button,input,.inspect') || !e.target.closest('.record')) return;
+    toggleDetails(Number(e.target.closest('.record').dataset.id));
+  };
+  function currentIndex() {
+    const index = cursor<0 ? -1 : filtered.findIndex(r=>r.id===cursor);
+    if (index<0 || offsets[index+1]<=viewport.scrollTop || offsets[index]>=viewport.scrollTop+viewportHeight) return -1;
+    return index;
+  }
+  function moveCursor(delta) {
+    if (!filtered.length) return;
+    const position = currentIndex();
+    const i = position<0 ? indexAt(viewport.scrollTop) : Math.max(0,Math.min(filtered.length-1,position+delta));
+    cursor = filtered[i].id;
+    const r = filtered[i];
+    $('cursorReadout').textContent = [fmt(i+1),t(levels[r.severity]),typeName(r.type),r.value,r.status || '',r.source || '—'].join(' · ');
+    const top = viewport.scrollTop;
+    if (offsets[i]<top || offsets[i+1]-offsets[i]>=viewportHeight) viewport.scrollTop = offsets[i];
+    else if (offsets[i+1]>top+viewportHeight) viewport.scrollTop = offsets[i+1]-viewportHeight;
+    viewport.focus({preventScroll:true});
+    paintRows();
+  }
+  function openCurrent() {
+    if (!filtered.length) return;
+    moveCursor(0);
+    const url = rows[cursor]?.href;
+    if (!url) return;
+    const a = linkNode(url);
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+
+  const exportDialog = $('exportDialog'), helpDialog = $('helpDialog');
+  let exportSelected = false, toastTimer;
+  function notice(text) {
+    clearTimeout(toastTimer);
+    $('toast').textContent = text;
+    $('toast').hidden = false;
+    toastTimer = setTimeout(()=>{$('toast').hidden=true;},2200);
+  }
+  function exportRows() {
+    return exportSelected ? ordered.filter(r=>picked.has(r.id)) : filtered;
+  }
+  function scopeMode(selected) {
+    exportSelected = selected;
+    $('exportMsg').textContent = '';
+    $('copyFallback').hidden = true;
+    $('copyFallback').value = '';
+    updateChip($('selectedMode'),picked.size,selected);
+    updateChip($('filteredMode'),filtered.length,!selected);
+    $('selectedMode').disabled = !picked.size;
+    $('filteredMode').disabled = !filtered.length;
+    const anyLinks = exportRows().some(r=>r.link.trim());
+    exportDialog.querySelector('[data-action="urls"]').disabled = !anyLinks;
+    $('txtField').options[1].disabled = !anyLinks;
+    if (!anyLinks) $('txtField').value = 'value';
+  }
+  function showExport(selected = !!picked.size) {
+    if (!filtered.length && !picked.size) return;
+    scopeMode(selected);
+    if (!exportDialog.open) exportDialog.showModal();
+  }
+  function toLines(list,key) {
+    const values = [];
+    for (const r of list) {
+      if (key === 'link' && !r.link.trim()) continue;
+      values.push(r[key].replace(/[\r\n\u2028\u2029]+/g,' '));
+    }
+    return values.join('\n');
+  }
+  function csvField(value) {
+    let v = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    if (/^(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/.test(v)) v = "'" + v;
+    return '"' + v.replace(/"/g,'""') + '"';
+  }
+  function csv(list) {
+    const fields = new Set(['type','value','severity','priority','detail','extra','source','host','link','links','status']);
+    for (const r of list) for (const key of Object.keys(data[r.id]||{})) fields.add(key);
+    const keys = Array.from(fields);
+    const lines = [keys.map(csvField).join(',')];
+    for (const r of list) {
+      const row = data[r.id] || {};
+      lines.push(keys.map(k=>csvField(own(row,k) ? row[k] : k === 'status' ? r.status || '' : '')).join(','));
+    }
+    return lines.join('\r\n') + '\r\n';
+  }
+  async function copyList(list,key) {
+    const text = toLines(list,key);
+    if (!text && key==='link') { $('exportMsg').textContent = t('noUrls'); return; }
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const temp = el('textarea');
+      temp.value = text;
+      temp.setAttribute('readonly','');
+      temp.className = 'sr';
+      const previous = document.activeElement;
+      (exportDialog.open ? exportDialog : document.body).append(temp);
+      temp.focus({preventScroll:true});
+      temp.select();
+      try {copied = document.execCommand('copy');} catch {copied = false;}
+      temp.remove();
+      previous?.focus({preventScroll:true});
+    }
+    if (copied) {
+      const message = t('copied') + ' · ' + fmt(key === 'link' ? list.filter(r=>r.link.trim()).length : list.length);
+      if (exportDialog.open) $('exportMsg').textContent = message;
+      else notice(message);
+    } else {
+      if (!exportDialog.open) showExport(true);
+      $('exportMsg').textContent = t('manualCopy');
+      const area = $('copyFallback');
+      area.value = text;
+      area.hidden = false;
+      area.focus();
+      area.select();
+    }
+  }
+  function download(list,ext) {
+    const mimes = {json:'application/json',csv:'text/csv',txt:'text/plain'};
+    const text = ext === 'json' ? JSON.stringify(list.map(r=>data[r.id]),null,2) :
+      ext === 'csv' ? csv(list) : toLines(list,$('txtField').value);
+    const blob = new Blob([text],{type:mimes[ext]+';charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = el('a');
+    a.href = url;
+    a.download = (domain.replace(/[^\w.-]+/g,'_').slice(0,90) || 'report') +
+      '-' + (exportSelected ? 'selected' : 'filtered') + '.' + ext;
+    exportDialog.append(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+    $('exportMsg').textContent = t('saved') + ' · ' + ext.toUpperCase();
+  }
+  $('filteredMode').onclick = () => scopeMode(false);
+  $('selectedMode').onclick = () => scopeMode(true);
+  $('exportTop').onclick = () => showExport();
+  $('exportPicked').onclick = () => showExport(true);
+  $('copyPicked').onclick = () => copyList(ordered.filter(r=>picked.has(r.id)),'value');
+  for (const btn of all('[data-action]',exportDialog)) {
+    btn.onclick = () => {
+      const action = btn.dataset.action, list = exportRows();
+      $('copyFallback').hidden = true;
+      if (action === 'urls' || action === 'values') copyList(list,action === 'urls' ? 'link' : 'value');
+      else download(list,action);
+    };
+  }
+  for (const dialog of [exportDialog,helpDialog]) {
+    dialog.querySelector('.close').onclick = () => dialog.close();
+    dialog.addEventListener('click',e=>{
+      if (e.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (e.clientX<rect.left || e.clientX>rect.right || e.clientY<rect.top || e.clientY>rect.bottom) dialog.close();
+    });
+  }
+  exportDialog.onclose = () => { $('copyFallback').value=''; };
+  $('helpBtn').onclick = () => helpDialog.showModal();
+  const keys = [
+    [['/'],'search'],[['J','K'],'move'],[['X'],'toggleRow'],[['O','↵'],'open'],[['E'],'export'],
+    [['Esc'],'escape'],[['?'],'help']
+  ];
+  for (const [combo,key] of keys) {
+    const k = el('span','flex');
+    for (const c of combo) k.append(el('kbd','',c));
+    $('helpRows').append(k,el('span','',t(key)));
+    if (['move','toggleRow','open','export'].includes(key)) {
+      const hint = k.cloneNode(true);
+      hint.append(t(key));
+      $('hints').append(hint);
+    }
+  }
+
+  const narrow = matchMedia('(max-width:1120px)');
+  let collapsed = getPref('collapsed') === 'true';
+  function panel(open,focus=false) {
+    const drawer = narrow.matches && open;
+    $('filters').hidden = !open;
+    $('openPanel').hidden = open;
+    $('shade').hidden = !drawer;
+    $('clearMini').hidden = open || $('filterCount').hidden;
+    for (const id of ['topHeader','rail','main']) $(id).inert = drawer;
+    expand($('openPanel'),open);
+    $('closePanel').replaceChildren(icon(narrow.matches ? 'x' : 'panelLeft'));
+    if (drawer) {
+      $('filters').setAttribute('role','dialog');
+      $('filters').setAttribute('aria-modal','true');
+    } else {
+      $('filters').removeAttribute('role');
+      $('filters').removeAttribute('aria-modal');
+    }
+    if (focus) $(open ? 'closePanel' : 'openPanel').focus({preventScroll:true});
+    queueTree();
+  }
+  function togglePanel(open) {
+    if (!narrow.matches) {
+      collapsed = !open;
+      savePref('collapsed',String(collapsed));
+    }
+    panel(open,true);
+  }
+  $('openPanel').onclick = () => togglePanel(true);
+  $('closePanel').onclick = $('shade').onclick = () => togglePanel(false);
+  narrow.addEventListener('change',()=>panel(!narrow.matches && !collapsed));
+  document.addEventListener('keydown',e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.defaultPrevented || !ready) return;
+    if (helpDialog.open || exportDialog.open) return;
+    const target = e.target;
+    const key = e.key;
+    if (key === 'Escape') {
+      e.preventDefault();
+      if (target === $('pathFind') && !target.hidden) { $('findBranch').click(); $('findBranch').focus(); }
+      else if (!$('shade').hidden) togglePanel(false);
+      else if (input.value) {clearSearch(false); if (target === input) input.blur();}
+      else if (picked.size) clearSelection();
+      else if (target.matches('input,textarea')) target.blur();
+      else {cursor=-1;paintRows();}
+      return;
+    }
+    if (target.matches('textarea,select,input:not([type="checkbox"])')) return;
+    if (key === '?') { e.preventDefault(); helpDialog.showModal(); return; }
+    if (key === '/') {
+      e.preventDefault();
+      if (!$('shade').hidden) togglePanel(false);
+      input.focus();
+      input.select();
+      return;
+    }
+    if (!$('shade').hidden) return;
+    if (key === 'Enter' && target.closest('a,button,input,[role="tree"],[role="separator"]')) return;
+    switch (key.toLowerCase()) {
+      case 'j': moveCursor(1); break;
+      case 'k': moveCursor(-1); break;
+      case 'x':
+        if (filtered.length && !e.repeat) { moveCursor(0); toggle(picked,cursor); selectionChanged(); }
+        break;
+      case 'enter': case 'o': if (!e.repeat) openCurrent(); break;
+      case 'e': showExport(); break;
+      default: return;
+    }
+    e.preventDefault();
+  });
+  async function start() {
+    panel(!narrow.matches && !collapsed);
+    await tick();
+    await indexData();
+    ordered = rows.slice();
+    buildChips();
+    buildHead();
+    flatten();
+    rowHeight = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--rh'),10);
+    viewportHeight = Math.max(0,viewport.clientHeight-head.offsetHeight);
+    ready = true;
+    setRules('');
+    $('app').removeAttribute('inert');
+    $('app').setAttribute('aria-busy','false');
+    $('loader').hidden = true;
+    queueTree();
+  }
+  start();
+})();
+</script>
+</body>
+</html>

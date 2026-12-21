@@ -1,0 +1,30 @@
+# ============================================================
+#  ReconCEPTOR — Origin IP Discovery API keys
+#  Copy this file to 'origin_keys.conf' and paste your keys.
+#  A source without a key is skipped silently (no crash).
+#
+#  NOTE: if you already put SHODAN / SECURITYTRAILS / CHAOS keys in the
+#  main ReconCEPTOR config.yaml, origin reuses those automatically —
+#  no need to repeat them here. The entries below are extra sources
+#  specific to origin discovery.
+#
+#  Key names are compatible with cdn_recon api_keys.conf → you can copy directly.
+# ============================================================
+
+# --- Internet scanners (find origin via cert / favicon / hostname) ---
+SHODAN_API_KEY=""
+CENSYS_API_ID=""
+CENSYS_API_SECRET=""
+ZOOMEYE_API_KEY=""
+NETLAS_API_KEY=""
+LEAKIX_API_KEY=""
+
+# --- FOFA (email + key; either FOFA_KEY or FOFA_API_KEY name works) ---
+FOFA_EMAIL=""
+FOFA_API_KEY=""
+
+# --- Passive DNS / historical A records (origin before the CDN) ---
+SECURITYTRAILS_API_KEY=""
+VIRUSTOTAL_API_KEY=""
+WHOISXML_API_KEY=""
+BINARYEDGE_API_KEY=""

@@ -1,0 +1,25 @@
+# ReconCEPTOR — Python dependencies
+#
+# Install:
+#   pip install -r requirements.txt
+#
+# NOTE: All of these are optional — the code falls back to the pure standard
+#       library when a package is missing, but having them installed is faster
+#       and more reliable.
+
+requests>=2.28.0        # HTTP client (session / retry / pooling)
+dnspython>=2.3.0        # DNS resolution (A / CNAME / wildcard)
+urllib3>=1.26.0         # requests dependency; warning suppression
+brotli>=1.1.0           # Brotli decode (CDN/Cloudflare/Fastly 'br' encoding) — critical for JS analysis
+curl_cffi>=0.7.0        # Browser TLS/JA3 impersonation (Chrome) — auto-enabled when installed (no cookie
+                        #   needed); gets past the TLS-fingerprint layer of Cloudflare/WAF so more JS and
+                        #   endpoints are fetched. Optional: falls back to requests/urllib otherwise (the
+                        #   Cloudflare Managed Challenge may keep some JS blocked).
+mmh3>=4.0.0             # Favicon hash (mmh3) for Shodan/Censys origin dorks — optional; without it the
+                        #   favicon mmh3 pivot is skipped (md5 still emitted).
+tldextract>=5.0.0       # Public-suffix apex extraction (subdomain takeover) — falls back to naive split
+PyYAML>=6.0             # OpenAPI/Swagger YAML parsing (apispec module) — JSON specs still work without it
+zstandard>=0.21.0       # Zstd decode for JS/HAR bodies (modern CDNs) — decompresses zstd-encoded JS
+ijson>=3.2.0            # Streaming JSON parser for large HAR files (--js-har) — lower memory on big HARs
+cryptography>=41.0.0    # OOB/SSRF RSA+cipher and origin TLS-certificate verification — those checks skip
+                        #   gracefully if missing

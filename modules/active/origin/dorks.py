@@ -1,0 +1,79 @@
+
+import base64
+from core.i18n import t
+import hashlib
+
+def _target_favicon_hashes(domain, timeout=6):
+    out = {"mmh3": None, "md5": None}
+    try:
+        from modules.active.origin.verify import _probe_ip
+        fr = _probe_ip(domain, domain, "https", path="/favicon.ico", timeout=timeout, raw=True)
+        body = fr.get("body") if fr else None
+        if not body or len(body) <= 20:
+            return out
+        out["md5"] = hashlib.md5(body).hexdigest()
+
+        try:
+            import mmh3
+            out["mmh3"] = mmh3.hash(base64.encodebytes(body))
+        except Exception:
+            out["mmh3"] = None
+    except Exception:
+        pass
+    return out
+
+def _q(s):
+    return (s or "").replace("\\", "\\\\").replace('"', '\\"')
+
+def build_dork_lines(domain, fp, timeout=6):
+    title = (fp.get("title") or "").strip()
+    cn = (fp.get("cert_cn") or "").strip()
+    favs = _target_favicon_hashes(domain, timeout=timeout)
+    lines = []
+
+    if favs["mmh3"] is not None:
+        lines.append(("Shodan  favicon", f'http.favicon.hash:{favs["mmh3"]}'))
+        lines.append(("Censys  favicon", f'services.http.response.favicons.shodan_hash: {favs["mmh3"]}'))
+        lines.append(("ZoomEye favicon", f'iconhash:"{favs["mmh3"]}"'))
+    if favs["md5"]:
+        lines.append(("Censys  favicon(md5)", f'services.http.response.favicons.md5_hash:"{favs["md5"]}"'))
+    if favs["mmh3"] is None and not favs["md5"]:
+        lines.append(("Favicon", "(favicon alınamadı — hedef /favicon.ico vermiyor)"))
+
+    if title:
+        t = _q(title[:80])
+        lines.append(("Shodan  title", f'http.title:"{t}"'))
+        lines.append(("Censys  title", f'services.http.response.html_title:"{t}"'))
+
+    if cn:
+        c = _q(cn)
+        lines.append(("Shodan  cert-CN", f'ssl.cert.subject.cn:"{c}"'))
+        lines.append(("Censys  cert-CN", f'services.tls.certificates.leaf_data.subject.common_name:"{c}"'))
+
+    lines.append(("Body    (manuel)", f'Shodan http.html:"<özgün satır>"  ·  Censys services.http.response.body:"<özgün satır>"'))
+    lines.append(("", "   → sayfadan özgün bir string seç: copyright satırı / GTM-ID / özel response header"))
+
+    return lines
+
+def print_dorks(domain, fp, progress, timeout=6):
+    try:
+        lines = build_dork_lines(domain, fp, timeout=timeout)
+    except Exception:
+        return
+
+    has_signal = any(lbl.strip() and "manuel" not in lbl and lbl != "Favicon" and lbl != "Body" for lbl, _ in lines) \
+                 or fp.get("title") or fp.get("cert_cn")
+    try:
+        progress.info("")
+        progress.info(t("─── ORIGIN DORK'LARI (manuel arama için — Shodan/Censys/ZoomEye'a yapıştır) ───", "─── ORIGIN DORKS (for manual search — paste into Shodan/Censys/ZoomEye) ───"))
+        if not has_signal:
+            progress.info(t("  (hedef imzası zayıf: title/cert/favicon alınamadı → aşağıdaki body şablonunu kullan)", "  (weak target signature: title/cert/favicon unavailable → use the body template below)"))
+        for lbl, dork in lines:
+            if lbl:
+                progress.info(f"  {lbl:<20}: {dork}")
+            else:
+                progress.info(f"  {dork}")
+        progress.info(t("  Sonuç IP'lerini doğrula:  curl -sk -H \"Host: ", "  Verify result IPs:  curl -sk -H \"Host: ") + domain + t("\" https://<IP>/  (hedef içeriği → origin)", "\" https://<IP>/  (target content → origin)"))
+        progress.info("────────────────────────────────────────────────────────────────────────────")
+    except Exception:
+        pass

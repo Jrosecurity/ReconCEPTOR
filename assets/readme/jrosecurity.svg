@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="name">
+  <title id="name">Jrosecurity</title>
+  <defs>
+    <linearGradient id="ink" x1="20" y1="8" x2="220" y2="242" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#392B39"/>
+      <stop offset=".58" stop-color="#291F2C"/>
+      <stop offset="1" stop-color="#1B1922"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="250" height="250" rx="56" fill="url(#ink)" stroke="#50404F" stroke-width="2"/>
+  <path fill="#F6EFDF" d="M92 106 178 82l-27 79c-10 30-28 46-53 46-21 0-38-14-38-33 0-15 9-27 23-32-7 9-9 17-6 25 3 8 10 12 18 12 12 0 20-8 26-25l15-46-44 4Z"/>
+  <path fill="#F3A66F" d="m148 56 41-15-10 28-41 15Z"/>
+</svg>

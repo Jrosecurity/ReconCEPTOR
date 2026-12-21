@@ -1,0 +1,84 @@
+# ═══════════════════════════════════════════════════════════════
+#  ReconCEPTOR .gitignore — SECRETS & SCAN DATA NEVER COMMITTED
+#  NOTE: .gitignore only excludes from git; local files stay intact.
+# ═══════════════════════════════════════════════════════════════
+
+# ── API keys / secrets / auth (CRITICAL — real credentials) ──
+config.yaml
+config.yml
+origin_keys.conf
+auth.txt
+*.key
+*.pem
+*.p12
+.env
+.env.*
+*_secret*
+*credentials*
+# keep the templates:
+!config.yaml.example
+!origin_keys.conf.example
+!auth.txt.example
+
+# ── Scan output / recon data (real targets — never publish) ──
+outputs/
+output/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+# SQLite side files (WAL/SHM/journal — written alongside *.db/*.sqlite)
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+.baseline_*.json
+resume.cfg
+paused.conf
+*.resume
+_js_files*.txt
+raw/
+*.log
+*.jsonl
+findings*.json
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── Tool artifacts / local scratch ──
+graphify-out/
+.graphifyignore
+*.tmp
+*.bak
+*.BAK_*
+*.swp
+*~
+*.old
+*.orig
+.DS_Store
+
+# ── Archives (avoid accidentally committing a zipped working copy) ──
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# ── Backups (if any created in-tree) ──
+_BACKUP_*/
+*_BACKUP_*
+README.md.bak_*

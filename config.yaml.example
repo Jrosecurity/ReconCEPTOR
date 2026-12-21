@@ -1,0 +1,19 @@
+# ReconCEPTOR — API key configuration
+# Copy this file to  config.yaml  and fill in your keys.
+# Any key left empty simply disables that source; the scan still runs.
+# Precedence: CLI flag > environment variable > this file.
+#
+#   Chaos          : https://cloud.projectdiscovery.io
+#   Shodan         : https://account.shodan.io/register
+#   SecurityTrails : https://securitytrails.com/app/signup
+#   GitHub         : https://github.com/settings/tokens   (public_repo scope is enough)
+#   OTX/AlienVault : https://otx.alienvault.com/settings   (anonymous passive_dns hits 429 → key recommended)
+#
+# Env var alternatives: CHAOS_API_KEY, SHODAN_API_KEY, ST_API_KEY, GITHUB_TOKEN, OTX_API_KEY
+
+api_keys:
+  chaos: ""
+  shodan: ""
+  securitytrails: ""
+  github: ""
+  otx: ""

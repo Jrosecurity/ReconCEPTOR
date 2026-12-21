@@ -1,0 +1,239 @@
+<h1 align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/cover-mobile.svg">
+    <img src="assets/readme/cover.svg" alt="ReconCEPTOR — Reconnaissance and OSINT framework by JRosecurity. Python 3.10+, Linux, Turkish and English." width="100%">
+  </picture>
+</h1>
+
+[Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
+
+<p align="center"><strong>v1.2.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+
+<a name="readme-overview"></a>
+
+## <img src="assets/readme/overview.svg" alt="" width="24" height="24"> Overview
+
+ReconCEPTOR traces the URLs a web application actually calls. It reads JavaScript bundles, checks how endpoints respond, and shows what changed since the previous scan.
+
+<p>
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/workflow-mobile.svg">
+    <img src="assets/readme/workflow.svg" alt="Discovery inventories hosts, routes, and bundles. Verification records endpoint responses. Monitoring compares each run against its saved baseline." width="100%">
+  </picture>
+</p>
+
+> **Authorized use only.** Scan systems you own or have explicit permission to test. For a bug bounty engagement, follow the scope published by the program.
+
+<details>
+<summary><strong>Full capability reference</strong></summary>
+
+| Capability | Coverage |
+|---|---|
+| **Deep JS analysis** | Literal + **dynamic** endpoint discovery (Nuxt/Next/Vite/React/Vue/Angular aware), Pinia/Vuex const-tables, Supabase `.from()/.rpc()`, Firestore, baseURL reconstruction, SPA routes, source maps |
+| **Live verification** | Every candidate is probed: per-host baselines, scope-gated redirect following, status-aware liveness (401/403/405 = *exists*), soft-404 & SPA-shell rejection, circuit breaker |
+| **Secrets** | 36+ vendor patterns + connection strings + JWT decoding (alg/exp/claims) + **optional live verification** against the real provider |
+| **Active checks (content-verified)** | Subdomain takeover · sensitive-file exposure (`.git`/`.env`/dumps) · CORS reflection · GraphQL introspection — each confirmed by response **content**, not a status code |
+| **API spec & identity parse** | OpenAPI/Swagger specs are **parsed** (not just detected) into documented endpoints + params + auth schemes · OIDC/OAuth `.well-known` into issuer/scopes/`registration_endpoint` (DCR) — scope-filtered; disable with `--no-apispec` |
+| **Cloud & DNS intel** | S3/GCS/Azure/Firebase/Supabase bucket exposure · SPF/DMARC/CAA/MTA-STS/BIMI/DKIM/DNSSEC/NS posture |
+| **Origin discovery** | Real IP behind the CDN (ASN sweep, favicon pivot, cert/DNS-history, ready-made Shodan/Censys dorks) |
+| **Subdomains** | Passive + active + a 194-prefix adaptive permutation engine (3-level hierarchical combos) |
+| **Attack-surface map** | URLs, ports, parameters, technologies, supply-chain & cache-deception leads |
+| **Monitoring / diff** | Auto-baseline: a re-scan surfaces only what's **new** since last time |
+| **Resumable scans** | Power loss or a crash mid-scan? Re-run with `--resume` — it continues from the **last completed phase**; finished work (katana crawl, JS fetch, analysis) is reused, not redone. Crash-safe checkpoint (atomic + WAL-synced); changing args safely forces a fresh scan |
+| **Reporting** | Interactive HTML (search, regex, filter chips, one-click full-URL export) + JSON + Markdown + JSONL |
+| **WAF-aware** | Cloudflare/Akamai challenge detection, optional browser-TLS (JA3) impersonation, `blocked ≠ dead` (never silently drops a WAF'd endpoint) |
+| **Bilingual** | Turkish (default) and English (`--lang en`) |
+
+</details>
+
+<a name="readme-analysis"></a>
+
+## <img src="assets/readme/analysis.svg" alt="" width="24" height="24"> JavaScript analysis
+
+A route and its API base can live in different parts of a bundle. ReconCEPTOR resolves the two together before recording the response.
+
+| Component | Role |
+| :--- | :--- |
+| `jsanalyzer` | Extracts literal endpoints, source maps, and potential secrets. Inspects JWT claims. |
+| `deep_js` | Reads HTTP client calls, framework patterns, configuration tables, and base paths. |
+| `deep_js_reconstruct` | Joins a route and its base URL offline to recover the request URL. |
+| `deep_js_verify` | Checks reconstructed URLs within the configured scope. |
+| `spa_routes` | Maps client-side pages defined by Vue, React, and Angular routers. |
+
+### Reading verification results
+
+ReconCEPTOR compares responses with a random-path baseline for each host. This helps identify soft 404 pages and single-page apps that return the same HTML shell for unknown routes. Authentication and method restrictions are recorded separately from successful content responses. A challenge is recorded as **blocked**. Sustained blocking trips a circuit breaker.
+
+<a name="readme-setup"></a>
+
+## <img src="assets/readme/setup.svg" alt="" width="24" height="24"> Installation
+
+Python 3.10+ on Linux (Kali or Parrot). The default interface language is Turkish. Use `--lang en` for English.
+
+```bash
+git clone https://github.com/Jrosecurity/ReconCEPTOR.git
+cd ReconCEPTOR
+pip install -r requirements.txt
+```
+
+API keys are optional. To configure a provider, copy `config.yaml.example` to `config.yaml` and add your own keys. The project also accepts provider credentials through environment variables. Missing tools and providers are skipped.
+
+<details>
+<summary><strong>Optional tools and passive sources</strong></summary>
+
+External tools are discovered on your `PATH`.
+
+```text
+subfinder assetfinder findomain amass puredns shuffledns dnsx     (subdomains/DNS)
+httpx naabu masscan nmap                                          (probing/ports)
+katana gau gospider hakrawler waybackurls                         (crawling/URLs)
+gitleaks trufflehog                                               (secrets)
+nuclei ffuf arjun paramspider wafw00f whatweb testssl gowitness   (vuln/params/tech)
+```
+
+Passive sources require no local installation. `crt.sh, hackertarget, AlienVault OTX, urlscan, anubisdb, commoncrawl, wayback, bgp.he.net, Postman`.
+
+Supported key variables include `CHAOS_API_KEY`, `SHODAN_API_KEY`, `ST_API_KEY`, `GITHUB_TOKEN`, and `OTX_API_KEY`.
+
+</details>
+
+<a name="readme-usage"></a>
+
+## <img src="assets/readme/usage.svg" alt="" width="24" height="24"> Usage
+
+```bash
+# Basic
+python3 ReconCEPTOR.py -d example.com
+```
+
+<details>
+<summary><strong>More usage examples</strong></summary>
+
+```bash
+# ⭐ Recommended full run — deep scan, complete JS pipeline, all high-value modules,
+# origin discovery, unlimited JS + endpoint verification, noisy/slow tools excluded.
+python3 ReconCEPTOR.py -d example.com --xtool all \
+  --exclude amass,gowitness,nmap,ffuf,asn,bbot,naabu,dalfox,arjun \
+  --lang en --js --js-max 0 --js-scope all --verify-secrets --no-tool-timeout \
+  --js-verify-max 0 --threads 10 --js-verify-delay 0.3 --random-agent \
+  --oob --discover --cloud --mode deep --bypass --origin -ov \
+  --historical --cachetest --supplychain --deep-js --deep-js-verify --js-fetch-throttle 0.5
+
+# English output
+python3 ReconCEPTOR.py -d example.com --lang en
+
+# Deep scan + full JS pipeline (reconstruct + live-verify the hidden API)
+python3 ReconCEPTOR.py -d example.com --mode deep --deep-js --deep-js-verify
+
+# JS-only: crawl + analyze + verify JavaScript, skip vuln modules
+python3 ReconCEPTOR.py -d example.com --js-only --deep-js --deep-js-verify
+
+# Analyze a specific list of JS files (e.g. collected from the browser)
+python3 ReconCEPTOR.py -d example.com --js-urls my_js_urls.txt --deep-js --deep-js-verify
+
+# Authenticated scan — reach the login-gated surface (dashboards, role-based JS, internal APIs).
+# The header/cookie is sent ONLY to the target apex + subdomains, never to 3rd-party hosts (no token leak).
+python3 ReconCEPTOR.py -d example.com -H "Authorization: Bearer eyJ..." --deep-js --deep-js-verify
+python3 ReconCEPTOR.py -d example.com --cookie "session=abc; token=xyz"
+python3 ReconCEPTOR.py -d example.com --headers-file auth_headers.txt   # many headers, 'Name: Value' per line
+
+# Resume an interrupted scan (power loss / crash) — continues from the last finished phase
+python3 ReconCEPTOR.py -d example.com --resume
+#   ...or point at a specific scan directory:
+python3 ReconCEPTOR.py -d example.com --resume outputs/example_com_20260101_120000_ab12cd
+
+# Tight scope (out-of-scope hosts are never touched)
+python3 ReconCEPTOR.py -d example.com --scope "*.api.example.com,*.app.example.com"
+
+# Find the real origin IP behind the CDN
+python3 ReconCEPTOR.py -d example.com --origin -ov
+
+# Opt-in heavier modules
+python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachetest
+```
+
+</details>
+
+<details>
+<summary><strong>Command-line options</strong></summary>
+
+| Flag | Description |
+|---|---|
+| `-d, --domain` | Target domain (**required**) |
+| `--scope` | `apex` (main only) or patterns like `*.api.site.com` (comma-separated) |
+| `--mode fast\|deep` | Scan depth |
+| `--deep-js` / `--deep-js-verify` | Dynamic JS reconstruction / baseURL-aware live verification |
+| `--js-only` / `--js-urls FILE` / `--js-har FILE` | Isolated JS workflows (crawl / URL list / browser HAR) |
+| `--origin` | Discover the real IP behind the CDN |
+| `--cloud` `--discover` `--bypass` `--oob` `--cachetest` | Opt-in modules (buckets / content-discovery / 403-bypass / blind-SSRF / cache-deception) |
+| `--verify-secrets` | Validate found secrets against their real provider (opt-in) |
+| `-H, --header` · `--cookie` · `--headers-file` | Authenticated scan — send a session header/cookie to reach login-gated surface. **Scope-gated:** sent only to the target apex + subdomains, never to 3rd-party hosts (no credential leak) |
+| `--random-agent` | Random realistic browser UA (helps with WAF/CDN) |
+| `--threads N` · `--js-verify-delay S` | Concurrency / politeness (raise delay on Cloudflare) |
+| `--fresh` | Ignore the saved baseline for this run |
+| `--resume [DIR]` | Resume an interrupted scan from the last completed phase (auto-finds the latest matching scan, or point to a directory) |
+| `--lang tr\|en` · `--output DIR` | Language / output directory |
+
+</details>
+
+Run `python3 ReconCEPTOR.py --help` for the full option set.
+
+<a name="readme-reports"></a>
+
+## <img src="assets/readme/reports.svg" alt="" width="24" height="24"> Reports
+
+Each scan writes a timestamped directory under `outputs/`. Open `report.html` for an interactive review or use the structured files for further analysis.
+
+| File | Contents |
+| :--- | :--- |
+| `report.html` | Self-contained offline viewer: a hierarchical path-tree filter (include/exclude globs, e.g. only `/api/v2/**`), category/severity/status chips with live counts, plain and regex search, per-row selection with TXT/CSV/JSON export, sortable columns, and dark/light themes. |
+| `report.json` | Complete structured results. |
+| `report.md` | Markdown summary for sharing or review. |
+| `findings.jsonl` | High-priority findings, one JSON object per line. |
+| `raw/` | Per-category records, including hosts, blocked URLs, JavaScript endpoints, and potential secrets. |
+
+**Comparing runs.** The first scan saves a baseline for the domain. Later scans use it to identify new findings.
+
+<a name="readme-architecture"></a>
+
+## <img src="assets/readme/architecture.svg" alt="" width="24" height="24"> Architecture
+
+ReconCEPTOR normalizes and deduplicates results in a disk-backed SQLite datastore shared by the analysis modules and reporter.
+
+| Directory | Responsibility |
+| :--- | :--- |
+| `core/` | Storage, scope, HTTP client, monitoring, normalization, reporting, and language support. |
+| `modules/passive/` | Collectors for public data sources and historical records. |
+| `modules/active/` | In-scope checks and analysis of collected evidence. |
+| `modules/xtool/` | Wrappers for optional external tools. |
+
+<details>
+<summary><strong>Processing order</strong></summary>
+
+```text
+domain → monitor/diff → scope → passive sources → API sources → favicon → crawl (katana/gau/…)
+       → historical URLs → DNS intel → ANALYZE (live probe + JS verify) → supply-chain
+       → cache-deception → report (HTML / JSON / MD / JSONL)
+```
+
+</details>
+
+<a name="readme-privacy"></a>
+
+## <img src="assets/readme/privacy.svg" alt="" width="24" height="24"> Privacy
+
+Scans run locally and write results to disk. Network requests go to the target, public reconnaissance services, and providers you enable. Scope rules apply to probing and redirects.
+
+Supply credentials through local configuration, environment variables, or supported command-line options. The repository excludes local key files, scan output, logs, and databases through `.gitignore`.
+
+Distribute the project by cloning the repository, not by archiving the working folder — a working copy can hold untracked local files (config, scan output, notes) that `.gitignore` keeps out of git but an archive would include.
+
+<a name="readme-license"></a>
+
+## License
+
+Released under the [MIT License](LICENSE). © 2026 JRosecurity.
+
+---
+
+<img src="assets/readme/jrosecurity.svg" alt="" width="24" height="24"> **JRosecurity** · ReconCEPTOR · [Back to overview](#readme-overview)
