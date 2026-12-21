@@ -5,6 +5,7 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
+from core.i18n import t
 
 _PM_BASE = "https://www.postman.com"
 _PM_PROXY = _PM_BASE + "/_api/ws/proxy"
@@ -644,7 +645,7 @@ def module_postman(domain: str) -> dict:
             pass
 
     if not coll_ids:
-        return {"status": "empty", "values": [], "note": "public koleksiyon bulunamadı"}
+        return {"status": "empty", "values": [], "note": t("public koleksiyon bulunamadı", "no public collection found")}
 
     out_urls, out_subs, out_secrets = set(), set(), set()
     coll_vms = {}
@@ -692,7 +693,7 @@ def module_postman(domain: str) -> dict:
 
     if not values:
         return {"status": "empty", "values": [],
-                "note": f"{fetched} koleksiyon tarandı, in-scope bulgu yok"}
+                "note": t(f"{fetched} koleksiyon tarandı, in-scope bulgu yok", f"{fetched} collections scanned, no in-scope findings")}
 
     note = (f"{fetched} koleksiyon → {len(out_urls)} endpoint, "
             f"{len(out_subs)} host, {len(out_secrets)} secret")

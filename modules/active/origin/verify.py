@@ -4,6 +4,7 @@ import socket
 import ssl
 import hashlib
 import re
+from core.i18n import t
 
 _TITLE_RE = re.compile(r"<title[^>]*>([^<]+)", re.I)
 
@@ -333,7 +334,7 @@ def verify_candidate(ip, fp, ports_open=None, source_count=1, timeout=8, ua="Moz
             p443 = True
         else:
             return {"ip": ip, "score": 0, "verdict": "unlikely",
-                    "details": ["baglanti-yok"], "signals": {}}
+                    "details": [t("baglanti-yok", "no-connection")], "signals": {}}
 
     body = resp["body"] or ""
     headers = resp["headers"]
@@ -448,7 +449,7 @@ def verify_candidate(ip, fp, ports_open=None, source_count=1, timeout=8, ua="Moz
     if _cdn_header_hit:
 
         verdict = "unlikely"
-        details.append("CDN-HEADER-VETO(edge→origin-değil)")
+        details.append(t("CDN-HEADER-VETO(edge→origin-değil)", "CDN-HEADER-VETO(edge→not-origin)"))
     elif score >= 60 and _has_cert_proof:
         verdict = "confirmed"
     elif score >= 60 and not _has_cert_proof:

@@ -2,6 +2,68 @@
 import re
 from urllib.parse import urlparse
 from core.normalizer import safe_urlparse
+from core.i18n import t as _L
+
+_BRAIN_EN = {
+    "GraphQL introspection (şema çek)": "GraphQL introspection (pull schema)",
+    "Yetkisiz mutation / query": "Unauthorized mutation / query",
+    "Batching ile rate-limit bypass": "Rate-limit bypass via batching",
+    "API Dokümantasyonu": "API Documentation",
+    "Swagger/OpenAPI'yi oku → dokümante edilmemiş endpoint": "Read Swagger/OpenAPI → undocumented endpoint",
+    "Mass assignment (gizli alan)": "Mass assignment (hidden field)",
+    "Admin / Yönetim": "Admin / Management",
+    "Broken Access Control (düşük yetkiyle admin endpoint çağır)": "Broken Access Control (call admin endpoint with low privilege)",
+    "Kimlik Doğrulama": "Authentication",
+    "OAuth redirect_uri / state manipülasyonu": "OAuth redirect_uri / state manipulation",
+    "Account takeover zinciri": "Account takeover chain",
+    "Ödeme / Faturalama": "Payment / Billing",
+    "İş mantığı: fiyat/miktar manipülasyonu (negatif/ondalık)": "Business logic: price/quantity manipulation (negative/decimal)",
+    "Çok-Kiracılı (Multi-tenant)": "Multi-tenant",
+    "Tenant izolasyonu (başka org'un verisine eriş)": "Tenant isolation (access another org's data)",
+    "IDOR (tenant/org ID değiştir)": "IDOR (change tenant/org ID)",
+    "Davet / Affiliate": "Invite / Affiliate",
+    "Invite akışında rol yükseltme": "Role escalation in invite flow",
+    "E-posta/parametre enjeksiyonu": "Email/parameter injection",
+    "Referral/affiliate iş mantığı abuse": "Referral/affiliate business logic abuse",
+    "Dosya / Upload": "File / Upload",
+    "Uzantı/MIME bypass + içerik": "Extension/MIME bypass + content",
+    "SSRF (URL'den fetch eden upload)": "SSRF (upload that fetches from URL)",
+    "İç / Debug Endpoint": "Internal / Debug Endpoint",
+    "Yetkisiz erişim dene": "Try unauthorized access",
+    "Hata/stack trace bilgi sızıntısı": "Error/stack trace info leak",
+    "Debug fonksiyonu kötüye kullanımı (örn. create-deposit)": "Debug function abuse (e.g. create-deposit)",
+    "Kullanıcı Yönetimi": "User Management",
+    "IDOR (başka kullanıcının kaynağı)": "IDOR (another user's resource)",
+    "Mass assignment (role/isAdmin alanı ekle)": "Mass assignment (add role/isAdmin field)",
+    "Hesap bilgisi sızıntısı": "Account info leak",
+    "Export / Veri Çıkışı": "Export / Data Egress",
+    "Yetkisiz veri çıkışı / IDOR ile başkasının raporu": "Unauthorized data egress / another's report via IDOR",
+    "Enjeksiyon (formül/CSV)": "Injection (formula/CSV)",
+    "Broken Access Control (rol kontrolünü atlat)": "Broken Access Control (bypass role check)",
+    "Bulunan secret'ı doğrula (canlı mı, neye erişiyor)": "Verify the found secret (is it live, what it accesses)",
+    "Zayıf config / default cred (staging gevşek olur)": "Weak config / default cred (staging is often loose)",
+    "IDOR (ID'leri değiştirip başkasının kaynağına eriş)": "IDOR (change IDs to access another's resource)",
+    "Davet → Org → Kullanıcı zinciri": "Invite → Org → User chain",
+    "login → me → user kimlik akışı": "login → me → user identity flow",
+    "Sipariş/Ödeme akışı": "Order/Payment flow",
+    "Fiyat/miktar manipülasyonu": "Price/quantity manipulation",
+    "Upload akışı": "Upload flow",
+    "Uzantı/MIME bypass": "Extension/MIME bypass",
+    "Admin → Tenant yönetimi": "Admin → Tenant management",
+    " (host adından)": " (from host name)",
+    "canlı✓": "live✓",
+    "JS-ref (doğrulanmadı)": "JS-ref (unverified)",
+    " canlı endpoint (geniş yüzey)": " live endpoints (broad surface)",
+    "JS'te yetki/rol mantığı (": "authz/role logic in JS (",
+    " bulgu)": " findings)",
+    "JS'te secret/anahtar (": "secret/key in JS (",
+    ") → doğrudan etki": ") → direct impact",
+    "Staging/dev/legacy host (genelde daha az korunmuş)": "Staging/dev/legacy host (usually less protected)",
+    " kaynak/ID endpoint (IDOR adayı)": " resource/ID endpoint (IDOR candidate)",
+}
+
+def _bt(s):
+    return _L(s, _BRAIN_EN.get(s, s))
 
 SIGNALS = [
     ("graphql", re.compile(r"/graphql\b", re.I), 16, "GraphQL API",
@@ -162,10 +224,10 @@ def build_attack_surface(domain, analysis, datastore):
             features.append(feat)
             n = len(set(live_hits) | set(js_hits))
             if n == 0 and host_hit:
-                reasons.append((gain, feat + " (host adından)"))
+                reasons.append((gain, _bt(feat) + _bt(" (host adından)")))
             else:
-                tag = "canlı✓" if live_hits else "JS-ref (doğrulanmadı)"
-                reasons.append((gain, feat + " (" + str(n) + " endpoint, " + tag + ")"))
+                tag = _bt("canlı✓") if live_hits else _bt("JS-ref (doğrulanmadı)")
+                reasons.append((gain, _bt(feat) + " (" + str(n) + " endpoint, " + tag + ")"))
             for t in ts:
                 if t not in tests:
                     tests.append(t)
@@ -174,17 +236,17 @@ def build_attack_surface(domain, analysis, datastore):
         if live_n >= 6:
             b = min(12, live_n // 3)
             score += b
-            reasons.append((b, str(live_n) + " canlı endpoint (geniş yüzey)"))
+            reasons.append((b, str(live_n) + _bt(" canlı endpoint (geniş yüzey)")))
 
         if d["logic"]:
             score += LOGIC_BONUS
-            reasons.append((LOGIC_BONUS, "JS'te yetki/rol mantığı (" + str(d["logic"]) + " bulgu)"))
+            reasons.append((LOGIC_BONUS, _bt("JS'te yetki/rol mantığı (") + str(d["logic"]) + _bt(" bulgu)")))
             for t in ["Broken Access Control (rol kontrolünü atlat)", "IDOR / privilege escalation"]:
                 if t not in tests:
                     tests.append(t)
         if d["secrets"]:
             score += SECRET_BONUS
-            reasons.append((SECRET_BONUS, "JS'te secret/anahtar (" + str(d["secrets"]) + ") → doğrudan etki"))
+            reasons.append((SECRET_BONUS, _bt("JS'te secret/anahtar (") + str(d["secrets"]) + _bt(") → doğrudan etki")))
             tests.insert(0, "Bulunan secret'ı doğrula (canlı mı, neye erişiyor)")
         if d["sinks"]:
             score += SINK_BONUS
@@ -192,7 +254,7 @@ def build_attack_surface(domain, analysis, datastore):
 
         if _host_sub and STAGING_RE.search(_host_sub):
             score += 10
-            reasons.append((10, "Staging/dev/legacy host (genelde daha az korunmuş)"))
+            reasons.append((10, _bt("Staging/dev/legacy host (genelde daha az korunmuş)")))
             tests.append("Zayıf config / default cred (staging gevşek olur)")
 
         idor = sorted({ep for ep in all_eps
@@ -200,7 +262,7 @@ def build_attack_surface(domain, analysis, datastore):
         if idor:
             b = min(12, 5 + len(idor))
             score += b
-            reasons.append((b, str(len(idor)) + " kaynak/ID endpoint (IDOR adayı)"))
+            reasons.append((b, str(len(idor)) + _bt(" kaynak/ID endpoint (IDOR adayı)")))
             tests.insert(0, "IDOR (ID'leri değiştirip başkasının kaynağına eriş)")
 
         for sev, name in d["nuclei"]:
@@ -222,18 +284,21 @@ def build_attack_surface(domain, analysis, datastore):
         dev_mistake = None
         has_admin_ep = any(re.search(r"/admin\b|/manage\b|/superuser\b", ep, re.I) for ep in d["live_eps"])
         if d["logic"] and has_admin_ep:
-            dev_mistake = ("Frontend'de rol/yetki kontrolü VAR + CANLI admin endpoint VAR → "
+            dev_mistake = _L("Frontend'de rol/yetki kontrolü VAR + CANLI admin endpoint VAR → "
                            "backend yetki doğrulaması TEYİT EDİLMEDİ. Düşük yetkili hesapla "
-                           "admin endpoint'i çağır (Broken Access Control adayı).")
+                           "admin endpoint'i çağır (Broken Access Control adayı).",
+                           "Role/authz check EXISTS in frontend + LIVE admin endpoint EXISTS → "
+                           "backend authorization NOT CONFIRMED. Call the admin endpoint with a "
+                           "low-privilege account (Broken Access Control candidate).")
 
         results.append({
             "host": host, "score": score,
             "priority": "critical" if score >= 70 else "high" if score >= 45
                         else "medium" if score >= 28 else "low",
-            "reasons": [r[1] for r in reasons], "tests": tests[:8],
-            "features": sorted(set(features)),
+            "reasons": [r[1] for r in reasons], "tests": [_bt(x) for x in tests[:8]],
+            "features": sorted({_bt(f) for f in features}),
             "idor_candidates": idor[:10], "roles": roles,
-            "dev_mistake": dev_mistake, "scenarios": _scenarios(set(features)),
+            "dev_mistake": dev_mistake, "scenarios": [(_bt(n), [_bt(x) for x in vs]) for n, vs in _scenarios(set(features))],
             "live_endpoints": live_n, "est_minutes": _est_minutes(tests, score),
         })
 

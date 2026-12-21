@@ -55,7 +55,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.2.0{RS}
+{RS}{W}                                                                           v1.2.1{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.2.0 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.2.1 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.2.0 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.2.1 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -728,6 +728,15 @@ def build_parser():
                               "Output folder. Default: ./outputs/"))
     return p
 
+def _xlat_src_err(err):
+    return {
+        "ulaşılamadı": t("ulaşılamadı", "unreachable"),
+        "ulaşılamadı veya geçersiz key": t("ulaşılamadı / geçersiz key", "unreachable / invalid key"),
+        "hata": t("hata", "error"),
+        "API key yok": t("API key yok", "no API key"),
+    }.get(err, err)
+
+
 def run_passive_module(name, fn, domain, ds, progress, delay):
     progress.start(f"passive:{name}")
     try:
@@ -740,9 +749,11 @@ def run_passive_module(name, fn, domain, ds, progress, delay):
     if status == "error":
 
         err = result.get("error", "hata")
-        soft = err in ("ulaşılamadı", "timeout", "rate-limit")
+        soft = err in ("ulaşılamadı", "ulaşılamadı veya geçersiz key", "timeout",
+                       "rate-limit", "rate-limited (429)")
+        errd = _xlat_src_err(err)
         progress.finish(f"passive:{name}", "skipped" if soft else "error",
-                        f"atlandı ({err})" if soft else err)
+                        (t("atlandı", "skipped") + f" ({errd})") if soft else errd)
         return
     if status == "empty" or not values:
         progress.finish(f"passive:{name}", "empty", t("sonuç yok", "no results"))
@@ -756,7 +767,7 @@ def run_passive_module(name, fn, domain, ds, progress, delay):
                 total += 1
     note = result.get("note", "")
     progress.finish(f"passive:{name}", "ok",
-                    f"{total} veri" + (f" ({note})" if note else ""))
+                    f"{total} " + t("veri", "items") + (f" ({note})" if note else ""))
     if delay:
         import time; time.sleep(delay)
 
@@ -1455,9 +1466,9 @@ def main():
             status = result.get("status", "error")
             values = result.get("values", [])
             if status == "skipped":
-                prog.finish(f"api:{name}", "skipped", result.get("reason", t("key yok", "no key"))); return
+                prog.finish(f"api:{name}", "skipped", _xlat_src_err(result.get("reason", t("key yok", "no key")))); return
             if status == "error":
-                prog.finish(f"api:{name}", "error", result.get("error", "")); return
+                prog.finish(f"api:{name}", "error", _xlat_src_err(result.get("error", ""))); return
             if status == "empty" or not values:
                 prog.finish(f"api:{name}", "empty", t("sonuç yok", "no results")); return
             typed = split_typed(values)
@@ -1467,7 +1478,7 @@ def main():
                     for v in vals:
                         ds.add(dtype, v, f"api:{name}")
                         total += 1
-            prog.finish(f"api:{name}", "ok", f"{total} veri")
+            prog.finish(f"api:{name}", "ok", f"{total} " + t("veri", "items"))
 
         _api("chaos", API_MODULES["chaos"], api_config.get("chaos"))
         _api("shodan", API_MODULES["shodan"], api_config.get("shodan"))

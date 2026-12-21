@@ -5,6 +5,7 @@ import string
 import concurrent.futures
 import threading
 from urllib.parse import urlparse, urlencode, parse_qsl, urlunparse
+from core.i18n import t
 
 from core.http_client import get_response
 from core.normalizer import safe_urlparse, safe_host
@@ -230,7 +231,7 @@ def probe_poisoning(url, timeout=8):
             return False, ""
         _rhl = {k.lower(): str(v) for k, v in (resp["headers"] or {}).items()}
         if canary in (resp["body"] or ""):
-            return True, "gövdede yansıdı"
+            return True, t("gövdede yansıdı", "reflected in body")
         _loc = _rhl.get("location", "")
         if canary in _loc:
             return True, f"Location: {_loc[:80]}"
@@ -266,8 +267,8 @@ def probe_poisoning(url, timeout=8):
                 if persisted:
                     result["finding"] = {
                         "url": url, "header": hdr, "value": val,
-                        "evidence": evidence, "cache": ev2 or "cache katmanı var",
-                        "confirm": "replay doğrulandı: canary header'sız temiz istekte de servis edildi (cache'lendi)",
+                        "evidence": evidence, "cache": ev2 or t("cache katmanı var", "cache layer present"),
+                        "confirm": t("replay doğrulandı: canary header'sız temiz istekte de servis edildi (cache'lendi)", "replay confirmed: served even on a clean request without the canary header (cached)"),
                     }
                     return result
 
@@ -312,9 +313,9 @@ def analyze_cache(domain, datastore, progress, scope_check=None,
 
     urls = _select_urls(datastore, domain, scope_check, max_urls)
     if not urls:
-        _info("cache testi: uygun dinamik URL bulunamadı (önce --js/crawl çalıştır)")
+        _info(t("cache testi: uygun dinamik URL bulunamadı (önce --js/crawl çalıştır)", "cache test: no suitable dynamic URL found (run --js/crawl first)"))
         return out
-    _info(f"cache testi: {len(urls)} dinamik URL taranıyor (WCD + poisoning)")
+    _info(t(f"cache testi: {len(urls)} dinamik URL taranıyor (WCD + poisoning)", f"cache test: scanning {len(urls)} dynamic URLs (WCD + poisoning)"))
 
     def _work(u):
         res = {"url": u, "wcd": None, "poison": None, "waf": False}
@@ -348,11 +349,11 @@ def analyze_cache(domain, datastore, progress, scope_check=None,
                 datastore.add("meta", f"cachepoisoning=medium|{f['header']}|{f['url']}|{_ev}", "cachedeceptor")
 
     if out["wcd"]:
-        _info(f"cache testi: 🔴 {len(out['wcd'])} WCD adayı (manuel doğrula: session ile kişisel veri)")
+        _info(t(f"cache testi: 🔴 {len(out['wcd'])} WCD adayı (manuel doğrula: session ile kişisel veri)", f"cache test: 🔴 {len(out['wcd'])} WCD candidates (verify manually: personal data via session)"))
     if out["poisoning"]:
-        _info(f"cache testi: 🟡 {len(out['poisoning'])} cache poisoning adayı (unkeyed header yansıması)")
+        _info(t(f"cache testi: 🟡 {len(out['poisoning'])} cache poisoning adayı (unkeyed header yansıması)", f"cache test: 🟡 {len(out['poisoning'])} cache poisoning candidates (unkeyed header reflection)"))
     if out["waf_hits"]:
-        _info(f"cache testi: ⚠ {out['waf_hits']} hedefte WAF probe'ları engelledi (manuel kontrol gerekebilir)")
+        _info(t(f"cache testi: ⚠ {out['waf_hits']} hedefte WAF probe'ları engelledi (manuel kontrol gerekebilir)", f"cache test: ⚠ WAF blocked probes on {out['waf_hits']} targets (manual check may be needed)"))
     if not out["wcd"] and not out["poisoning"]:
         _info("cache testi: WCD/poisoning bulgusu yok")
     return out

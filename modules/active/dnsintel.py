@@ -21,7 +21,7 @@ _VERIFY_TOKENS = {
     "facebook-domain-verification": ("Meta Business Manager", None),
     "atlassian-domain-verification": ("Atlassian (Jira/Confluence/Bitbucket)", "{org}.atlassian.net"),
     "apple-domain-verification": ("Apple Business/Pay", None),
-    "stripe-verification": ("Stripe (ödeme)", None),
+    "stripe-verification": ("Stripe (payment)", None),
     "adobe-idp-site-verification": ("Adobe IdP/SSO", None),
     "adobe-sign-verification": ("Adobe Sign", None),
     "zoho-verification": ("Zoho", None),
@@ -396,7 +396,7 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
             if pol in ("quarantine", "reject") and pct < 100:
                 weak_reasons.append(f"pct={pct}(monitor)")
             if sp == "none":
-                weak_reasons.append("sp=none(subdomain'ler açık)")
+                weak_reasons.append(t("sp=none(subdomain'ler açık)", "sp=none(subdomains open)"))
             if weak_reasons:
                 datastore.add("meta", f"dnsintel=dmarc_weak|{pol}|{','.join(weak_reasons)}", pname)
             elif mails:

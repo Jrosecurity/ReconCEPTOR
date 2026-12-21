@@ -5,7 +5,19 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.0] - 2026-12-21
+## [1.2.1] - 2026-12-21
+
+### Fixed
+- **Complete English localization of report content** — all user-facing
+  finding text (findings, hints, JWT/secret/DNS messages, blocked-host labels,
+  the report's Source/Detail cells, CLI help) now renders fully in English
+  under `--lang en`; previously some finding content and the HTML report's
+  `source:` prefix still leaked Turkish. Internal severity/status keys are
+  unchanged, so detection, scoring, and scope behavior are identical in both
+  languages.
+
+### Added
+- **Report screenshots** in the README (interactive `report.html` viewer).
 
 ### Changed
 - **Rebuilt the HTML report viewer** — the interactive `report.html` is now a

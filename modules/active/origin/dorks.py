@@ -38,20 +38,20 @@ def build_dork_lines(domain, fp, timeout=6):
     if favs["md5"]:
         lines.append(("Censys  favicon(md5)", f'services.http.response.favicons.md5_hash:"{favs["md5"]}"'))
     if favs["mmh3"] is None and not favs["md5"]:
-        lines.append(("Favicon", "(favicon alınamadı — hedef /favicon.ico vermiyor)"))
+        lines.append(("Favicon", t("(favicon alınamadı — hedef /favicon.ico vermiyor)", "(favicon unavailable — target /favicon.ico returns nothing)")))
 
     if title:
-        t = _q(title[:80])
-        lines.append(("Shodan  title", f'http.title:"{t}"'))
-        lines.append(("Censys  title", f'services.http.response.html_title:"{t}"'))
+        _tt = _q(title[:80])
+        lines.append(("Shodan  title", f'http.title:"{_tt}"'))
+        lines.append(("Censys  title", f'services.http.response.html_title:"{_tt}"'))
 
     if cn:
         c = _q(cn)
         lines.append(("Shodan  cert-CN", f'ssl.cert.subject.cn:"{c}"'))
         lines.append(("Censys  cert-CN", f'services.tls.certificates.leaf_data.subject.common_name:"{c}"'))
 
-    lines.append(("Body    (manuel)", f'Shodan http.html:"<özgün satır>"  ·  Censys services.http.response.body:"<özgün satır>"'))
-    lines.append(("", "   → sayfadan özgün bir string seç: copyright satırı / GTM-ID / özel response header"))
+    lines.append((t("Body    (manuel)", "Body    (manual)"), t('Shodan http.html:"<özgün satır>"  ·  Censys services.http.response.body:"<özgün satır>"', 'Shodan http.html:"<unique line>"  ·  Censys services.http.response.body:"<unique line>"')))
+    lines.append(("", t("   → sayfadan özgün bir string seç: copyright satırı / GTM-ID / özel response header", "   → pick a unique string from the page: copyright line / GTM-ID / custom response header")))
 
     return lines
 

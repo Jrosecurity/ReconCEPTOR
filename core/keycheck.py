@@ -1,5 +1,6 @@
 
 import json as _json
+from core.i18n import t
 
 try:
     from core.http_client import get_text
@@ -13,7 +14,7 @@ def _none_reason():
     except Exception:
         st = None
     if st in (401, 403):
-        return ("invalid", f"geçersiz/süresi dolmuş (HTTP {st})")
+        return ("invalid", t(f"geçersiz/süresi dolmuş (HTTP {st})", f"invalid/expired (HTTP {st})"))
     if st == 429:
         return ("quota", f"kota doldu (HTTP {st})")
     return ("error", "yanıt yok (ağ?)" if st is None else f"beklenmeyen yanıt (HTTP {st})")
@@ -26,7 +27,7 @@ def _check_shodan(key, timeout=10):
             return _none_reason()
         data = _json.loads(raw)
         if "error" in data:
-            return ("invalid", data.get("error", "geçersiz"))
+            return ("invalid", data.get("error", t("geçersiz", "invalid")))
 
         plan = data.get("plan", "?")
         credits = data.get("query_credits", "?")
@@ -48,7 +49,7 @@ def _check_securitytrails(key, timeout=10):
         msg = data.get("message", "")
         if "quota" in msg.lower() or "limit" in msg.lower():
             return ("quota", msg[:50])
-        return ("invalid", msg[:50] or "geçersiz")
+        return ("invalid", msg[:50] or t("geçersiz", "invalid"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -62,7 +63,7 @@ def _check_github(key, timeout=10):
             return _none_reason()
         data = _json.loads(raw)
         if data.get("message") == "Bad credentials":
-            return ("invalid", "geçersiz token")
+            return ("invalid", t("geçersiz token", "invalid token"))
         core = (data.get("resources", {}) or {}).get("core", {})
         if core:
             return ("valid", f"kalan istek={core.get('remaining','?')}/{core.get('limit','?')}")
@@ -82,7 +83,7 @@ def _check_chaos(key, timeout=10):
             data = _json.loads(raw)
             if isinstance(data, dict) and ("unauthorized" in str(data).lower()
                                            or data.get("message") == "unauthorized"):
-                return ("invalid", "geçersiz")
+                return ("invalid", t("geçersiz", "invalid"))
         except Exception:
             pass
         return ("valid", "aktif")
@@ -94,7 +95,7 @@ def _check_censys(key, timeout=10):
     try:
         import base64
         if ":" not in key:
-            return ("unchecked", "id:secret formatı gerekli")
+            return ("unchecked", t("id:secret formatı gerekli", "id:secret format required"))
         auth = base64.b64encode(key.encode()).decode()
         raw = get_text("https://search.censys.io/api/v1/account", timeout=timeout, retries=1,
                        expect_json=True, headers={"Authorization": f"Basic {auth}"})
@@ -104,7 +105,7 @@ def _check_censys(key, timeout=10):
         if data.get("login") or data.get("email"):
             qu = data.get("quota", {})
             return ("valid", f"kota={qu.get('used','?')}/{qu.get('allowance','?')}")
-        return ("invalid", "geçersiz")
+        return ("invalid", t("geçersiz", "invalid"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -118,7 +119,7 @@ def _check_virustotal(key, timeout=10):
         if isinstance(data, dict) and data.get("error"):
             code = str(data["error"].get("code", "")).lower()
             if "wrongcredentials" in code or "authentication" in code:
-                return ("invalid", "geçersiz")
+                return ("invalid", t("geçersiz", "invalid"))
             if "quota" in code:
                 return ("quota", "kota doldu")
             return ("error", code[:40])
@@ -134,7 +135,7 @@ def _check_leakix(key, timeout=10):
         if raw is None:
             return _none_reason()
         if "unauthorized" in raw.lower() or "invalid api" in raw.lower():
-            return ("invalid", "geçersiz")
+            return ("invalid", t("geçersiz", "invalid"))
         return ("valid", "aktif")
     except Exception as e:
         return ("error", str(e)[:40])
@@ -149,7 +150,7 @@ def _check_netlas(key, timeout=10):
         if isinstance(data, dict) and (data.get("email") or data.get("id") or data.get("username")):
             return ("valid", "aktif")
         if "forbidden" in str(data).lower() or "unauthorized" in str(data).lower():
-            return ("invalid", "geçersiz")
+            return ("invalid", t("geçersiz", "invalid"))
         return ("valid", "aktif")
     except Exception as e:
         return ("error", str(e)[:40])
@@ -163,7 +164,7 @@ def _check_whoisxml(key, timeout=10):
             return _none_reason()
         low = raw.lower()
         if "apikey not found" in low or "access restricted" in low or "invalid" in low:
-            return ("invalid", "geçersiz")
+            return ("invalid", t("geçersiz", "invalid"))
         return ("valid", "aktif")
     except Exception as e:
         return ("error", str(e)[:40])

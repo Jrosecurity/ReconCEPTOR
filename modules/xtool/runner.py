@@ -419,8 +419,10 @@ class XToolRunner:
             return self._run_crawler_batched(name, tool)
         if tool == "httpx" and not self._httpx_bin():
             self.progress.finish(name, "skipped",
-                                 "PD httpx bulunamadı (PATH'teki 'httpx' python kütüphanesi). "
-                                 "Kali'de: 'httpx-toolkit' kur, ya da ~/go/bin'i PATH'e öne al")
+                                 t("PD httpx bulunamadı (PATH'teki 'httpx' python kütüphanesi). "
+                                   "Kali'de: 'httpx-toolkit' kur, ya da ~/go/bin'i PATH'e öne al",
+                                   "PD httpx not found ('httpx' in PATH is the python library). "
+                                   "On Kali: install 'httpx-toolkit', or put ~/go/bin first in PATH"))
             return
 
         cmd = self._build_cmd(tool)
@@ -463,18 +465,21 @@ class XToolRunner:
             had = bool(p and os.path.exists(p) and os.path.getsize(p) > 0)
             if result.error and "returncode" in str(result.error) and tool == "httpx":
                 self.progress.finish(name, "error",
-                    "hata (PD httpx değil python httpx olabilir: 'which httpx')"); return
+                    t("hata (PD httpx değil python httpx olabilir: 'which httpx')",
+                      "error (PD httpx may be python httpx: 'which httpx')")); return
             if had:
                 self.progress.finish(name, "empty",
-                    "çıktı vardı ama ayrıştırılamadı (parser/scope) — raw/ dosyasına bak"); return
+                    t("çıktı vardı ama ayrıştırılamadı (parser/scope) — raw/ dosyasına bak",
+                      "had output but couldn't parse (parser/scope) — check raw/ file")); return
             self.progress.finish(name, "empty", self._diagnose_empty(tool, result)); return
         if getattr(result, "skipped", False):
-            note = " (atlandı — bulunanlar korundu)"
+            note = t(" (atlandı — bulunanlar korundu)", " (skipped — found items kept)")
         elif getattr(result, "partial", False):
-            note = " (kısmi — süre/çıktı sınırı, bulunanlar korundu)"
+            note = t(" (kısmi — süre/çıktı sınırı, bulunanlar korundu)",
+                     " (partial — time/output limit, found items kept)")
         else:
             note = ""
-        self.progress.finish(name, "ok", f"{total} veri{note}")
+        self.progress.finish(name, "ok", f"{total} " + t("veri", "items") + note)
 
     def _crawler_targets(self):
         if self._crawl_scope == "apex":
@@ -577,8 +582,8 @@ class XToolRunner:
             r = run_tool(cmd, timeout=self._to(tool), input_data=stdin,
                          max_output_bytes=self._max_out, raw_path=raw)
             total = self._ingest_raw(tool, r)
-            note = " (kısmi)" if getattr(r, "partial", False) else ""
-            self.progress.finish(name, "ok" if total else "empty", f"{total} veri{note}")
+            note = t(" (kısmi)", " (partial)") if getattr(r, "partial", False) else ""
+            self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("veri", "items") + note)
             return
 
         batches = list(self._batches(targets))
@@ -615,7 +620,7 @@ class XToolRunner:
 
     def _finish_generic(self, name, tool, result):
         if not result.stdout or not result.stdout.strip():
-            reason = result.error or "cikti yok"
+            reason = result.error or t("çıktı yok", "no output")
             err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
             if err and result.error:
                 reason = f"{result.error} → {err[:90]}"
@@ -632,8 +637,9 @@ class XToolRunner:
         note = ""
         if getattr(result, "partial", False):
 
-            note = " (kısmi — süre/çıktı sınırı, bulunanlar korundu)"
-        self.progress.finish(name, "ok", f"{total} veri{note}")
+            note = t(" (kısmi — süre/çıktı sınırı, bulunanlar korundu)",
+                     " (partial — time/output limit, found items kept)")
+        self.progress.finish(name, "ok", f"{total} " + t("veri", "items") + note)
 
     def _store(self, tool, values):
         total = 0
@@ -705,10 +711,10 @@ class XToolRunner:
             with open(capped, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
             target_args = ["-i", capped] if lines else ["-u", f"https://{self.domain}"]
-            note = "canlı kökler (dinamik endpoint yok)"
+            note = t("canlı kökler (dinamik endpoint yok)", "live roots (no dynamic endpoints)")
         else:
             target_args = ["-u", f"https://{self.domain}"]
-            note = "sadece apex"
+            note = t("sadece apex", "apex only")
         run_tool(["arjun", *target_args, "-oJ", raw_path, "-q", "-m", "GET,POST"],
                  timeout=self._to("arjun"), max_output_bytes=self._max_out)
         if os.path.exists(raw_path):
@@ -719,7 +725,8 @@ class XToolRunner:
             except Exception:
                 pass
         return RunResult(stdout="", returncode=1,
-                         error=f"param yok ({note}) — hedef WAF/CDN olabilir veya param almıyor")
+                         error=t(f"param yok ({note}) — hedef WAF/CDN olabilir veya param almıyor",
+                                  f"no params ({note}) — target may be WAF/CDN or takes no params"))
 
     def _dalfox_targets(self, cap=60):
         from urllib.parse import urlparse as _up, parse_qs as _pq
@@ -750,7 +757,7 @@ class XToolRunner:
             with open(tf, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(targets) + "\n")
         except Exception:
-            return RunResult(stdout="", returncode=1, error="hedef dosyası yazılamadı")
+            return RunResult(stdout="", returncode=1, error=t("hedef dosyası yazılamadı", "could not write target file"))
         cmd = ["dalfox", "file", tf, "--silence", "--no-color", "--no-spinner",
                "--format", "json", "-o", raw_path, "-w", "30",
                "--skip-bav",
@@ -790,14 +797,14 @@ class XToolRunner:
             except Exception:
                 pass
         if not content:
-            reason = result.error or "bulgu yok"
+            reason = result.error or t("bulgu yok", "no findings")
             err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
             if err:
                 reason = f"{reason} → {err[:90]}"
             self.progress.finish(name, "empty", reason); return
         total = self._store("nuclei", parse_output("nuclei", content).values)
-        note = " (süre aşıldı, kısmi)" if result.error and "timeout" in str(result.error) else ""
-        self.progress.finish(name, "ok", f"{total} bulgu{note}")
+        note = t(" (süre aşıldı, kısmi)", " (timed out, partial)") if result.error and "timeout" in str(result.error) else ""
+        self.progress.finish(name, "ok", f"{total} " + t("bulgu", "findings") + note)
 
     def _apex_in_scope(self):
         try:
@@ -828,8 +835,10 @@ class XToolRunner:
             if result.error:
                 reason = result.error + (f" → {err[:90]}" if err else "")
             else:
-                reason = ("dizin bulunamadı — NORMAL olabilir (WAF/CDN 403/429 filtrelendi "
-                          "ya da wordlist eşleşmedi). Sadece apex taranır")
+                reason = t("dizin bulunamadı — NORMAL olabilir (WAF/CDN 403/429 filtrelendi "
+                           "ya da wordlist eşleşmedi). Sadece apex taranır",
+                           "no directories found — may be NORMAL (WAF/CDN 403/429 filtered "
+                           "or wordlist didn't match). Only apex scanned")
             self.progress.finish(name, "empty", reason); return
 
         parsed = parse_output("feroxbuster", content).values
@@ -840,7 +849,7 @@ class XToolRunner:
                 self.ds.add("meta", item.split(":", 1)[1], "feroxbuster")
             extra = f", {len(kept)} anomali tutuldu" if kept else ""
             self.progress.finish(name, "empty" if not kept else "ok",
-                                 f"CDN catch-all ({p[2]}×{p[1]}) elendi{extra}")
+                                 t("CDN catch-all", "CDN catch-all") + f" ({p[2]}×{p[1]}) " + t("elendi", "filtered") + extra)
             return
         self._finish_generic(name, "feroxbuster",
                              RunResult(stdout=content, returncode=0, error=None))
@@ -894,27 +903,36 @@ class XToolRunner:
         err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
         rc = getattr(result, "returncode", 0) or 0
         e = str(getattr(result, "error", "") or "")
-        if "bulunamadı" in e:
-            return "araç PATH'te yok (kurulu değil / 'which " + tool + "')"
+        if "bulunamadı" in e or "not found" in e:
+            return t("araç PATH'te yok (kurulu değil / 'which " + tool + "')",
+                     "tool not in PATH (not installed / 'which " + tool + "')")
         if "timeout" in e:
-            return f"süre doldu ({e}) — --patient veya --no-tool-timeout dene"
-        if "çıktı sınırı" in e:
+            return t(f"süre doldu ({e}) — --patient veya --no-tool-timeout dene",
+                     f"timed out ({e}) — try --patient or --no-tool-timeout")
+        if "çıktı sınırı" in e or "output limit" in e:
             return e
         if rc and rc != 0:
-            return f"hata çıkışı (rc={rc})" + (f" → stderr: {err[:160]}" if err else "")
+            return t("hata çıkışı", "error exit") + f" (rc={rc})" + (f" → stderr: {err[:160]}" if err else "")
         if err:
-            return f"araç çalıştı, çıktı YOK → stderr: {err[:180]}"
+            return t("araç çalıştı, çıktı YOK", "tool ran, NO output") + f" → stderr: {err[:180]}"
         if tool in ("puredns", "shuffledns"):
-            return ("boş — mass-DNS brute-force: 6 public resolver rate-limit'lemiş olabilir "
-                    "ya da wordlist eşleşmedi (resolver listesi büyütülmeli)")
+            return t("boş — mass-DNS brute-force: 6 public resolver rate-limit'lemiş olabilir "
+                     "ya da wordlist eşleşmedi (resolver listesi büyütülmeli)",
+                     "empty — mass-DNS brute-force: 6 public resolvers may be rate-limiting "
+                     "or wordlist didn't match (grow the resolver list)")
         if tool in ("subfinder", "assetfinder", "findomain", "amass"):
-            return "boş — pasif kaynaklar rate-limit'lemiş olabilir (API key ekle veya bekle)"
+            return t("boş — pasif kaynaklar rate-limit'lemiş olabilir (API key ekle veya bekle)",
+                     "empty — passive sources may be rate-limiting (add an API key or wait)")
         if tool == "gau":
-            return "boş — gau config bozuk olabilir (rm ~/.gau.toml) ya da rate-limit"
+            return t("boş — gau config bozuk olabilir (rm ~/.gau.toml) ya da rate-limit",
+                     "empty — gau config may be broken (rm ~/.gau.toml) or rate-limit")
         if tool == "urlfinder":
-            return ("boş — urlfinder tüm kaynaklardan 0 URL. API key'ler yoksa "
-                    "sessizce atlar; wayback/commoncrawl rate-limit ihtimali; ya da hedefin geçmiş URL kaydı yok")
-        return "boş — çıktı ve stderr yok (araç bir şey bulamadı)"
+            return t("boş — urlfinder tüm kaynaklardan 0 URL. API key'ler yoksa "
+                     "sessizce atlar; wayback/commoncrawl rate-limit ihtimali; ya da hedefin geçmiş URL kaydı yok",
+                     "empty — urlfinder got 0 URLs from all sources. Without API keys it "
+                     "silently skips; wayback/commoncrawl may be rate-limiting; or target has no historical URLs")
+        return t("boş — çıktı ve stderr yok (araç bir şey bulamadı)",
+                 "empty — no output and no stderr (tool found nothing)")
 
     def _run_shuffledns(self, name):
         wl = self._first_existing(DNS_WORDLISTS)
@@ -1062,7 +1080,7 @@ class XToolRunner:
             except Exception:
                 pass
         if not content:
-            reason = result.error or "port yok (root gerekli olabilir: sudo)"
+            reason = result.error or t("port yok (root gerekli olabilir: sudo)", "no ports (root may be required: sudo)")
             err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
             if err and result.error:
                 reason = f"{result.error} → {err[:90]}"
@@ -1105,11 +1123,11 @@ class XToolRunner:
         if not content:
             content = (getattr(result, "stdout", "") or "").strip()
         if not content:
-            reason = result.error or "URL yok"
+            reason = result.error or t("URL yok", "no URLs")
             self.progress.finish(name, "empty", reason); return
         total = self._store("paramspider", parse_output("paramspider", content).values)
-        note = " (kısmi)" if getattr(result, "partial", False) else ""
-        self.progress.finish(name, "ok" if total else "empty", f"{total} veri{note}")
+        note = t(" (kısmi)", " (partial)") if getattr(result, "partial", False) else ""
+        self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("veri", "items") + note)
 
     def _run_ffuf(self, name):
         if not self._apex_in_scope():
@@ -1144,11 +1162,11 @@ class XToolRunner:
                 self.ds.add("meta", item.split(":", 1)[1], "ffuf")
             extra = f", {len(kept)} anomali tutuldu" if kept else ""
             self.progress.finish(name, "empty" if not kept else "ok",
-                                 f"CDN catch-all ({p[2]}×{p[1]}) elendi{extra}")
+                                 t("CDN catch-all", "CDN catch-all") + f" ({p[2]}×{p[1]}) " + t("elendi", "filtered") + extra)
             return
         total = self._store("ffuf", parsed)
-        note = " (kısmi)" if getattr(result, "partial", False) else ""
-        self.progress.finish(name, "ok" if total else "empty", f"{total} bulgu{note}")
+        note = t(" (kısmi)", " (partial)") if getattr(result, "partial", False) else ""
+        self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("bulgu", "findings") + note)
 
     def _run_testssl(self, name):
         if not self._apex_in_scope():
@@ -1165,14 +1183,14 @@ class XToolRunner:
             except Exception:
                 pass
         if not content:
-            reason = result.error or "SSL bulgusu yok"
+            reason = result.error or t("SSL bulgusu yok", "no SSL findings")
             err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
             if err and result.error:
                 reason = f"{result.error} → {err[:90]}"
             self.progress.finish(name, "empty", reason); return
         total = self._store("testssl", parse_output("testssl", content).values)
-        note = " (kısmi)" if getattr(result, "partial", False) else ""
-        self.progress.finish(name, "ok" if total else "empty", f"{total} SSL bulgusu{note}")
+        note = t(" (kısmi)", " (partial)") if getattr(result, "partial", False) else ""
+        self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("SSL bulgusu", "SSL findings") + note)
 
     def _is_pd_httpx(self, binary="httpx"):
         try:
@@ -1334,7 +1352,7 @@ class XToolRunner:
         if ck and "cookie" not in seen:
             seen.add("cookie")
             out += ["-H", f"Cookie: {ck}"]
-        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.0"
+        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.1"
         ua = dh.get("User-Agent")
         if ua and ua != _BOT_UA and "user-agent" not in seen:
             out += ["-H", f"User-Agent: {ua}"]

@@ -30,9 +30,9 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
             except Exception:
                 pass
 
-    _v(f"Origin IP keşfi başladı → hedef: {domain}")
+    _v(t(f"Origin IP keşfi başladı → hedef: {domain}", f"Origin IP discovery started → target: {domain}"))
 
-    _v("1/4 Hedef fingerprint toplanıyor (title/body/favicon/cert/robots)...")
+    _v(t("1/4 Hedef fingerprint toplanıyor (title/body/favicon/cert/robots)...", "1/4 Collecting target fingerprint (title/body/favicon/cert/robots)..."))
     try:
         fp = _fp.build_fingerprint(domain, datastore, timeout=timeout)
     except Exception as e:
@@ -41,7 +41,7 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
     if verbose:
         got = [k for k in ("title", "body_hash", "favicon_md5", "cert_cn", "robots_hash", "server")
                if fp.get(k)]
-        _v(f"    fingerprint hazır → toplanan sinyaller: {', '.join(got) if got else 'YOK (site erişilemez?)'}")
+        _v(t(f"    fingerprint hazır → toplanan sinyaller: {', '.join(got) if got else 'YOK (site erişilemez?)'}", f"    fingerprint ready → collected signals: {', '.join(got) if got else 'NONE (site unreachable?)'}"))
         if fp.get("title"):
             _v(f"    title: \"{fp['title'][:60]}\"")
         if fp.get("cert_cn"):
@@ -49,7 +49,7 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
     if not (fp.get("title") or fp.get("body_hash") or fp.get("favicon_md5") or fp.get("cert_cn")):
         _warn("origin: hedef fingerprint'i bos (site erisilemez?) — dogrulama zayif olabilir")
 
-    _v("2/4 Aday IP'ler toplanıyor (ücretsiz kaynaklar + key'li kaynaklar + ReconCEPTOR verisi)...")
+    _v(t("2/4 Aday IP'ler toplanıyor (ücretsiz kaynaklar + key'li kaynaklar + ReconCEPTOR verisi)...", "2/4 Collecting candidate IPs (free sources + keyed sources + ReconCEPTOR data)..."))
     cand_map = _cand.collect_candidates(domain, datastore, progress if verbose else None)
 
     if asn_scan:
@@ -61,7 +61,7 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
                     if ip not in cand_map:
                         new += 1
                     cand_map.setdefault(ip, set()).add("asn-prefix")
-                _v(f"    ASN bloğu taraması: {len(asn_ips)} IP eklendi ({new} yeni) — org'un kendi IP bloğu")
+                _v(t(f"    ASN bloğu taraması: {len(asn_ips)} IP eklendi ({new} yeni) — org'un kendi IP bloğu", f"    ASN block scan: {len(asn_ips)} IPs added ({new} new) — org's own IP block"))
         except Exception:
             pass
 
@@ -88,9 +88,9 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
 
     origin_ips.sort(key=lambda ip: -len(cand_map.get(ip, set())))
     if len(origin_ips) > _MAX_CANDIDATES:
-        _v(f"    {len(origin_ips)} aday → en çok kaynaktan gelen ilk {_MAX_CANDIDATES} doğrulanacak")
+        _v(t(f"    {len(origin_ips)} aday → en çok kaynaktan gelen ilk {_MAX_CANDIDATES} doğrulanacak", f"    {len(origin_ips)} candidates → top {_MAX_CANDIDATES} from most sources will be verified"))
     origin_ips = origin_ips[:_MAX_CANDIDATES]
-    _v(f"    {len(cdn_ips)} CDN IP elendi, {len(origin_ips)} origin adayı doğrulanacak")
+    _v(t(f"    {len(cdn_ips)} CDN IP elendi, {len(origin_ips)} origin adayı doğrulanacak", f"    {len(cdn_ips)} CDN IPs filtered, {len(origin_ips)} origin candidates to verify"))
 
     if not origin_ips:
         _warn(f"origin: tum adaylar ({len(cdn_ips)}) CDN'e ait — dogrudan origin adayi yok")
@@ -110,7 +110,7 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
         _dorks.print_dorks(domain, fp, progress, timeout=timeout)
         return result
 
-    _v(f"4/4 {len(origin_ips)} aday, hedef Host header'ıyla probe edilip fingerprint'le karşılaştırılıyor...")
+    _v(t(f"4/4 {len(origin_ips)} aday, hedef Host header'ıyla probe edilip fingerprint'le karşılaştırılıyor...", f"4/4 probing {len(origin_ips)} candidates with target Host header, comparing fingerprints..."))
 
     def _verify_batch(ips, cmap, wave="", show_misses=True):
         found = []
@@ -144,7 +144,7 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
                     found.append(r["ip"])
                     _v(f"    ✓ {r['ip']} → LIKELY (skor {r['score']}){wave}: {','.join(r['details'][:6])}")
                 elif verbose and show_misses:
-                    _v(f"    · {r['ip']} → değil (skor {r['score']}){wave}")
+                    _v(t(f"    · {r['ip']} → değil (skor {r['score']}){wave}", f"    · {r['ip']} → no (score {r['score']}){wave}"))
         return found
 
     seeds = _verify_batch(origin_ips, cand_map)
@@ -164,14 +164,16 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
                 result["cdn_filtered"] += len(neigh_cdn)
                 for ip, prov in neigh_cdn:
                     datastore.add("meta", f"origin_cdn={ip}|{prov or 'CDN'}", "origin")
-                _v(f"    KOMŞU TARAMASI: {len(seeds)} origin'in /24 komşuları → "
-                   f"{len(neigh_origin)} IP taranıyor ({len(neigh_cdn)} CDN elendi)")
+                _v(t(f"    KOMŞU TARAMASI: {len(seeds)} origin'in /24 komşuları → "
+                     f"{len(neigh_origin)} IP taranıyor ({len(neigh_cdn)} CDN elendi)",
+                     f"    NEIGHBOR SCAN: /24 neighbors of {len(seeds)} origins → "
+                     f"scanning {len(neigh_origin)} IPs ({len(neigh_cdn)} CDN filtered)"))
                 neigh_map = {ip: {"neighbor-scan"} for ip in neigh_origin}
                 cand_map.update(neigh_map)
                 before = len(result["confirmed"]) + len(result["likely"])
-                _verify_batch(neigh_origin, neigh_map, wave=" [komşu]", show_misses=False)
+                _verify_batch(neigh_origin, neigh_map, wave=t(" [komşu]", " [neighbor]"), show_misses=False)
                 hits = (len(result["confirmed"]) + len(result["likely"])) - before
-                _v(f"    komşu taraması bitti: {len(neigh_origin)} IP tarandı, {hits} yeni origin bulundu")
+                _v(t(f"    komşu taraması bitti: {len(neigh_origin)} IP tarandı, {hits} yeni origin bulundu", f"    neighbor scan done: {len(neigh_origin)} IPs scanned, {hits} new origins found"))
         except Exception:
             pass
 
@@ -192,13 +194,15 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
         if _topn >= max(20, int(len(_conf_ips) * 0.6)):
             result["shared_edge_warning"] = {"subnet": f"{_top16}.0.0/16", "count": _topn,
                                              "total": len(_conf_ips)}
-            _v(f"    ⚠ {_topn}/{len(_conf_ips)} 'confirmed' IP {_top16}.0.0/16 aralığında toplanmış — "
-               "bu ÇOĞUNLUKLA bilinmeyen bir CDN/PaaS/anycast sağlayıcısıdır (gerçek origin değil). "
-               "Bu aralığı WHOIS/Shodan ile doğrula; cdnfilter'a eklemek gerekebilir.")
+            _v(t(f"    ⚠ {_topn}/{len(_conf_ips)} 'confirmed' IP {_top16}.0.0/16 aralığında toplanmış — "
+                 "bu ÇOĞUNLUKLA bilinmeyen bir CDN/PaaS/anycast sağlayıcısıdır (gerçek origin değil). "
+                 "Bu aralığı WHOIS/Shodan ile doğrula; cdnfilter'a eklemek gerekebilir.",
+                 f"    ⚠ {_topn}/{len(_conf_ips)} 'confirmed' IPs cluster in {_top16}.0.0/16 — "
+                 "this is MOSTLY an unknown CDN/PaaS/anycast provider (not the real origin). "
+                 "Verify this range via WHOIS/Shodan; may need adding to cdnfilter."))
 
     if verbose:
-        _v(f"BİTTİ → {len(result['confirmed'])} CONFIRMED, {len(result['likely'])} LIKELY origin "
-           f"({result['tested']} aday test edildi, {result['cdn_filtered']} CDN elendi)")
+        _v(t(f"BİTTİ → {len(result['confirmed'])} CONFIRMED, {len(result['likely'])} LIKELY origin ({result['tested']} aday test edildi, {result['cdn_filtered']} CDN elendi)", f"DONE → {len(result['confirmed'])} CONFIRMED, {len(result['likely'])} LIKELY origin ({result['tested']} candidates tested, {result['cdn_filtered']} CDN filtered)"))
 
     try:
         n_conf = len(result["confirmed"])

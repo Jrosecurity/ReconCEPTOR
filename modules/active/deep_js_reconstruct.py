@@ -279,7 +279,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                           cross_verify=True, max_probes=3000, delay=0.0, js_store=None):
     pname = "deep_js_reconstruct"
     try:
-        progress.start(pname, "Endpoint yeniden-kurma + cross-verify (universal)")
+        progress.start(pname, t("Endpoint yeniden-kurma + cross-verify (universal)",
+                                 "Endpoint reconstruction + cross-verify (universal)"))
     except Exception:
         pass
 
@@ -569,7 +570,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
         if any_blocked and places and not top_dead:
             conf, url, basis = places[0]
             if _evidence_backed(basis):
-                _emit(conf, url, src_js, pattern, "doğrulanamadı(WAF)·" + basis)
+                _emit(conf, url, src_js, pattern, t("doğrulanamadı(WAF)·", "unverified(WAF)·") + basis)
             if real_block:
                 with emit_lock:
                     _cb["bsl"] += 1
@@ -582,7 +583,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
             list(as_completed([pool.submit(_verify_one, s, p, pl) for s, p, pl in work]))
 
     for full_ref, src_js, pattern in unresolved:
-        _emit("low", "[çözülemedi] " + full_ref, src_js, pattern, "unresolved-ref(manuel grep)")
+        _emit("low", t("[çözülemedi] ", "[unresolved] ") + full_ref, src_js, pattern, "unresolved-ref(manual grep)")
 
     order = {"high": 0, "medium": 1, "low": 2}
     def _sortkey(x):
@@ -601,7 +602,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
 
     try:
         progress.finish(pname, "ok" if emitted else "empty",
-                        "%d endpoint kuruldu (%d CANLI cross-verify, %d ref çözüldü, %d probe)"
+                        t("%d endpoint kuruldu (%d CANLI cross-verify, %d ref çözüldü, %d probe)",
+                          "%d endpoints reconstructed (%d LIVE cross-verify, %d refs resolved, %d probes)")
                         % (emitted, live_n[0], resolved_n, probe_count[0]))
     except Exception:
         pass

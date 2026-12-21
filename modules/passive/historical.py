@@ -6,6 +6,7 @@ from urllib.parse import urlparse, parse_qs
 
 from core.http_client import get_text, get_json
 from core.normalizer import safe_urlparse
+from core.i18n import t
 
 _NOISE_EXT = re.compile(
     r"\.(?:jpg|jpeg|png|gif|svg|webp|ico|bmp|tiff|css|scss|less|woff2?|ttf|eot|otf|"
@@ -126,7 +127,7 @@ def mine_historical(domain, datastore, progress, scope_check=None,
         raw_urls.extend(got)
 
     if not raw_urls:
-        _info("historical: geçmiş URL bulunamadı")
+        _info(t("historical: geçmiş URL bulunamadı", "historical: no past URLs found"))
         return result
 
     seen = set()
@@ -174,8 +175,7 @@ def mine_historical(domain, datastore, progress, scope_check=None,
             if pname.lower() in _HOT_PARAMS:
                 datastore.add("meta", f"param_hint={pname}:historical-hot:{u}", "historical")
 
-    _info(f"historical: {result['urls']} URL, {result['params']} parametre, "
-          f"{result['interesting']} ilginç endpoint")
+    _info(t(f"historical: {result['urls']} URL, {result['params']} parametre, {result['interesting']} ilginç endpoint", f"historical: {result['urls']} URLs, {result['params']} params, {result['interesting']} interesting endpoints"))
 
     if do_liveness and interesting_urls:
         from core.runner import skip_requested
@@ -184,8 +184,7 @@ def mine_historical(domain, datastore, progress, scope_check=None,
         import threading as _th
         import os as _os
         targets = interesting_urls[:_MAX_LIVENESS]
-        _info(f"historical: {len(targets)} ilginç endpoint canlılık için kontrol ediliyor "
-              f"(soft-404 korumalı)...")
+        _info(t(f"historical: {len(targets)} ilginç endpoint canlılık için kontrol ediliyor (soft-404 korumalı)...", f"historical: checking {len(targets)} interesting endpoints for liveness (soft-404 safe)..."))
 
         _baselines = {}
         _bl_lock = _th.Lock()
@@ -233,6 +232,6 @@ def mine_historical(domain, datastore, progress, scope_check=None,
                     result["live"] += 1
 
         if result["live"]:
-            _info(f"historical: {result['live']} UNUTULMUŞ endpoint HÂLÂ CANLI (discovery'ye eklendi)")
+            _info(t(f"historical: {result['live']} UNUTULMUŞ endpoint HÂLÂ CANLI (discovery'ye eklendi)", f"historical: {result['live']} FORGOTTEN endpoints STILL LIVE (added to discovery)"))
 
     return result

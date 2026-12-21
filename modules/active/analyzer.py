@@ -189,18 +189,18 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         sub, sources, scount = entry["value"], entry["sources"], entry["source_count"]
         ips = dns_resolve_all(sub, timeout=5.0)
         if not ips:
-            return _make_entry(sub, sources, 0, "dead", ["DNS çözümlenemedi"], [])
+            return _make_entry(sub, sources, 0, "dead", [t("DNS çözümlenemedi", "DNS resolution failed")], [])
 
         if wildcard and wildcard_ips and set(ips).issubset(set(wildcard_ips)):
             return _make_entry(sub, sources, SCORE_WEIGHTS["wildcard_sub"], "wildcard",
-                               ["Wildcard catch-all — gerçek host değil"], [], ip=ips[0])
+                               [t("Wildcard catch-all — gerçek host değil", "Wildcard catch-all — not a real host")], [], ip=ips[0])
         ip = ips[0]
         is_cdn, cdn_name, _ = detect_cdn(sub, ip)
         probe = http_probe(sub, timeout=8.0)
 
         if probe.get("alive") and http_catchall and _matches_catchall(probe, http_catchall):
             return _make_entry(sub, sources, SCORE_WEIGHTS["wildcard_sub"], "wildcard",
-                               ["HTTP catch-all — baseline ile aynı yanıt, gerçek host değil"],
+                               [t("HTTP catch-all — baseline ile aynı yanıt, gerçek host değil", "HTTP catch-all — same response as baseline, not a real host")],
                                [], ip=ip, cdn=cdn_name)
         score, signals, findings = _score(sub, probe, scount, main_info, is_cdn, cdn_name)
         return _make_entry(sub, sources, score, _priority(score, signals),
@@ -502,7 +502,7 @@ def _score(sub, probe, scount, main_info, is_cdn, cdn_name):
     if is_cdn:
         score += SCORE_WEIGHTS["cdn_detected"]
         signals.add("cdn")
-        findings.append(f"CDN arkasında ({cdn_name}) — port tarama anlamsız")
+        findings.append(t(f"CDN arkasında ({cdn_name}) — port tarama anlamsız", f"Behind CDN ({cdn_name}) — port scan pointless"))
 
     if scount == 1:
         score += SCORE_WEIGHTS["single_source"]; signals.add("single_source")
@@ -511,14 +511,14 @@ def _score(sub, probe, scount, main_info, is_cdn, cdn_name):
 
     if ADMIN_PATTERN.search(sub):
         score += SCORE_WEIGHTS["admin_keyword"]; signals.add("access")
-        findings.append("Admin/panel segmenti")
+        findings.append(t("Admin/panel segmenti", "Admin/panel segment"))
     if API_PATTERN.search(sub) or API_VERSION_PATTERN.search(sub):
         score += SCORE_WEIGHTS["api_keyword"]; signals.add("access")
-        findings.append("API segmenti")
+        findings.append(t("API segmenti", "API segment"))
     sm = STAGING_PATTERN.search(sub)
     if sm:
         score += SCORE_WEIGHTS["staging_keyword"]; signals.add("access")
-        findings.append(f"Staging/test ortamı: '{sm.group(1)}'")
+        findings.append(t(f"Staging/test ortamı: '{sm.group(1)}'", f"Staging/test environment: '{sm.group(1)}'"))
 
     if probe.get("alive"):
         server = (probe.get("server") or "").lower()
@@ -526,17 +526,17 @@ def _score(sub, probe, scount, main_info, is_cdn, cdn_name):
         for pat in OLD_SERVER_PATTERNS:
             if re.search(pat, server, re.I):
                 score += SCORE_WEIGHTS["server_old"]; signals.add("age")
-                findings.append(f"Eski server: {probe['server']}")
+                findings.append(t(f"Eski server: {probe['server']}", f"Old server: {probe['server']}"))
                 break
         main_server = (main_info.get("server") or "").lower()
         if main_server and server and main_server != server:
             score += SCORE_WEIGHTS["diff_server"]; signals.add("inconsistency")
-            findings.append(f"Server farklı: {probe['server']} / ana={main_info.get('server')}")
+            findings.append(t(f"Server farklı: {probe['server']} / ana={main_info.get('server')}", f"Server differs: {probe['server']} / main={main_info.get('server')}"))
 
         for pat in LOGIN_PATTERNS:
             if re.search(pat, body, re.I):
                 score += SCORE_WEIGHTS["has_login"]; signals.add("access")
-                findings.append("Login/auth sayfası tespit edildi")
+                findings.append(t("Login/auth sayfası tespit edildi", "Login/auth page detected"))
                 break
     else:
         findings.append("DNS aktif ama HTTP cevap vermiyor")
@@ -1530,20 +1530,20 @@ def _probe_full_url(url, timeout=6.0):
     return {"alive": alive, "blocked": blocked, "status": st, "title": sig["title"]}
 
 INTERESTING_URL_PATTERNS = [
-    (r"\.env(\?|$)", "Ortam değişkeni dosyası", 3),
-    (r"\.git/", "Git deposu", 3),
-    (r"backup|\.bak(\?|$)", "Yedek dosya", 3),
-    (r"\.sql(\?|$)", "SQL dosyası", 3),
+    (r"\.env(\?|$)", ("Ortam değişkeni dosyası", "Environment variable file"), 3),
+    (r"\.git/", ("Git deposu", "Git repository"), 3),
+    (r"backup|\.bak(\?|$)", ("Yedek dosya", "Backup file"), 3),
+    (r"\.sql(\?|$)", ("SQL dosyası", "SQL file"), 3),
     (r"/admin", "Admin panel", 3),
     (r"/phpmyadmin", "phpMyAdmin", 3),
     (r"/wp-admin", "WordPress admin", 3),
     (r"/debug", "Debug endpoint", 3),
     (r"/actuator", "Spring Actuator", 3),
-    (r"swagger|openapi", "API dokümantasyonu", 2),
+    (r"swagger|openapi", ("API dokümantasyonu", "API documentation"), 2),
     (r"/graphql", "GraphQL", 2),
-    (r"/config", "Konfigürasyon", 2),
+    (r"/config", ("Konfigürasyon", "Configuration"), 2),
     (r"/api/", "API endpoint", 1),
-    (r"token=|key=|secret=|password=|access_?token=", "Hassas parametre URL'de", 2),
+    (r"token=|key=|secret=|password=|access_?token=", ("Hassas parametre URL'de", "Sensitive parameter in URL"), 2),
 ]
 
 def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
@@ -1561,8 +1561,8 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
             if re.search(pat, u, re.I):
                 if u not in seen:
                     seen.add(u)
-                    candidates.append({"url": u, "reason": desc, "score": score,
-                                       "historical": u in hist_urls})
+                    candidates.append({"url": u, "reason": (t(*desc) if isinstance(desc, tuple) else desc),
+                                       "score": score, "historical": u in hist_urls})
                 break
 
     candidates.sort(key=lambda c: (-c["score"], not c["historical"], c["url"]))
@@ -1604,7 +1604,7 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
             try:
                 with open(os.path.join(raw_dir, fname), "w", encoding="utf-8") as f:
                     for c in lst:
-                        f.write(f"[{c.get('status') or 'yanıt yok'}] {c['url']}  # {c['reason']}\n")
+                        f.write(f"[{c.get('status') or t('yanıt yok', 'no response')}] {c['url']}  # {c['reason']}\n")
             except Exception:
                 pass
         _dump("_urls_live.txt", alive_list)
@@ -1621,10 +1621,13 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
             "probed": 0 if offline else len(candidates[:300])}
 
 VULN_HINT_MAP = {
-    "open_redirect": ("🔴", "Open Redirect olabilir"), "idor": ("🔴", "IDOR olabilir"),
-    "lfi": ("🔴", "LFI/Path Traversal olabilir"), "sqli": ("🟡", "SQLi olabilir"),
-    "ssrf": ("🔴", "SSRF olabilir"), "rce": ("🔴", "RCE olabilir"),
-    "auth_bypass": ("🟡", "Token/auth sızıntısı olabilir"),
+    "open_redirect": ("🔴", ("Open Redirect olabilir", "Possible Open Redirect")),
+    "idor": ("🔴", ("IDOR olabilir", "Possible IDOR")),
+    "lfi": ("🔴", ("LFI/Path Traversal olabilir", "Possible LFI/Path Traversal")),
+    "sqli": ("🟡", ("SQLi olabilir", "Possible SQLi")),
+    "ssrf": ("🔴", ("SSRF olabilir", "Possible SSRF")),
+    "rce": ("🔴", ("RCE olabilir", "Possible RCE")),
+    "auth_bypass": ("🟡", ("Token/auth sızıntısı olabilir", "Possible token/auth leak")),
 }
 
 _WAF_JUNK_PARAM_NAMES = frozenset({
@@ -1721,7 +1724,8 @@ def _analyze_parameters(datastore):
                 by_vuln[h["vuln"]].add(h["url"])
         vinfo, urls = [], set(param_urls.get(p, set()))
         for vuln, us in by_vuln.items():
-            icon, desc = VULN_HINT_MAP.get(vuln, ("🟡", vuln))
+            icon, _dpair = VULN_HINT_MAP.get(vuln, ("🟡", (vuln, vuln)))
+            desc = t(*_dpair) if isinstance(_dpair, tuple) else _dpair
             vinfo.append({"icon": icon, "desc": desc, "count": len(us)})
             urls |= us
         rec = {"param": p, "sources": e["sources"], "vulns": vinfo,

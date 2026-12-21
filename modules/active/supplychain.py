@@ -1,6 +1,8 @@
 
 import re
 
+from core.i18n import t
+
 _NODE_BUILTINS = {
     "assert", "buffer", "child_process", "cluster", "console", "constants", "crypto",
     "dgram", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector",
@@ -572,10 +574,10 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                     all_pkgs |= mp
                     manifest_pkgs |= mp
         if found_manifest:
-            _info(f"supply chain: dependency manifest bulundu → {found_manifest} paket (en güvenilir kaynak)")
+            _info(t(f"supply chain: dependency manifest bulundu → {found_manifest} paket (en güvenilir kaynak)", f"supply chain: dependency manifest found → {found_manifest} packages (most reliable source)"))
         all_pkgs = set(list(all_pkgs)[:_MAX_PKGS])
 
-    _info(f"supply chain: {len(all_pkgs)} paket, {len(all_scripts)} harici script, {len(all_cdn)} CDN ref bulundu")
+    _info(t(f"supply chain: {len(all_pkgs)} paket, {len(all_scripts)} harici script, {len(all_cdn)} CDN ref bulundu", f"supply chain: {len(all_pkgs)} packages, {len(all_scripts)} external scripts, {len(all_cdn)} CDN refs found"))
 
     dep_conf = check_dependency_confusion(all_pkgs, timeout=timeout, threads=threads) if do_network else {}
     sri_missing = check_sri(all_scripts)
@@ -588,10 +590,10 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
     for pkg in sorted(all_pkgs):
         status = dep_conf.get(pkg, "unknown")
         if status == "unclaimed":
-            risk, reason = "red", "npm'de SAHİPSİZ (404) → dependency confusion / RCE riski"
+            risk, reason = "red", t("npm'de SAHİPSİZ (404) → dependency confusion / RCE riski", "UNCLAIMED on npm (404) → dependency confusion / RCE risk")
         elif pkg in typo_map:
-            t = typo_map[pkg]
-            risk, reason = "yellow", f"'{t['target']}' paketine çok benzer (typosquat? doğru paketi kullandığından emin ol)"
+            _tp = typo_map[pkg]
+            risk, reason = "yellow", t(f"'{_tp['target']}' paketine çok benzer (typosquat? doğru paketi kullandığından emin ol)", f"very similar to package '{_tp['target']}' (typosquat? make sure you use the right package)")
         elif status == "exists":
 
             _KNOWN_PUBLIC_SCOPES = ("@babel/", "@angular/", "@vue/", "@types/", "@aws-sdk/", "@nestjs/",
@@ -600,12 +602,14 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                                     "@fortawesome/", "@sentry/", "@octokit/", "@apollo/", "@graphql-", "@tanstack/")
             if (pkg in manifest_pkgs and pkg.startswith("@")
                     and not any(pkg.startswith(s) for s in _KNOWN_PUBLIC_SCOPES)):
-                risk, reason = "yellow", ("scoped internal paket public npm'de VAR → scope sahipliğini DOĞRULA "
-                                          "(sizin değilse squat/version-hijack yüzeyi: public'e yüksek versiyon = update hijack)")
+                risk, reason = "yellow", t("scoped internal paket public npm'de VAR → scope sahipliğini DOĞRULA "
+                                          "(sizin değilse squat/version-hijack yüzeyi: public'e yüksek versiyon = update hijack)",
+                                          "scoped internal package EXISTS on public npm → VERIFY scope ownership "
+                                          "(if not yours, squat/version-hijack surface: higher version on public = update hijack)")
             else:
-                risk, reason = "green", "npm'de mevcut (bilinen paket)"
+                risk, reason = "green", t("npm'de mevcut (bilinen paket)", "present on npm (known package)")
         else:
-            risk, reason = "yellow", "npm'de durumu belirsiz (kontrol edilemedi)"
+            risk, reason = "yellow", t("npm'de durumu belirsiz (kontrol edilemedi)", "status on npm uncertain (could not check)")
         result["packages"][pkg] = {"risk": risk, "reason": reason, "status": status}
 
     seen_scripts = set()
@@ -617,17 +621,17 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
         cdn_st = cdn_status.get(url, "unknown")
         _full = url if url.startswith("http") else ("https:" + url if url.startswith("//") else url)
         if _cdn_host_match(_full, _COMPROMISED_CDN):
-            risk, reason = "red", "BİLİNEN ele geçirilmiş/riskli CDN (geçmiş supply-chain olayı) → derhal kaldır"
+            risk, reason = "red", t("BİLİNEN ele geçirilmiş/riskli CDN (geçmiş supply-chain olayı) → derhal kaldır", "KNOWN compromised/risky CDN (past supply-chain incident) → remove immediately")
         elif cdn_st == "dead":
-            risk, reason = "red", "CDN referansı ÖLÜ (404) → saldırgan kapıp kod enjekte edebilir"
+            risk, reason = "red", t("CDN referansı ÖLÜ (404) → saldırgan kapıp kod enjekte edebilir", "CDN reference DEAD (404) → an attacker can claim it and inject code")
         elif _full.startswith("http://"):
-            risk, reason = "red", "script HTTP (şifresiz) yükleniyor → MITM ile kod enjeksiyonu riski"
+            risk, reason = "red", t("script HTTP (şifresiz) yükleniyor → MITM ile kod enjeksiyonu riski", "script loaded over HTTP (unencrypted) → code-injection risk via MITM")
         elif url in sri_urls:
-            risk, reason = "yellow", "harici script, SRI (integrity) hash'i yok → CDN ele geçirilirse risk"
+            risk, reason = "yellow", t("harici script, SRI (integrity) hash'i yok → CDN ele geçirilirse risk", "external script, no SRI (integrity) hash → risk if the CDN is compromised")
         elif s.get("cross_origin"):
-            risk, reason = "green", "harici script (SRI'li veya güvenli)"
+            risk, reason = "green", t("harici script (SRI'li veya güvenli)", "external script (with SRI or safe)")
         else:
-            risk, reason = "green", "same-origin script"
+            risk, reason = "green", t("same-origin script", "same-origin script")
         result["scripts"].append({"url": url, "risk": risk, "reason": reason,
                                   "sri": s.get("sri"), "cross_origin": s.get("cross_origin")})
 
@@ -655,5 +659,5 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
         if s["risk"] in ("red", "yellow"):
             datastore.add("meta", f"supplychain={s['risk']}|script|{s['url']}|{s['reason']}", "supplychain")
 
-    _info(f"supply chain: 🔴 {result['red']} kırmızı, 🟡 {result['yellow']} sarı, 🟢 {result['green']} yeşil")
+    _info(t(f"supply chain: 🔴 {result['red']} kırmızı, 🟡 {result['yellow']} sarı, 🟢 {result['green']} yeşil", f"supply chain: 🔴 {result['red']} red, 🟡 {result['yellow']} yellow, 🟢 {result['green']} green"))
     return result

@@ -1144,7 +1144,7 @@ def _extract_candidates_from_blob(blob, src_js):
         seen_keys.add(key)
 
         _parent = dotted_ep.split(".")[-2] if "." in dotted_ep else table
-        hint = _clean_hint(f"{full_ref} — grep '{last_seg}:' ({_parent} objesi içinde)")
+        hint = _clean_hint(t(f"{full_ref} — grep '{last_seg}:' ({_parent} objesi içinde)", f"{full_ref} — grep '{last_seg}:' (inside {_parent} object)"))
         candidates.append(("low", "const_ref", cand_display, hint))
 
     for m in _PASCAL_ROUTE.finditer(blob):
@@ -1219,7 +1219,7 @@ def _extract_candidates_from_blob(blob, src_js):
             _k = ("supabase_rpc", _fn)
             if _k not in seen_keys:
                 seen_keys.add(_k)
-                _h = _clean_hint(f"Supabase RPC → POST /rest/v1/rpc/{_fn} (anon çağrılabilir mi? admin fonksiyon)")
+                _h = _clean_hint(t(f"Supabase RPC → POST /rest/v1/rpc/{_fn} (anon çağrılabilir mi? admin fonksiyon)", f"Supabase RPC → POST /rest/v1/rpc/{_fn} (anon-invocable? admin function)"))
                 candidates.append(("medium", "supabase_rpc", "[supabase-rpc] /rest/v1/rpc/" + _fn, _h))
         for _bkt in sorted(_sb_storage):
             _k = ("supabase_table", "storage:" + _bkt)
@@ -1265,7 +1265,7 @@ def _extract_candidates_from_blob(blob, src_js):
                 candidates.append(("medium", "firestore_collection", "[firebase-callable] " + _fn, _h))
 
     if base_urls:
-        _bhint = "olası kök: " + ", ".join(base_urls[:2])
+        _bhint = t("olası kök: ", "possible root: ") + ", ".join(base_urls[:2])
         patched = []
         for conf, pat, url, hint in candidates:
 

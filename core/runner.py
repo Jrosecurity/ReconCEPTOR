@@ -208,9 +208,9 @@ def run_tool(
     parse_cap: int = DEFAULT_PARSE_CAP,
 ) -> RunResult:
     if not cmd:
-        return RunResult(error="Komut boş")
+        return RunResult(error=t("Komut boş", "empty command"))
     if not tool_exists(cmd[0]):
-        return RunResult(error="bulunamadı (PATH'de yok)")
+        return RunResult(error=t("bulunamadı (PATH'de yok)", "not found (not in PATH)"))
 
     run_env = os.environ.copy()
     if env:
@@ -277,11 +277,11 @@ def run_tool(
         stdout = _read_capped(final_out, read_cap)
 
         if was_skipped:
-            error = "atlandı (manuel Ctrl+K)"
+            error = t("atlandı (manuel Ctrl+K)", "skipped (manual Ctrl+K)")
         elif timed_out:
             error = f"timeout ({timeout}s)"
         elif cap_hit:
-            error = f"çıktı sınırı aşıldı ({max_output_bytes // (1024*1024)}MB) — kısmi korundu"
+            error = t(f"çıktı sınırı aşıldı ({max_output_bytes // (1024*1024)}MB) — kısmi korundu", f"output limit exceeded ({max_output_bytes // (1024*1024)}MB) — partial kept")
         elif returncode != 0 and not stdout:
             error = f"returncode={returncode}"
         else:
@@ -293,9 +293,9 @@ def run_tool(
                          raw_path=saved_raw, skipped=was_skipped)
 
     except FileNotFoundError:
-        return RunResult(error="bulunamadı (FileNotFoundError)")
+        return RunResult(error=t("bulunamadı (FileNotFoundError)", "not found (FileNotFoundError)"))
     except PermissionError:
-        return RunResult(error="izin reddedildi")
+        return RunResult(error=t("izin reddedildi", "permission denied"))
     except Exception as e:
         if proc and proc.poll() is None:
             _kill(proc)

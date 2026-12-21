@@ -985,6 +985,14 @@ def _secret_crit_label(label):
         return _L("🟠 **YÜKSEK**", "🟠 **HIGH**")
     return _L("🟡 ORTA", "🟡 MEDIUM")
 
+def _jwt_disp_label(label):
+    if label.startswith("JWT["):
+        return (label.replace("[kritik]", _L("[kritik]", "[critical]"))
+                     .replace("[yüksek]", _L("[yüksek]", "[high]"))
+                     .replace("[orta]", _L("[orta]", "[medium]"))
+                     .replace("[düşük]", _L("[düşük]", "[low]")))
+    return label
+
 def _dnsintel_detail(cat, f1, f2, f3=""):
     if cat == "saas":
         svc = f1
@@ -1769,7 +1777,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.2.0 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.2.1 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
@@ -2093,7 +2101,7 @@ def _html_dataset(analysis):
         add(type="subdomain", value=s.get("subdomain", ""), priority=s.get("priority", ""),
             link=f"https://{s.get('subdomain', '')}",
             detail=" · ".join(det),
-            extra="kaynak: " + ", ".join(s.get("sources", [])[:6]))
+            extra=_L("kaynak: ", "source: ") + ", ".join(s.get("sources", [])[:6]))
 
     for u in analysis.get("urls", {}).get("interesting", []):
 
@@ -2109,7 +2117,7 @@ def _html_dataset(analysis):
     for p in analysis.get("ports", []):
         if p.get("flag"):
             add(type="port", value=str(p.get("port", "")), detail=p.get("note", ""),
-                extra="kaynak: " + ", ".join(p.get("sources", [])[:4]))
+                extra=_L("kaynak: ", "source: ") + ", ".join(p.get("sources", [])[:4]))
 
     for t in analysis.get("technologies", []):
         if t.get("notable"):
@@ -2123,19 +2131,19 @@ def _html_dataset(analysis):
                          for s in srcs) else _L("canlı hostlar (httpx)", "live hosts (httpx)"))
             add(type="technology", value=t.get("technology", ""),
                 detail=_L("dikkat çekici · nerede","notable · where") + f": {where}",
-                extra="kaynak: " + ", ".join(srcs[:4]),
+                extra=_L("kaynak: ", "source: ") + ", ".join(srcs[:4]),
                 links=[f"https://{h}" for h in hosts[:12]])
 
     for s in analysis.get("secrets", []):
         add(type="secret", value=s.get("value", ""),
-            extra="kaynak: " + ", ".join(s.get("sources", [])[:4]))
+            extra=_L("kaynak: ", "source: ") + ", ".join(s.get("sources", [])[:4]))
 
     for e in analysis.get("ips", []):
         add(type="ip", value=e.get("value", ""),
-            extra="kaynak: " + ", ".join(e.get("sources", [])[:4]))
+            extra=_L("kaynak: ", "source: ") + ", ".join(e.get("sources", [])[:4]))
     for e in analysis.get("emails", []):
         add(type="email", value=e.get("value", ""),
-            extra="kaynak: " + ", ".join(e.get("sources", [])[:4]))
+            extra=_L("kaynak: ", "source: ") + ", ".join(e.get("sources", [])[:4]))
 
     _html_seen_p = set()
     for p in analysis.get("parameters", {}).get("interesting", []):
@@ -2279,8 +2287,13 @@ def _html_dataset(analysis):
                     "KISMİ": _L(f"🟡 {_cnt} JS başarısız (host'un bazısı geldi — boş/hata olabilir)",
                                 f"🟡 {_cnt} JS failed (host partly worked — may be empty/error)"),
                 }.get(_tag, f"{_cnt} JS")
+                _tagL = {
+                    "WAF-BLOKLU": _L("WAF-BLOKLU", "WAF-BLOCKED"),
+                    "ÇEKİLEMEDİ": _L("ÇEKİLEMEDİ", "UNFETCHED"),
+                    "KISMİ": _L("KISMİ", "PARTIAL"),
+                }.get(_tag, _tag)
                 add(type="js_blocked_host", value=_bhost, link=f"https://{_bhost}",
-                    detail=f"[{_tag}] " + _dt, priority=_sev, severity=_sev,
+                    detail=f"[{_tagL}] " + _dt, priority=_sev, severity=_sev,
                     extra=_L("→ raw/_js_files_blocked.txt (tam JS URL listesi)",
                              "→ raw/_js_files_blocked.txt (full JS URL list)"))
         elif k == "js_blocked_endpoint":
@@ -2422,9 +2435,10 @@ def _html_dataset(analysis):
             _crit = "ℹ️ PUBLIC" if label.startswith("PUBLIC[") else _secret_crit_label(label)
             if _csev is None:
                 _csev = "critical" if ("KRİTİK" in _crit or "CRITICAL" in _crit) else ("high" if ("YÜKSEK" in _crit or "HIGH" in _crit) else "medium")
+            _disp_label = _jwt_disp_label(label)
             add(type="js_secret", value=val, severity=_csev,
-                detail=_L(f"{_crit} {label} — bulunduğu JS: {src_js}",
-                          f"{_crit} {label} — found in JS: {src_js}"),
+                detail=_L(f"{_crit} {_disp_label} — bulunduğu JS: {src_js}",
+                          f"{_crit} {_disp_label} — found in JS: {src_js}"),
                 source=_sub_host(src_js),
                 link=(src_js if src_js.startswith("http") else ""))
         elif k == "js_library":
@@ -2933,7 +2947,7 @@ def _html_dataset(analysis):
                           "verify scope and use for port scanning."),
                 source="asn")
         elif k in ("favicon", "asn", "org", "favicon_query"):
-            add(type=k, value=v, extra="kaynak: " + ", ".join(m.get("sources", [])[:4]))
+            add(type=k, value=v, extra=_L("kaynak: ", "source: ") + ", ".join(m.get("sources", [])[:4]))
 
     _mark_new_rows(rows, analysis.get("new_findings"))
     stats = analysis.get("stats", {})
@@ -3096,7 +3110,7 @@ def _js_group_by_host(domain, js_secrets, js_eps, js_finds):
         if len(parts) == 3:
             label, src, val = parts
 
-            label = f"{_secret_crit_label(label)} {label}"
+            label = f"{_secret_crit_label(label)} {_jwt_disp_label(label)}"
             _h(_host_url(src))["secrets"].append((label, src, val))
     for m in js_finds:
         p = m["value"].split("=", 1)[1].split("|", 3)

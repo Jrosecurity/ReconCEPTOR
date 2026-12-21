@@ -1065,7 +1065,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         html_cap = html_max
 
     js_cap = js_max if (js_max and js_max > 0) else 10_000_000
-    progress.section(f"JS Analizi (scope={scope})")
+    progress.section(t(f"JS Analizi (scope={scope})", f"JS Analysis (scope={scope})"))
 
     js_urls, html_pages = set(), set()
     for u in datastore.get_values("url"):
@@ -1534,45 +1534,46 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         try:
             with open(os.path.join(raw_dir, "_js_files.txt"), "w", encoding="utf-8") as f:
                 f.write("\n".join(sorted(F["files"])) + "\n")
-            eps_lines = sorted({f"{'[İLGİNÇ] ' if i else ''}{ep}  <= {src}"
+            eps_lines = sorted({f"{t('[İLGİNÇ] ', '[INTERESTING] ') if i else ''}{ep}  <= {src}"
                                 for ep, i, src in F["endpoint"]})
             with open(os.path.join(raw_dir, "_js_endpoints.txt"), "w", encoding="utf-8") as f:
                 f.write("\n".join(eps_lines) + "\n")
 
             if _failed_urls and _ja_offline:
-                _nih = ["# HAR'DA OLMAYAN nested JS — JS'te referanslı ama tarayıcı oturumunda yakalanmamış.",
-                        "# Bunlar WAF-blok DEĞİL; HAR eksik. Yakalamak için tarayıcıda lazy-chunk'ları tetikle",
-                        "# (sayfada gezin) → 'Save all as HAR with content' tekrar al → --js-har ile besle.", ""]
+                _nih = [t("# HAR'DA OLMAYAN nested JS — JS'te referanslı ama tarayıcı oturumunda yakalanmamış.", "# nested JS NOT IN HAR — referenced in JS but not captured in the browser session."),
+                        t("# Bunlar WAF-blok DEĞİL; HAR eksik. Yakalamak için tarayıcıda lazy-chunk'ları tetikle", "# These are NOT WAF-blocked; the HAR is incomplete. To capture, trigger lazy-chunks in the browser"),
+                        t("# (sayfada gezin) → 'Save all as HAR with content' tekrar al → --js-har ile besle.", "# (navigate the page) → re-save 'Save all as HAR with content' → feed with --js-har."), ""]
                 for _fu in sorted(_failed_urls):
                     _nih.append(_fu)
                 with open(os.path.join(raw_dir, "_js_not_in_har.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(_nih) + "\n")
             if _failed_urls and not _ja_offline:
-                _bl = ["# ÇEKİLEMEYEN JS DOSYALARI — host bazlı gruplandı; her URL'de per-URL sebep etiketi.",
-                       "# HOST etiketi: [WAF-BLOKLU]=TÜM JS başarısız+WAF/CF kanıtı · [ÇEKİLEMEDİ]=TÜM JS başarısız,",
-                       "#   WAF kanıtı yok (çoğu 404/ölü) · [KISMİ]=bazı JS geldi.",
-                       "# URL etiketi (gerçek HTTP status): [404/ölü]=stale-hash/silinmiş (KAÇINILMAZ, aksiyon yok) ·",
-                       "#   [WAF/401|403]=forbidden/challenge (browser-dl / tarayıcı-HAR → `--js-urls` / auth dene) ·",
-                       "#   [throttle/429|5xx] veya [boş/throttle]=rate-limit/geçici/boş (daha yavaş / taze-IP / retry).", ""]
+                _bl = [t("# ÇEKİLEMEYEN JS DOSYALARI — host bazlı gruplandı; her URL'de per-URL sebep etiketi.", "# UNFETCHED JS FILES — grouped by host; per-URL reason tag on each URL."),
+                       t("# HOST etiketi: [WAF-BLOKLU]=TÜM JS başarısız+WAF/CF kanıtı · [ÇEKİLEMEDİ]=TÜM JS başarısız,", "# HOST tag: [WAF-BLOKLU]=ALL JS failed+WAF/CF evidence · [ÇEKİLEMEDİ]=ALL JS failed,"),
+                       t("#   WAF kanıtı yok (çoğu 404/ölü) · [KISMİ]=bazı JS geldi.", "#   no WAF evidence (mostly 404/dead) · [KISMİ]=some JS fetched."),
+                       t("# URL etiketi (gerçek HTTP status): [404/ölü]=stale-hash/silinmiş (KAÇINILMAZ, aksiyon yok) ·", "# URL tag (actual HTTP status): [404/ölü]=stale-hash/deleted (UNAVOIDABLE, no action) ·"),
+                       t("#   [WAF/401|403]=forbidden/challenge (browser-dl / tarayıcı-HAR → `--js-urls` / auth dene) ·", "#   [WAF/401|403]=forbidden/challenge (browser-dl / browser-HAR → `--js-urls` / try auth) ·"),
+                       t("#   [throttle/429|5xx] veya [boş/throttle]=rate-limit/geçici/boş (daha yavaş / taze-IP / retry).", "#   [throttle/429|5xx] or [boş/throttle]=rate-limit/transient/empty (slower / fresh-IP / retry)."), ""]
                 for _h in sorted(_fail_by_host):
                     if _h in _blocked_hosts:
                         _tag = "WAF-BLOKLU" if _waf else "ÇEKİLEMEDİ"
                     else:
                         _tag = "KISMİ"
-                    _bl.append(f"## [{_tag}] {_h}  ({len(_fail_by_host[_h])} JS)")
+                    _tagr = t(_tag, {"WAF-BLOKLU": "WAF-BLOCKED", "ÇEKİLEMEDİ": "UNFETCHED", "KISMİ": "PARTIAL"}.get(_tag, _tag))
+                    _bl.append(f"## [{_tagr}] {_h}  ({len(_fail_by_host[_h])} JS)")
                     for _fu in sorted(_fail_by_host[_h]):
                         _fc = _fs.get(_fu)
                         _cl = _fail_cls(_fc)
                         if _fc == "html_spa":
-                            _rsn = "SPA-HTML/200 (JS yok)"
+                            _rsn = t("SPA-HTML/200 (JS yok)", "SPA-HTML/200 (no JS)")
                         elif _fc == "html_waf":
-                            _rsn = "WAF-HTML/200 (challenge)"
+                            _rsn = t("WAF-HTML/200 (challenge)", "WAF-HTML/200 (challenge)")
                         elif _cl == "dead":
-                            _rsn = "404/ölü"
+                            _rsn = t("404/ölü", "404/dead")
                         elif _cl == "waf":
                             _rsn = f"WAF/{_fc}"
                         else:
-                            _rsn = (f"throttle/{_fc}" if _fc else "boş/throttle")
+                            _rsn = (f"throttle/{_fc}" if _fc else t("boş/throttle", "empty/throttle"))
                         _bl.append(f"  [{_rsn}] {_fu}")
                     _bl.append("")
                 with open(os.path.join(raw_dir, "_js_files_blocked.txt"), "w", encoding="utf-8") as f:
@@ -1758,7 +1759,7 @@ def _analyze(content, source, F, lock):
             continue
         _creds = uri.split("://", 1)[-1].split("@", 1)[0]
         if not _placeholder_creds(_creds):
-            sec.append(("URL'de Basic-Auth kimliği", source, uri))
+            sec.append((t("URL'de Basic-Auth kimliği", "Basic-Auth credential in URL"), source, uri))
 
     for pat in ENDPOINT_PATTERNS:
         for m in pat.finditer(blob):
@@ -1861,7 +1862,7 @@ def _analyze(content, source, F, lock):
                     if near_i is None:
                         continue
                     src_txt = re.sub(r"\s+", "", src_hits[near_i][1])[:32]
-                    sinks.append((f"DOM XSS: {label}  ← kaynak: {src_txt}",
+                    sinks.append((f"DOM XSS: {label}  ← " + t("kaynak:", "source:") + f" {src_txt}",
                                   source, _ctx(blob, m.start())))
                     cnt += 1
                     if cnt >= PER_FILE_CAP["sink"]:
@@ -1873,7 +1874,7 @@ def _analyze(content, source, F, lock):
 
         pm = POSTMESSAGE.search(blob)
         if pm:
-            sinks.append(("postMessage handler — origin kontrolü doğrula",
+            sinks.append((t("postMessage handler — origin kontrolü doğrula", "postMessage handler — verify origin check"),
                           source, _ctx(blob, pm.start())))
         for label, pat in LOGIC_PATTERNS:
             for m in list(pat.finditer(blob))[:PER_FILE_CAP["logic"]]:
@@ -1893,7 +1894,7 @@ def _analyze(content, source, F, lock):
             if key in seen_c:
                 continue
             seen_c.add(key)
-            comments.append(("Geliştirici yorumu", source, c[:SNIPPET]))
+            comments.append((t("Geliştirici yorumu", "Developer comment"), source, c[:SNIPPET]))
             if len(comments) >= PER_FILE_CAP["comment"]:
                 break
 
@@ -1907,7 +1908,7 @@ def _analyze(content, source, F, lock):
         if dec_struct:
 
             if len(hidden) < PER_FILE_CAP["hidden"]:
-                hidden.append(("Base64 gömülü veri", source, dec_struct))
+                hidden.append((t("Base64 gömülü veri", "Base64 embedded data"), source, dec_struct))
 
         try:
             _b64n = raw_b64.replace("-", "+").replace("_", "/")
@@ -1967,7 +1968,7 @@ def _jwt_analyze(token):
         import base64, json, time as _time
         parts = token.split(".")
         if len(parts) < 3:
-            return ("info", "JWT format kırık (parça <3)")
+            return ("info", t("JWT format kırık (parça <3)", "JWT format broken (parts <3)"))
         def _b64d(s):
             pad = "=" * (-len(s) % 4)
             return base64.urlsafe_b64decode(s + pad)
@@ -1978,7 +1979,7 @@ def _jwt_analyze(token):
         try:
             pl = json.loads(_b64d(parts[1]))
         except Exception:
-            return ("info", "JWT payload decode edilemedi (imzalanmış olabilir ama okunmaz)")
+            return ("info", t("JWT payload decode edilemedi (imzalanmış olabilir ama okunmaz)", "JWT payload could not be decoded (may be signed but unreadable)"))
         alg = str(hdr.get("alg", "?")).upper()
         exp = pl.get("exp")
         if exp is None:
@@ -1988,7 +1989,7 @@ def _jwt_analyze(token):
         notes = [f"alg={alg}"]
 
         if alg in ("NONE", "NULL", ""):
-            return ("kritik", f"⚠ JWT alg=none (imzasız) — herkes token üretebilir → auth bypass · " + " · ".join(notes))
+            return ("kritik", t("⚠ JWT alg=none (imzasız) — herkes token üretebilir → auth bypass", "⚠ JWT alg=none (unsigned) — anyone can forge tokens → auth bypass") + " · " + " · ".join(notes))
 
         if len(parts) >= 3 and parts[2] == "":
             return ("info", t("imzasız JWT (boş imza) — şablon/placeholder, forge testi gerekli",
@@ -1999,11 +2000,11 @@ def _jwt_analyze(token):
         _is_supabase = ("supabase" in _iss) or ("ref" in pl and "role" in pl)
         if _role == "service_role":
 
-            return ("kritik", "⚠ Supabase SERVICE_ROLE JWT — RLS bypass, TÜM veriye tam erişim (frontend'de OLMAMALI) · "
+            return ("kritik", t("⚠ Supabase SERVICE_ROLE JWT — RLS bypass, TÜM veriye tam erişim (frontend'de OLMAMALI)", "⚠ Supabase SERVICE_ROLE JWT — RLS bypass, full access to ALL data (must NOT be in frontend)") + " · "
                     + " · ".join(notes + ["role=service_role"]))
         if _role == "anon" and _is_supabase:
 
-            return ("info", "Supabase ANON key — public client-side, RLS ile korunur (service_role DEĞİL; frontend'de normal) · "
+            return ("info", t("Supabase ANON key — public client-side, RLS ile korunur (service_role DEĞİL; frontend'de normal)", "Supabase ANON key — public client-side, protected by RLS (not service_role; normal in frontend)") + " · "
                     + " · ".join(notes + ["role=anon"]))
         risk = "düşük"
         if exp is not None and not isinstance(exp, bool):
@@ -2013,29 +2014,29 @@ def _jwt_analyze(token):
                     exp_int //= 1000
                 days_left = (exp_int - now) // 86400
                 if days_left < 0:
-                    notes.append(f"exp EXPIRED ({-days_left} gün önce)")
+                    notes.append(t(f"exp EXPIRED ({-days_left} gün önce)", f"exp EXPIRED ({-days_left} days ago)"))
                     risk = "info"
                 else:
-                    notes.append(f"exp={days_left} gün geçerli")
+                    notes.append(t(f"exp={days_left} gün geçerli", f"exp={days_left} days valid"))
 
                     if days_left > 365 * 5:
                         risk = "kritik"
-                        notes.append("⚠ 5+ YIL geçerli hardcoded token — auth bypass adayı, backend'de doğrula")
+                        notes.append(t("⚠ 5+ YIL geçerli hardcoded token — auth bypass adayı, backend'de doğrula", "⚠ hardcoded token valid 5+ YEARS — auth bypass candidate, verify on backend"))
                     elif days_left > 365:
                         risk = "yüksek"
-                        notes.append("1+ yıl geçerli hardcoded token — uzun ömürlü, riskli")
+                        notes.append(t("1+ yıl geçerli hardcoded token — uzun ömürlü, riskli", "hardcoded token valid 1+ year — long-lived, risky"))
                     elif days_left > 30:
                         risk = "orta"
                     else:
                         risk = "düşük"
             except (ValueError, TypeError, OverflowError):
-                notes.append("exp parse edilemedi")
+                notes.append(t("exp parse edilemedi", "exp could not be parsed"))
         else:
-            notes.append("exp yok — sonsuz geçerli olabilir")
+            notes.append(t("exp yok — sonsuz geçerli olabilir", "no exp — may be valid forever"))
             risk = "yüksek"
 
         if alg == "HS256" and risk in ("yüksek", "kritik"):
-            notes.append("HS256 (symmetric) — secret sızarsa TÜM token'lar forge edilebilir")
+            notes.append(t("HS256 (symmetric) — secret sızarsa TÜM token'lar forge edilebilir", "HS256 (symmetric) — if secret leaks, ALL tokens can be forged"))
 
         interesting_claims = [k for k in ("user_id", "userId", "sub", "email", "role", "admin", "scope", "aud", "iss")
                               if k in pl]
@@ -2043,7 +2044,7 @@ def _jwt_analyze(token):
             notes.append("claims: " + ",".join(interesting_claims[:5]))
         return (risk, " · ".join(notes))
     except Exception as e:
-        return ("info", f"JWT analiz hatası: {str(e)[:60]}")
+        return ("info", t(f"JWT analiz hatası: {str(e)[:60]}", f"JWT analysis error: {str(e)[:60]}"))
 
 def _store(F, ds, domain=None):
 

@@ -19,17 +19,17 @@ def _v_google(key):
                      params={"key": key}, timeout=_TIMEOUT, headers=_UA)
     if r.status_code == 200:
         n = len(r.json().get("models", []))
-        return "valid", f"Google/Gemini API — {n} model erişilebilir"
+        return "valid", t(f"Google/Gemini API — {n} model erişilebilir", f"Google/Gemini API — {n} models accessible")
     _body = ""
     try:
         _body = (r.text or "")[:400].lower()
     except Exception:
         _body = ""
     if r.status_code == 400 and ("api_key_invalid" in _body or "api key not valid" in _body):
-        return "invalid", "geçersiz API key (Google: API_KEY_INVALID)"
+        return "invalid", t("geçersiz API key (Google: API_KEY_INVALID)", "invalid API key (Google: API_KEY_INVALID)")
     if r.status_code in (400, 403):
 
-        return "unknown", f"HTTP {r.status_code} — Gemini kapalı/kısıtlı (Maps/Places/Firebase olabilir; başka Google servisinde geçerli olabilir)"
+        return "unknown", t(f"HTTP {r.status_code} — Gemini kapalı/kısıtlı (Maps/Places/Firebase olabilir; başka Google servisinde geçerli olabilir)", f"HTTP {r.status_code} — Gemini disabled/restricted (may be Maps/Places/Firebase; could be valid on another Google service)")
     return "unknown", f"HTTP {r.status_code}"
 
 def _v_anthropic(key):
@@ -41,11 +41,11 @@ def _v_anthropic(key):
             n = len(r.json().get("data", []))
         except Exception:
             n = "?"
-        return "valid", f"Anthropic API — {n} model erişilebilir"
+        return "valid", t(f"Anthropic API — {n} model erişilebilir", f"Anthropic API — {n} models accessible")
     if r.status_code in (401, 403):
-        return "invalid", "geçersiz (Anthropic)"
+        return "invalid", t("geçersiz (Anthropic)", "invalid (Anthropic)")
     if r.status_code == 429:
-        return "valid", "Anthropic — rate/quota (key CANLI, doğrulandı)"
+        return "valid", t("Anthropic — rate/quota (key CANLI, doğrulandı)", "Anthropic — rate/quota (key LIVE, verified)")
     return "unknown", f"HTTP {r.status_code}"
 
 def _v_github(key):
@@ -54,15 +54,15 @@ def _v_github(key):
     if r.status_code == 200:
         j = r.json()
         scopes = r.headers.get("x-oauth-scopes", "")
-        return "valid", f"GitHub — kullanıcı={j.get('login')} scope=[{scopes}]"
-    return ("invalid", "geçersiz token (GitHub)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t(f"GitHub — kullanıcı={j.get('login')} scope=[{scopes}]", f"GitHub — user={j.get('login')} scope=[{scopes}]")
+    return ("invalid", t("geçersiz token (GitHub)", "invalid token (GitHub)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_gitlab(key):
     r = requests.get("https://gitlab.com/api/v4/user",
                      headers={"PRIVATE-TOKEN": key, **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
-        return "valid", f"GitLab — kullanıcı={r.json().get('username')}"
-    return ("invalid", "geçersiz (GitLab)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t(f"GitLab — kullanıcı={r.json().get('username')}", f"GitLab — user={r.json().get('username')}")
+    return ("invalid", t("geçersiz (GitLab)", "invalid (GitLab)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_cloudflare(key):
 
@@ -70,8 +70,8 @@ def _v_cloudflare(key):
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200 and r.json().get("success"):
         st = r.json().get("result", {}).get("status", "active")
-        return "valid", f"Cloudflare token — durum={st}"
-    return ("invalid", "geçersiz/iptal (Cloudflare)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t(f"Cloudflare token — durum={st}", f"Cloudflare token — status={st}")
+    return ("invalid", t("geçersiz/iptal (Cloudflare)", "invalid/revoked (Cloudflare)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_slack(key):
     r = requests.post("https://slack.com/api/auth.test",
@@ -81,44 +81,44 @@ def _v_slack(key):
     j = r.json()
     if j.get("ok"):
         return "valid", f"Slack — team={j.get('team')} user={j.get('user')}"
-    return "invalid", f"geçersiz (Slack: {j.get('error', '?')})"
+    return "invalid", t(f"geçersiz (Slack: {j.get('error', '?')})", f"invalid (Slack: {j.get('error', '?')})")
 
 def _v_stripe(key):
 
     r = requests.get("https://api.stripe.com/v1/account",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
-        sev = "⚠KRİTİK (canlı ödeme anahtarı)" if "sk_live" in key or "rk_live" in key else "test anahtarı"
+        sev = t("⚠KRİTİK (canlı ödeme anahtarı)", "⚠CRITICAL (live payment key)") if "sk_live" in key or "rk_live" in key else t("test anahtarı", "test key")
         return "valid", f"Stripe — {sev}"
     if r.status_code == 403:
-        sev = "⚠KRİTİK (canlı kısıtlı anahtar)" if "_live_" in key else "kısıtlı anahtar"
-        return "valid", f"Stripe — {sev} (restricted, /account yetkisi yok ama key CANLI)"
-    return ("invalid", "geçersiz (Stripe)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+        sev = t("⚠KRİTİK (canlı kısıtlı anahtar)", "⚠CRITICAL (live restricted key)") if "_live_" in key else t("kısıtlı anahtar", "restricted key")
+        return "valid", t(f"Stripe — {sev} (restricted, /account yetkisi yok ama key CANLI)", f"Stripe — {sev} (restricted, no /account permission but key LIVE)")
+    return ("invalid", t("geçersiz (Stripe)", "invalid (Stripe)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_sendgrid(key):
     r = requests.get("https://api.sendgrid.com/v3/scopes",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", f"SendGrid — {len(r.json().get('scopes', []))} scope"
-    return ("invalid", "geçersiz (SendGrid)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return ("invalid", t("geçersiz (SendGrid)", "invalid (SendGrid)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_openai(key):
     r = requests.get("https://api.openai.com/v1/models",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
-        return "valid", "OpenAI — geçerli (model listesi erişilebilir)"
+        return "valid", t("OpenAI — geçerli (model listesi erişilebilir)", "OpenAI — valid (model list accessible)")
     if r.status_code == 429:
-        return "valid", "OpenAI — quota/rate-limit (key CANLI, doğrulandı)"
-    return ("invalid", "geçersiz (OpenAI)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t("OpenAI — quota/rate-limit (key CANLI, doğrulandı)", "OpenAI — quota/rate-limit (key LIVE, verified)")
+    return ("invalid", t("geçersiz (OpenAI)", "invalid (OpenAI)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_telegram(key):
     if not re.fullmatch(r"\d{8,10}:[0-9A-Za-z_\-]{35}", key or ""):
-        return "invalid", "geçersiz format (Telegram)"
+        return "invalid", t("geçersiz format (Telegram)", "invalid format (Telegram)")
     r = requests.get(f"https://api.telegram.org/bot{key}/getMe", timeout=_TIMEOUT, headers=_UA)
     if r.status_code == 200 and r.json().get("ok"):
         return "valid", f"Telegram bot — @{r.json().get('result', {}).get('username')}"
     if r.status_code in (401, 404):
-        return "invalid", "geçersiz (Telegram)"
+        return "invalid", t("geçersiz (Telegram)", "invalid (Telegram)")
     return "unknown", f"HTTP {r.status_code}"
 
 def _v_digitalocean(key):
@@ -126,22 +126,22 @@ def _v_digitalocean(key):
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", f"DigitalOcean — email={r.json().get('account', {}).get('email', '?')}"
-    return ("invalid", "geçersiz (DigitalOcean)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return ("invalid", t("geçersiz (DigitalOcean)", "invalid (DigitalOcean)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_npm(key):
     r = requests.get("https://registry.npmjs.org/-/npm/v1/user",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
-        return "valid", f"npm — kullanıcı={r.json().get('name')}"
-    return ("invalid", "geçersiz (npm)") if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t(f"npm — kullanıcı={r.json().get('name')}", f"npm — user={r.json().get('name')}")
+    return ("invalid", t("geçersiz (npm)", "invalid (npm)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
 
 def _v_mapbox(key):
 
     r = requests.get("https://api.mapbox.com/tokens/v2",
                      params={"access_token": key}, timeout=_TIMEOUT, headers=_UA)
     if r.status_code == 200:
-        return "valid", "Mapbox token GEÇERLİ (sk. = server token sızıntısı → kritik)"
-    return ("invalid", "geçersiz/iptal (Mapbox)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t("Mapbox token GEÇERLİ (sk. = server token sızıntısı → kritik)", "Mapbox token VALID (sk. = server token leak → critical)")
+    return ("invalid", t("geçersiz/iptal (Mapbox)", "invalid/revoked (Mapbox)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_postman(key):
     r = requests.get("https://api.getpostman.com/me", headers={"X-API-Key": key, **_UA}, timeout=_TIMEOUT)
@@ -150,8 +150,8 @@ def _v_postman(key):
             u = r.json().get("user", {}).get("username", "?")
         except Exception:
             u = "?"
-        return "valid", f"Postman — kullanıcı={u}"
-    return ("invalid", "geçersiz (Postman)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t(f"Postman — kullanıcı={u}", f"Postman — user={u}")
+    return ("invalid", t("geçersiz (Postman)", "invalid (Postman)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_newrelic(key):
 
@@ -165,7 +165,7 @@ def _v_newrelic(key):
     if r.status_code == 200 and "errors" not in j:
         email = (((j.get("data") or {}).get("actor") or {}).get("user") or {}).get("email", "?")
         return "valid", f"New Relic — {email} (US region)"
-    return ("invalid", "geçersiz veya EU-region (api.eu.newrelic.com)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return ("invalid", t("geçersiz veya EU-region (api.eu.newrelic.com)", "invalid or EU-region (api.eu.newrelic.com)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_hubspot(key):
     r = requests.get("https://api.hubapi.com/account-info/v3/details",
@@ -176,14 +176,14 @@ def _v_hubspot(key):
         except Exception:
             pid = "?"
         return "valid", f"HubSpot — portalId={pid}"
-    return ("invalid", "geçersiz (HubSpot)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return ("invalid", t("geçersiz (HubSpot)", "invalid (HubSpot)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_doppler(key):
     r = requests.get("https://api.doppler.com/v3/me",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
-        return "valid", "Doppler token GEÇERLİ (secret-yönetim erişimi → kritik)"
-    return ("invalid", "geçersiz (Doppler)") if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+        return "valid", t("Doppler token GEÇERLİ (secret-yönetim erişimi → kritik)", "Doppler token VALID (secret-management access → critical)")
+    return ("invalid", t("geçersiz (Doppler)", "invalid (Doppler)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 def _v_linear(key):
     r = requests.post("https://api.linear.app/graphql",
@@ -196,7 +196,7 @@ def _v_linear(key):
     if r.status_code == 200 and "errors" not in j:
         email = ((j.get("data") or {}).get("viewer") or {}).get("email", "?")
         return "valid", f"Linear — {email}"
-    return ("invalid", "geçersiz (Linear)") if r.status_code in (400, 401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return ("invalid", t("geçersiz (Linear)", "invalid (Linear)")) if r.status_code in (400, 401, 403) else ("unknown", f"HTTP {r.status_code}")
 
 PROVIDERS = [
     ("google",       re.compile(r"AIza[0-9A-Za-z_\-]{35}"),                 _v_google),
@@ -282,13 +282,13 @@ def verify_secrets(secret_pairs, progress, threads=8):
             key = m.group(0)
             if key not in seen:
                 seen.add(key)
-                jobs.append(("(pair gerekli)", None, key, label))
+                jobs.append((t("(pair gerekli)", "(pair needed)"), None, key, label))
 
     if not jobs:
         progress.info(t("Doğrulanabilir (tanınan) API key bulunamadı", "No verifiable (recognized) API keys found"))
         return []
 
-    provs = sorted({n for n, _, _, _ in jobs if n != "(pair gerekli)"})
+    provs = sorted({n for n, _, _, _ in jobs if n != t("(pair gerekli)", "(pair needed)")})
     progress.warn_group(
         t("🔑 SECRET DOĞRULAMA (read-only) — key'ler provider'a HTTPS ile gönderilip SADECE geçerlilik kontrolü yapılacak:",
           "🔑 SECRET VERIFICATION (read-only) — keys are sent to their provider over HTTPS ONLY to check validity:"),
@@ -305,15 +305,15 @@ def verify_secrets(secret_pairs, progress, threads=8):
         name, fn, key, label = job
         if skip_requested():
             return {"provider": name, "status": "unknown",
-                    "info": "atlandı (manuel Ctrl+K)", "key_masked": _mask(key)}
+                    "info": t("atlandı (manuel Ctrl+K)", "skipped (manual Ctrl+K)"), "key_masked": _mask(key)}
         if fn is None:
             return {"provider": name, "status": "unknown",
-                    "info": "id+secret çifti gerekir (tek key ile test edilemez)",
+                    "info": t("id+secret çifti gerekir (tek key ile test edilemez)", "id+secret pair required (cannot test with a single key)"),
                     "key_masked": _mask(key)}
         try:
             status, info = fn(key)
         except Exception as e:
-            status, info = "unknown", f"ağ hatası: {type(e).__name__}"
+            status, info = "unknown", t(f"ağ hatası: {type(e).__name__}", f"network error: {type(e).__name__}")
         return {"provider": name, "status": status, "info": info, "key_masked": _mask(key)}
 
     reset_skip()
@@ -323,5 +323,5 @@ def verify_secrets(secret_pairs, progress, threads=8):
 
     valid = sum(1 for r in results if r["status"] == "valid")
     progress.finish("secret:verify", "ok" if valid else "empty",
-                    f"{valid} CANLI / {len(results)} test edildi")
+                    t(f"{valid} CANLI / {len(results)} test edildi", f"{valid} LIVE / {len(results)} tested"))
     return results

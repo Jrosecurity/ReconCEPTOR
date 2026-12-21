@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
 
-<p align="center"><strong>v1.2.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.2.1</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -183,6 +183,12 @@ Run `python3 ReconCEPTOR.py --help` for the full option set.
 ## <img src="assets/readme/reports.svg" alt="" width="24" height="24"> Reports
 
 Each scan writes a timestamped directory under `outputs/`. Open `report.html` for an interactive review or use the structured files for further analysis.
+
+<p align="center">
+  <img src="assets/readme/report-endpoints.png" alt="ReconCEPTOR HTML report — JS live endpoints view with category, severity, and status filters." width="100%">
+  <br>
+  <img src="assets/readme/report-findings.png" alt="ReconCEPTOR HTML report — sensitive file exposure, secrets, and vulnerability categories." width="100%">
+</p>
 
 | File | Contents |
 | :--- | :--- |
