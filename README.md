@@ -117,7 +117,8 @@ python3 ReconCEPTOR.py -d example.com --xtool all \
   --lang en --js --js-max 0 --js-scope all --verify-secrets --no-tool-timeout \
   --js-verify-max 0 --threads 10 --js-verify-delay 0.3 --random-agent \
   --oob --discover --cloud --mode deep --bypass --origin -ov \
-  --historical --cachetest --supplychain --deep-js --deep-js-verify --js-fetch-throttle 0.5
+  --historical --cachetest --supplychain --deep-js --deep-js-verify --deep-js-verify-max 0 \
+  --js-fetch-throttle 0.5
 
 # English output
 python3 ReconCEPTOR.py -d example.com --lang en
