@@ -124,8 +124,13 @@ def init_logging(log_dir=None, level=logging.DEBUG, verbose_console=False, max_m
                 al = a.lower()
                 if nxt:
                     out.append("***"); nxt = False; continue
-                if a in SF or al.startswith("--api-"):
-                    out.append(a); nxt = True; continue
+                flag = a.split("=", 1)[0]
+                if flag in SF or flag.lower().startswith("--api-"):
+                    if "=" in a:
+                        out.append(flag + "=***")
+                    else:
+                        out.append(a); nxt = True
+                    continue
                 if any(s in al for s in SS):
                     out.append((a.split("=", 1)[0] + "=***") if "=" in a else "***"); continue
                 out.append(a)

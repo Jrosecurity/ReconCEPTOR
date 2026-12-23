@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
 
-<p align="center"><strong>v1.3.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.3.1</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -190,6 +190,8 @@ Each scan writes a timestamped directory under `outputs/`. Open `report.html` fo
   <br>
   <img src="assets/readme/report-findings.png" alt="ReconCEPTOR HTML report — sensitive file exposure, secrets, and vulnerability categories." width="100%">
 </p>
+
+<p align="center"><sub><em>Screenshots show a scan of <a href="https://github.com/NeuraLegion/brokencrystals">brokencrystals</a> — an intentionally vulnerable demo application, not a real target.</em></sub></p>
 
 | File | Contents |
 | :--- | :--- |

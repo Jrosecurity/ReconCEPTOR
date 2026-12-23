@@ -55,7 +55,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.3.0{RS}
+{RS}{W}                                                                           v1.3.1{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.3.0 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.3.1 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.3.0 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.3.1 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -1039,8 +1039,8 @@ def main():
                         if _pf:
                             _auth_pairs.append(_pf)
                         else:
-                            prog.info(t(f"⚠ headers-file geçersiz satır atlandı (biçim 'Ad: Değer'): {_ln!r}",
-                                        f"⚠ headers-file invalid line skipped (format 'Name: Value'): {_ln!r}"))
+                            prog.info(t("⚠ headers-file geçersiz satır atlandı (biçim 'Ad: Değer')",
+                                        "⚠ headers-file invalid line skipped (format 'Name: Value')"))
             except Exception as _e:
                 prog.info(t(f"⚠ headers-file okunamadı ({args.headers_file}): {_e}",
                             f"⚠ headers-file unreadable ({args.headers_file}): {_e}"))

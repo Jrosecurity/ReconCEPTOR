@@ -5,6 +5,27 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-23
+
+### Security
+- Broaden `.gitignore` so session artifacts cannot be committed — auth/header/
+  cookie files (`auth*.txt`, `*headers*.txt`, `cookies*.txt`), HAR captures
+  (`*.har`), generated reports written outside `outputs/` (`report.html`,
+  `report.json`, `report.md`), and SSH/registry credentials (`id_rsa*`,
+  `*.ppk`, `.npmrc`, `.pypirc`).
+- Redact the `=` form of sensitive flags in the debug log: `--api-*=KEY` and
+  `--cookie=…` were logged verbatim while only the space-separated form was
+  masked. The headers-file parser no longer echoes the content of an invalid
+  line.
+- The CORS reflection probe now sends a reserved `.example` Origin instead of a
+  registrable domain.
+
+### Documentation
+- Label the README report screenshots as an intentionally vulnerable demo
+  application, not a real target.
+- Add the previously missing `[1.2.0]` and `[1.2.1]` changelog entries (their
+  notes had been folded into `[1.2.2]`).
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
@@ -59,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `core/js_parse.py`, `core/js_eval.py`, and `core/js_refs.py` — JavaScript
   parsing, evaluation, and reference-resolution helpers.
 
+## [1.2.1] - 2026-12-21
+
 ### Fixed
 - **Complete English localization of report content** — all user-facing
   finding text (findings, hints, JWT/secret/DNS messages, blocked-host labels,
@@ -70,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Report screenshots** in the README (interactive `report.html` viewer).
+
+## [1.2.0] - 2026-12-21
 
 ### Changed
 - **Rebuilt the HTML report viewer** — the interactive `report.html` is now a

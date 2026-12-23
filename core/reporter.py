@@ -1782,7 +1782,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.3.0 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.3.1 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 

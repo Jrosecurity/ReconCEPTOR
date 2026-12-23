@@ -8,6 +8,13 @@ config.yaml
 config.yml
 origin_keys.conf
 auth.txt
+auth*.txt
+*headers*.txt
+cookies*.txt
+id_rsa*
+*.ppk
+.npmrc
+.pypirc
 *.key
 *.pem
 *.p12
@@ -44,6 +51,10 @@ raw/
 *.log
 *.jsonl
 findings*.json
+report.html
+report.json
+report.md
+*.har
 
 # ── Python ──
 __pycache__/

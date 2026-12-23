@@ -16,7 +16,7 @@ except Exception:
         c.verify_mode = ssl.CERT_NONE
         return c
 
-_EVIL_ORIGIN = "https://evil-recon-probe.com"
+_EVIL_ORIGIN = "https://evil-recon-probe.example"
 
 def _fetch_acao(url, evil=None, timeout=8):
     origin = evil or _EVIL_ORIGIN
@@ -103,7 +103,7 @@ def check_cors(live_urls, datastore, progress, threads=20, limit=500):
         from core.normalizer import safe_host
         host = safe_host(base)
         if host:
-            sub_evil = f"https://{host}.evil-recon-probe.com"
+            sub_evil = f"https://{host}.evil-recon-probe.example"
             a2, c2 = _fetch_acao(base, evil=sub_evil)
             if a2 and a2.strip() == sub_evil:
                 cr2 = (c2 or "").strip().lower() == "true"

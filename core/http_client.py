@@ -142,7 +142,7 @@ def _get_session():
         return _session
 
 _DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.1",
     "Accept": "application/json, text/plain, */*",
 
     "Accept-Encoding": ("gzip, deflate, br" if _HAS_BROTLI else "gzip, deflate"),
@@ -162,7 +162,7 @@ def set_random_agent(enabled=True):
     if enabled:
         _DEFAULT_HEADERS["User-Agent"] = _r.choice(_UA_POOL)
     else:
-        _DEFAULT_HEADERS["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0"
+        _DEFAULT_HEADERS["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.1"
     return _DEFAULT_HEADERS["User-Agent"]
 
 def parse_header_line(s):
