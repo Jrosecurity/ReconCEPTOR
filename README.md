@@ -24,7 +24,7 @@ ReconCEPTOR traces the URLs a web application actually calls. It reads JavaScrip
 
 > **Authorized use only.** Scan systems you own or have explicit permission to test. For a bug bounty engagement, follow the scope published by the program.
 
-<details>
+<details open>
 <summary><strong>Full capability reference</strong></summary>
 
 | Capability | Coverage |
@@ -78,7 +78,7 @@ pip install -r requirements.txt
 
 API keys are optional. To configure a provider, copy `config.yaml.example` to `config.yaml` and add your own keys. The project also accepts provider credentials through environment variables. Missing tools and providers are skipped.
 
-<details>
+<details open>
 <summary><strong>Optional tools and passive sources</strong></summary>
 
 External tools are discovered on your `PATH`.
@@ -106,7 +106,7 @@ Supported key variables include `CHAOS_API_KEY`, `SHODAN_API_KEY`, `ST_API_KEY`,
 python3 ReconCEPTOR.py -d example.com
 ```
 
-<details>
+<details open>
 <summary><strong>More usage examples</strong></summary>
 
 ```bash
@@ -114,7 +114,7 @@ python3 ReconCEPTOR.py -d example.com
 # origin discovery, unlimited JS + endpoint verification, noisy/slow tools excluded.
 python3 ReconCEPTOR.py -d example.com --xtool all \
   --exclude amass,gowitness,nmap,ffuf,asn,bbot,naabu,dalfox,arjun \
-  --lang en --js --js-max 0 --js-scope all --verify-secrets --no-tool-timeout \
+  --lang en --js --js-max 0 --js-html-max 500 --js-scope all --verify-secrets --no-tool-timeout \
   --js-verify-max 0 --threads 10 --js-verify-delay 0.3 --random-agent \
   --oob --discover --cloud --mode deep --bypass --origin -ov \
   --historical --cachetest --supplychain --deep-js --deep-js-verify --deep-js-verify-max 0 \
@@ -155,7 +155,7 @@ python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachet
 
 </details>
 
-<details>
+<details open>
 <summary><strong>Command-line options</strong></summary>
 
 | Flag | Description |
@@ -216,7 +216,7 @@ ReconCEPTOR normalizes and deduplicates results in a disk-backed SQLite datastor
 | `modules/active/` | In-scope checks and analysis of collected evidence. |
 | `modules/xtool/` | Wrappers for optional external tools. |
 
-<details>
+<details open>
 <summary><strong>Processing order</strong></summary>
 
 ```text
