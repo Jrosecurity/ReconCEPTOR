@@ -8,9 +8,11 @@ from core.i18n import t
 from core.logger import log_exception
 from core.runner import skip_requested, reset_skip
 
-from modules.active.analyzer import _probe_sig, _is_live_ep, _distinct_from_catchall, _canon_target
+from modules.active import analyzer
+from modules.active.analyzer import _canon_target
+from modules.active.live_judge import Judge, hosts_of
 from core.url_constructor import is_cdn_or_static_host
-from core.normalizer import origin_of, source_target
+from core.normalizer import origin_of, safe_host, source_target
 
 def _host_of(url):
     try:
@@ -60,6 +62,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
 
     routes = []
     rel_prefixes = []
+    rel_of_host = {}        # host of the JS -> its own base URLs, asked first
     abs_targets = []
     base_vars = {}
     seen_route = set()
@@ -100,6 +103,8 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                         abs_targets.append((borigin, bprefix))
                 else:
                     nb = _norm_prefix(b)
+                    if nb:
+                        rel_of_host.setdefault(safe_host(v.partition("|")[2]), {})[nb] = 1
                     if nb and nb not in rel_prefixes:
                         rel_prefixes.append(nb)
                 continue
@@ -132,7 +137,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 if "/" in rp:
                     _bv = rp.split("/", 1)[0] + "/"
                     base_vars[_bv] = base_vars.get(_bv, 0) + 1
-                key = ("rel", rp)
+                key = ("rel", rp, safe_host(src_js))
                 if rp and key not in seen_route:
                     seen_route.add(key)
                     routes.append(("relative_base", rp, src_js))
@@ -166,13 +171,13 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 _np = url_or_path.split("#", 1)[0]
                 if _norm_path_dedup(_np) in known_ep_norms or _norm_path_dedup(_tpl_path) in known_ep_norms:
                     continue
-                key = ("absp", _np)
+                key = ("absp", _np, safe_host(src_js))
                 if key not in seen_route:
                     seen_route.add(key)
                     routes.append(("abs_path", _np, src_js))
             elif "/" in url_or_path:
 
-                key = ("pas", url_or_path)
+                key = ("pas", url_or_path, safe_host(src_js))
                 if key not in seen_route:
                     seen_route.add(key)
                     routes.append(("pascal_route", url_or_path, src_js))
@@ -209,40 +214,20 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     base_var_opts = [""] + [bv for bv, c in sorted(base_vars.items(),
                                                    key=lambda kv: (-kv[1], kv[0]))][:4]
 
-    baselines = {}
-    bl_lock = threading.Lock()
-
-    root_anchors = {}
-    ra_lock = threading.Lock()
     probe_count = [0]
     pc_lock = threading.Lock()
 
+    def _counted(fn):
+        def call(u, **k):
+            with pc_lock:
+                probe_count[0] += 1
+            return fn(u, **k)
+        return call
+    judge = Judge(_counted(lambda u, **k: analyzer._probe_sig(u, allow_host=datastore._host_in_scope, **k)),
+                  _counted(lambda u, **k: analyzer._probe_once(u, **k)), hosts_of(datastore))
+
     _cb = {"bsl": 0, "tripped": False}
     _CB_TRIP = 40
-
-    def _get_baseline(host, prefix):
-        key = host + "|" + prefix
-        with bl_lock:
-            if key in baselines:
-                return baselines[key]
-        rnd1 = "/zz9" + _os.urandom(6).hex() + "-notfound"
-        bl1 = _probe_sig(_origin(host) + prefix + rnd1, allow_host=datastore._host_in_scope)
-        np = 1
-        stable = True
-
-        if bl1 is not None and bl1["status"] >= 400 and bl1["status"] not in (404, 410):
-
-            rnd2 = "/qx7" + _os.urandom(6).hex() + "-missing-" + _os.urandom(45).hex()
-            bl2 = _probe_sig(_origin(host) + prefix + rnd2, allow_host=datastore._host_in_scope)
-            np = 2
-            stable = (bl2 is not None and bl1["status"] == bl2["status"]
-                      and abs(bl1["length"] - bl2["length"]) <= max(80, int((bl1["length"] or 0) * 0.08)))
-        with pc_lock:
-            probe_count[0] += np
-        res = (bl1, stable)
-        with bl_lock:
-            baselines[key] = res
-        return res
 
     live = []
     live_lock = threading.Lock()
@@ -261,15 +246,6 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
 
         return pool
 
-    def _root_anchor(host):
-        with ra_lock:
-            if host in root_anchors:
-                return root_anchors[host]
-        a = _probe_sig(_origin(host) + "/", allow_host=datastore._host_in_scope)
-        with ra_lock:
-            root_anchors[host] = a
-        return a
-
     def _try_combo(host, prefix, pattern, route_path, src_js):
 
         bvopts = [""] if pattern in ("relative_base", "abs_path", "abs_url") else base_var_opts
@@ -280,16 +256,6 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 if _cb["tripped"]:
                     return True
             full_prefix = prefix + (("/" + bv.strip("/")) if bv else "")
-            bl, bl_stable = _get_baseline(host, full_prefix)
-            if bl is None:
-                continue
-
-            catchall = bl["status"] < 400 and _is_live_ep(bl, None)
-            if catchall and not bl.get("is_html"):
-                continue
-            if bl["status"] >= 400 and not bl_stable:
-                continue
-
             _rp0 = route_path.strip("/"); _fp0 = full_prefix.strip("/")
 
             if pattern in ("abs_path", "abs_url"):
@@ -318,26 +284,27 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
             if delay > 0:
                 import time as _time
                 _time.sleep(delay)
-            sig = _probe_sig(_origin(host) + full_path, allow_host=datastore._host_in_scope)
+            base = _origin(host)
+            sig = judge.ask(base, full_path, patient=pattern in ("abs_path", "abs_url")
+                            or prefix in rel_of_host.get(safe_host(src_js), {}))
+            kind = judge.verdict(base, full_path, sig)
             with pc_lock:
-                probe_count[0] += 1
-                if sig and (sig.get("blocked") or sig.get("status") == 429):
+                if kind in ("busy", "blocked"):
                     _cb["bsl"] += 1
                     if _cb["bsl"] >= _CB_TRIP:
                         _cb["tripped"] = True
-
-            _ha = _root_anchor(host) if (sig and sig.get("is_html")
-                                         and 200 <= (sig.get("status") or 0) < 300) else None
-            if sig and (_distinct_from_catchall(sig, bl) if catchall else _is_live_ep(sig, bl, home_anchor=_ha)):
-                with pc_lock:
+                elif kind in ("live", "dead", "same"):
                     _cb["bsl"] = 0
-                with live_lock:
-
-                    _cst, _canon = _canon_target(sig, host.split("://", 1)[-1], full_path)
-                    if (sig.get("final_url") or _origin(host)).startswith("http://"):
-                        _canon = "http://" + _canon
-                    live.append((_cst, _canon, src_js, pattern))
-                return True
+            _opt = judge.options(base, full_path) if kind in ("dead", "same") and pattern in ("abs_path", "abs_url") else None
+            if kind != "live" and not _opt:
+                continue
+            _cst, _canon = (_opt, host.split("://", 1)[-1] + full_path) if _opt else \
+                _canon_target(sig, host.split("://", 1)[-1], full_path)
+            if ((sig.get("final_url") if not _opt else "") or base).startswith("http://"):
+                _canon = "http://" + _canon
+            with live_lock:
+                live.append((_cst, _canon, src_js, pattern))
+            return True
         return False
 
     def _verify_route(pattern, route_path, src_js):
@@ -400,7 +367,8 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
         for host in _host_pool(src_js):
             if skip_requested():
                 return
-            for prefix in rel_prefixes:
+            _own = rel_of_host.get(safe_host(src_js), {})
+            for prefix in list(_own) + [x for x in rel_prefixes if x not in _own][:8]:
                 if _try_combo(host, prefix, pattern, route_path, src_js):
                     return
 

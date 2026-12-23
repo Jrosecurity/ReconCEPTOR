@@ -3,10 +3,11 @@
 Shared by the HTML and the JS stage, so both understand the same things: escaped slashes, <base>,
 preload links, RequireJS, module federation, file names built from variables, and build manifests.
 """
+import base64
 import html as _html
 import json
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from core.url_constructor import is_junk_ref, resolve_js_ref
 
@@ -14,6 +15,23 @@ _CH = r"[A-Za-z0-9_\-./@%\[\]~+,()!]"
 _REF = re.compile(r"""(?<=['"`])(?![,+()!~]|\[\w+\]/)(""" + _CH + r"""+?\.[mc]?js(?:\?[A-Za-z0-9=._\-&%+]*)?)(?=['"`])""")
 _REF_ABS = re.compile(r"""(?<=['"`])(?:[\w$\-]{1,60}@)?(https?://[A-Za-z0-9_\-.@]+(?::\d+)?/""" + _CH
                       + r"""*?\.[mc]?js(?:\?[A-Za-z0-9=._\-&%+]*)?)(?=['"`])""")
+_REMOTE_NAME = re.compile(r"^[\w$\-]{1,60}@(?=/)")          # module federation: "shop@/shop/remoteEntry.js"
+_NAMED_MANIFEST = re.compile(r"""["'`]((?:https?://)?[\w\-./:]*(?:manifest|remoteEntry|import-?map)(?:[.\-][\w\-]{1,40})?\.json)["'`]""")
+_ENCODED_JSON = re.compile(r"""\bcontent\s*=\s*["'](%7B[^"'\s]{10,200000})["']""", re.I)       # Ember engines: <meta content="%7B...">
+_FRAME = re.compile(r"<(i?frame|object|embed)\b([^>]{0,4000})>", re.I)
+FIREWALL_PATH = re.compile(r"/cdn-cgi/|/_Incapsula_Resource|/_sec/|/akam/")      # added by the firewall, not by the application
+_DATA_SCRIPT = re.compile(r"""\bsrc\s*=\s*["']?data:(?:text|application)/(?:javascript|ecmascript|x-javascript)([^,"'\s]{0,60}),([^"'\s>]+)""", re.I)
+_UI5_ROOTS = re.compile(r"""\bdata-sap-ui-resource-?roots\s*=\s*(?:'([^']{2,4000})'|"([^"]{2,4000})")""", re.I)
+_UI5_MODULE = re.compile(r"""\bdata-sap-ui-on-?init\s*=\s*["']module:([\w\-./]+)["']""", re.I)
+# Magento names its files Vendor_Module/js/x, below the theme directory. Magento_* is its own public code.
+_MAGE_NAME = re.compile(r"""["']((?!Magento_)[A-Z][A-Za-z0-9]{1,40}_[A-Z][A-Za-z0-9]{1,60}/js/[\w\-./]{1,120})["']""")
+_MAGE_ROOT = re.compile(r"^(.*?/)(?:requirejs-config[\w.\-]*\.js|[A-Z][A-Za-z0-9]+_[A-Z][A-Za-z0-9]+/.+\.js)$")
+_GWT_NAME = re.compile(r"""["']([0-9A-F]{32})["']""")
+_META = re.compile(r"<meta\b([^>]{0,2000})>", re.I)
+_REFRESH = re.compile(r"""^\s*[\d.]+\s*[;,]\s*(?:url\s*=\s*)?["']?([^"'\s]+)""", re.I)
+_JS_REDIRECT = re.compile(r"""(?<![\w$])location(?:\.href)?(?:\s*=\s*|\.(?:replace|assign)\(\s*)(["'`])((?:https?://|\.{0,2}/)[^"'`\s${}]*|"""
+                          r"""[\w\-]+(?:/[\w\-.]*)+(?:\?[^"'`\s${}]*)?)\1\s*(?:[;,)}\n]|$|</)""")
+_LINK_ITEM = re.compile(r"<([^<>]*)>((?:\s*;\s*[\w*]+(?:\s*=\s*(?:\"[^\"]*\"|[^\s;,]+))?)*)")
 _TOOL_CFG = re.compile(r"(?:^|/)(?:next|webpack|vite|babel|postcss|tailwind|jest|rollup)\.config\.[cm]?js$")   # build machine only
 _LAZY_KEY = re.compile(r"""['"]\s*:\s*(?:\(\s*\)\s*=>|async\b|function\b)""")
 _JS_END = re.compile(r"\.[mc]?js(?:\?[^#]*)?$", re.I)
@@ -86,12 +104,88 @@ def refs_in_html(text, page, domain, ds=None):
     text = decode(text)
     if "srcdoc" in text:
         text += _html.unescape(text)
+    if "%22" in text:
+        text += "\n".join([""] + [unquote(m.group(1)) for m in _ENCODED_JSON.finditer(text)])
     in_tags = set()
     base, tags = _tag_refs(text, page, in_tags)
     m = _NEXT_ROOT.search(text)
     root = _join(page, m.group(1) if m else "/_next/") if m or "__next_f" in text or "__NEXT_DATA__" in text else ""
+    if "data-sap-ui" in text:
+        tags |= _ui5_refs(text, base) - {""}
+    if "mage" in text and _RJS_CONFIG.search(text) and _RJS_BASE.search(text):
+        mage = _join(base, _RJS_BASE.search(text).group(1).rstrip("/") + "/")
+        tags |= _mage_refs(_html.unescape(text), mage, "requirejs-min-resolver" in text) - {""}
     named = {_place(ref, base, root, domain, "", ds) for ref in _named(text) - in_tags} - {""}
     return base, root, tags, named
+
+
+def data_scripts(text):
+    """Code of `<script src="data:text/javascript;base64,...">`: what cache plug-ins make of inline scripts."""
+    out = []
+    for m in _DATA_SCRIPT.finditer(text) if "data:" in text else ():
+        try:
+            raw = unquote(_html.unescape(m.group(2)))
+            out.append(base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace") if "base64" in m.group(1).lower() else raw)
+        except ValueError:
+            continue
+    return out
+
+
+def _ui5_refs(text, base):
+    """SAPUI5 names its files by namespace: {"my.app": "./"} makes my/app/Component a file next to the page."""
+    out = set()
+    for m in _UI5_ROOTS.finditer(text):
+        try:
+            roots = json.loads(_html.unescape(m.group(1) or m.group(2)))
+        except ValueError:
+            continue
+        start = _UI5_MODULE.search(text)
+        for name, where in roots.items() if isinstance(roots, dict) else ():
+            if not isinstance(where, str) or name.startswith("sap."):
+                continue
+            here, own = _join(base, where.rstrip("/") + "/"), name.replace(".", "/") + "/"
+            out.add(_join(here, "Component-preload.js"))
+            if start and start.group(1).startswith(own):
+                out.add(_join(here, start.group(1)[len(own):] + ".js"))
+    return out
+
+
+def _mage_refs(text, root, minified):
+    ext = ".min.js" if minified else ".js"
+    root = root.replace("/_requirejs/", "/")
+    return {_join(root, n if n.endswith(".js") else n + ext) for n in _MAGE_NAME.findall(text)}
+
+
+def refs_in_link_header(value, page):
+    """Scripts of `Link: </app.js>; rel=preload; as=script, </m.js>; rel=modulepreload`."""
+    out = set()
+    for m in _LINK_ITEM.finditer(value or ""):
+        a = _attrs(m.group(2).replace(";", " "))
+        if "modulepreload" in a.get("rel", "").lower().split() or a.get("as", "").lower() == "script":
+            out.add(_join(page, m.group(1)) if not _BAD_URL.search(m.group(1)) else "")
+    return out - {""}
+
+
+def next_pages(text, page):
+    """Pages a browser would load by itself: frames, <meta http-equiv=refresh>, and `location = "/app/"` of a page
+    that has no script file of its own."""
+    if "srcdoc" in text:
+        text += _html.unescape(text)
+    base = _tag_refs(text, page)[0]
+    refs = []
+    for m in _FRAME.finditer(text):
+        a = _attrs(m.group(2))
+        ref = a.get("src") or a.get("data-src") or a.get("data", "")
+        if m.group(1).lower() in ("frame", "iframe") or a.get("type", "").lower() == "text/html" or re.search(r"\.html?(?:$|[?#])", ref):
+            refs.append(ref)
+    for m in _META.finditer(text):
+        a = _attrs(m.group(1))
+        r = _REFRESH.match(a.get("content", "")) if a.get("http-equiv", "").lower() == "refresh" else None
+        refs.append(r.group(1) if r else "")
+    if not re.search(r"<script\b[^>]*\bsrc\s*=", text, re.I):
+        refs += [m.group(2) for m in _JS_REDIRECT.finditer(text)]
+    urls = (_join(base, r).split("#")[0] for r in refs if not _BAD_URL.search(r))
+    return {u for u in urls if u and u != page.split("#")[0] and not FIREWALL_PATH.search(u)}
 
 
 def _place(ref, src, next_root, domain, public_path, ds):
@@ -108,7 +202,7 @@ def _named(text):
                        if not (m.group(1)[0] == "." and _LAZY_KEY.match(text, m.end())))
            if not r.split("?", 1)[0].rsplit("/", 1)[-1].startswith(".") and not _TOOL_CFG.search(r)}
     out.update(m.group(1).rstrip("?") for m in _REF_ABS.finditer(text))
-    return out
+    return {_REMOTE_NAME.sub("", r) for r in out}
 
 
 def refs_in_js(content, src, domain, public_path="", ds=None, built=(), next_root=""):
@@ -128,6 +222,11 @@ def refs_in_js(content, src, domain, public_path="", ds=None, built=(), next_roo
     if "<script" in text:
         out |= _tag_refs(text, src)[1]
     out |= _amd_refs(text, src)
+    mage = _MAGE_ROOT.match(src.split("?", 1)[0]) if "_" in src or "requirejs-config" in src else None
+    if mage:
+        out |= _mage_refs(text, mage.group(1), src.split("?", 1)[0].endswith(".min.js"))
+    if src.split("?", 1)[0].endswith(".nocache.js"):        # GWT: one file per browser, all with the same code
+        out.update(_join(src, n + ".cache.js") for n in sorted(set(_GWT_NAME.findall(text)))[:3])
     out.discard("")
     return out
 
@@ -183,6 +282,11 @@ def manifest_urls(js_urls):
     return list(dict.fromkeys(out))
 
 
+def named_manifests(text, src):
+    """Asset manifests that a script loads itself (micro frontends)."""
+    return {_join(src, m.group(1)) for m in _NAMED_MANIFEST.finditer(decode(text))} - {""}
+
+
 def refs_in_manifest(text, url):
     try:
         data = json.loads(text)
@@ -191,6 +295,13 @@ def refs_in_manifest(text, url):
     if not isinstance(data, dict):
         return set()
     base = url.replace("/.vite/manifest.json", "/manifest.json")
+    meta, entry = data.get("metaData"), None
+    if isinstance(meta, dict):                                  # module federation: mf-manifest.json
+        pub, entry = meta.get("publicPath"), meta.get("remoteEntry")
+        if isinstance(pub, str) and pub != "auto":
+            base = _join(base, pub) or base
+    if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry.get("path"):
+        entry["name"] = str(entry["path"]).rstrip("/") + "/" + entry["name"]
     vite = [v["file"] for v in data.values() if isinstance(v, dict) and isinstance(v.get("file"), str)]
     found = vite
     if not vite:

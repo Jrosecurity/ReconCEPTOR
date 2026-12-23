@@ -1,0 +1,366 @@
+"""One rule for every "does this endpoint exist?" question of the JS stages.
+
+An endpoint exists when the server answers it differently from made-up names at the same place. The status code
+alone proves nothing: 401 for everything under /api/ is a login wall, and 404 for one name may be a real route.
+"""
+import os
+import re
+import threading
+import time
+from collections import deque
+from urllib.parse import unquote, urlsplit
+
+from core.url_constructor import FILL_ID
+
+DEAD = (404, 410)
+BUSY = frozenset({429, 502, 503, 504, *range(520, 531)})
+_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
+_EXT = re.compile(r"\.(?:json|xml|php\d?|aspx?|ashx|asmx|svc|jspx?|do|action|html?|pdf|csv|xlsx?|docx?|zip|txt|cgi|cfm|"
+                  r"png|jpe?g|gif|svg)$", re.I)
+_VOLATILE = re.compile(r"[0-9a-fA-F]{8,}|[A-Za-z0-9+/_=\-]{24,}|\d+")
+_ERROR_PAGE = re.compile(r"/(?:404|not-?found|errors?)(?:\b|/|\.|$)", re.I)
+
+
+def body_keys(body, url, echo=""):
+    """(fingerprint, fingerprint without the requested name) of a body, both blind to numbers, IDs and tokens."""
+    def key(s):
+        return hash(_VOLATILE.sub("#", s))
+    p = urlsplit(url)
+    name = p.path.rstrip("/").rpartition("/")[2]
+    text = body
+    for part in sorted({p.path, unquote(p.path), p.query, unquote(p.query), echo, unquote(echo)}, key=len, reverse=True):
+        if len(part) > 3:
+            text = text.replace(part, "").replace(part.replace("/", "\\/"), "").replace(part.replace("&", "&amp;"), "")
+    for part in {name, echo.rstrip("/").rpartition("/")[2]} - {""}:
+        text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(part) + r"(?![A-Za-z0-9])", "", text)
+    return key(body), key(text)
+
+
+def neighbour(path, name):
+    """`path` with its last fixed part replaced: /users/999999999 -> /<name>/999999999, a.php -> <name>.php"""
+    path, q, query = path.partition("?")
+    parts = path.split("/")
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] and FILL_ID not in parts[i]:
+            ext = _EXT.search(parts[i])
+            parts[i] = name + (ext.group(0) if ext else "")
+            return "/".join(parts) + q + query
+    return "/" + name + q + query
+
+
+class _Rate:
+    """How fast requests go out. Hosts that are refused at the same moment share one: a firewall in front of a whole
+    domain counts them together."""
+    FIRST_PAUSE = 0.3
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next = self.gap = self.floor = self.hold = self.held_at = self.raised = self.too_fast = 0.0
+        self.pause, self.good, self.recent = self.FIRST_PAUSE, 0, deque(maxlen=300)
+
+    def wait(self):
+        """Sleeps until the next request may go out; returns its start time."""
+        slot = None
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if now < self.hold:         # everybody waits, then the requests go out one after the other
+                    at, slot = self.hold, None
+                elif slot is None:
+                    at = slot = max(now, self.next)
+                    self.next = at + self.gap
+                else:
+                    at = slot
+                if at <= now:
+                    self.recent.append(now)
+                    return now
+            time.sleep(at - now)
+
+    def answered(self):
+        with self.lock:
+            self.pause, self.good = self.FIRST_PAUSE, self.good + 1
+            if self.good % 100 == 0:
+                self.floor *= 0.9
+            if self.gap and self.good % 10 == 0:
+                self.gap = max(self.gap * 0.85 if self.gap > 0.01 else 0.0, self.floor)
+
+    def slower(self, began, at_least, penalty):
+        with self.lock:
+            now = time.monotonic()
+            if began <= self.held_at or now < self.hold:        # belongs to the pause that is already on
+                return
+            if self.pause == self.FIRST_PAUSE:                  # the requests of the last second were too many
+                self.too_fast = 1.0 / max(10, sum(x > now - 1.0 for x in self.recent))
+            self.recent.clear()
+            if penalty:                         # each one costs seconds: worth keeping some distance from the limit
+                self.gap = self.floor = max(self.floor, self.too_fast * 1.6)
+            elif now - self.raised > 1.0:         # one step for a whole burst of refusals
+                self.raised, self.gap = now, min(0.5, max(0.02, self.floor, self.gap * 1.5))
+            self.held_at, self.hold, self.good = now, now + max(self.pause, at_least), 0
+            self.pause = min(3.0, self.pause * 2.5)
+
+
+class _Host:
+    """"Too many requests" can mean three things, and they need different reactions: some requests are refused (slower,
+    ask again), everything is refused for a while (all wait, then slower), or only this address is refused while others
+    are answered (that is its own answer; nobody waits)."""
+    SILENCE, SILENCE_NEW = 12, 6            # unanswered requests in a row; _NEW: the host has never answered
+    LOST = 40                               # addresses in a row refused to the last try, as many as stop deep_js_verify
+    LONGEST = 60                            # a longer Retry-After is not slept through: the host is asked now and then
+
+    def __init__(self):
+        self.lock, self.rate = threading.Lock(), _Rate()
+        self.silent, self.answered, self.refusing = 0, False, 0.0
+        self.control = self.refusal = None      # an address answered normally; the last refusal
+        self.lost = 0
+
+    def dead(self):
+        return self.lost >= self.LOST or self.silent >= (self.SILENCE if self.answered else self.SILENCE_NEW)
+
+    def refused(self, sig):
+        st = {sig.get("status"), sig.get("orig_status")} if sig else ()
+        return 429 in st or (503 in st and self.answered)       # nginx limits with 503; so does a dead host
+
+    def note(self, sig, url):
+        """An answer that is not a refusal."""
+        with self.lock:
+            self.silent = 0 if sig else self.silent + 1
+            if not sig or {sig.get("status"), sig.get("orig_status")} & BUSY:
+                return
+            self.answered, self.control, self.refusing, self.lost, self.refusal = True, url, 0.0, 0, None
+        self.rate.answered()
+
+    def slow_down(self, sig, began):
+        with self.lock:
+            now, asked = time.monotonic(), str(sig.get("retry_after") or "")
+            self.refusing = self.refusing or now
+            asked, since = int(asked) if asked.isdigit() else 0, now - self.refusing
+        self.rate.slower(began, asked if asked <= self.LONGEST else 0, since > 2.5 or asked > 2)
+
+    def new_round(self):
+        """A host that was given up gets a second chance."""
+        with self.lock:
+            self.silent = min(self.silent, (self.SILENCE if self.answered else self.SILENCE_NEW) - 1)
+            self.lost = min(self.lost, self.LOST - 1)
+
+
+def hosts_of(datastore):
+    """What the earlier stages have learnt about each host."""
+    try:
+        hosts = datastore.__dict__.setdefault("_judge_hosts", {})
+    except Exception:
+        return {}
+    for host in list(hosts.values()):
+        host.new_round()
+    return hosts
+
+
+def _methods(sig):
+    return {m.strip().upper() for k in ("allow", "acam") for m in (sig.get(k) or "").split(",")} & _CHANGING
+
+
+class Judge:
+    """`probe(url, **kw)` follows redirects, `once(url, method=)` does not; both return a dict or None."""
+
+    def __init__(self, probe, once, hosts=None):
+        self._cache, self._lock, self._hosts = {}, threading.Lock(), {} if hosts is None else hosts
+        self.probe, self.once = self._paced(probe), self._paced(once)
+
+    def _host(self, url):
+        with self._lock:
+            return self._hosts.setdefault(urlsplit(url).netloc, _Host())
+
+    def _common_rate(self, host, url):
+        """Hosts refused at the same moment have a common limit. After a penalty all hosts of the domain are taken to
+        have one: asking too slowly costs less than the next penalty."""
+        def domain(netloc):
+            return netloc.split(":")[0].split(".")[-2:]
+        with self._lock:
+            mine = domain(urlsplit(url).netloc)
+            for netloc, h in self._hosts.items():
+                if h.rate is host.rate or not (host.answered and h.answered):
+                    continue
+                if host.rate.floor and domain(netloc) == mine:
+                    h.rate = host.rate
+                elif h.rate.floor and domain(netloc) == mine or time.monotonic() - h.rate.held_at < 2.0:
+                    host.rate = h.rate
+
+    def _paced(self, fn):
+        def ask(url, **kw):
+            host, sig, alone = self._host(url), None, 0
+            for _ in range(12):
+                if host.dead():
+                    return host.refusal
+                began = host.rate.wait()
+                if host.dead():
+                    return host.refusal
+                sig = fn(url, **kw)
+                if not host.refused(sig):
+                    host.note(sig, url)
+                    return sig
+                control = host.control
+                other = fn(control) if control and control != url else None
+                if other and not host.refused(other):
+                    alone += 1
+                    if alone == 3:          # three times refused while another address was answered each time
+                        return sig
+                    time.sleep(0.3)
+                    continue
+                self._common_rate(host, url)
+                host.slow_down(other or sig, began)
+            with host.lock:
+                host.lost, host.refusal = host.lost + 1, sig
+            return sig
+        return ask
+
+    def ask(self, base, path, patient=False):
+        """Answer to GET. `patient`: once more with a longer timeout (slow endpoint, connection broken once)."""
+        sig = self.probe(base + path)
+        if sig is None and patient and self._host(base).answered:
+            sig = self.probe(base + path, timeout=15.0)
+        return sig
+
+    def new_round(self):
+        with self._lock:
+            hosts = list(self._hosts.values())
+        for host in hosts:
+            host.new_round()
+
+    def _cached(self, key, make):
+        with self._lock:
+            slot = self._cache.setdefault(key, [threading.Lock(), None, 0])
+        with slot[0]:
+            sig = slot[1]
+            # "Busy" or no answer is not remembered at once: the next endpoint asks again, three times at most.
+            if slot[2] < 3 and (sig is None or sig.get("blocked") or sig.get("status") in BUSY):
+                slot[1] = make()
+                slot[2] += 1
+            return slot[1]
+
+    @staticmethod
+    def _name(i):
+        """Two kinds of made-up names: a route may accept letters only."""
+        return "zz9" + os.urandom(6).hex() + "-notfound" if i == 0 else \
+            "q" + "".join(chr(97 + b % 26) for b in os.urandom(11))
+
+    def made_up(self, base, path, i=0, method=""):
+        """Answer to the i-th made-up name at the place of `path`."""
+        def make():
+            url = base + neighbour(path, self._name(i))
+            return self.once(url, method=method) if method else self.probe(url)
+        return self._cached((base, neighbour(path, "\0"), i, method), make)
+
+    @staticmethod
+    def _keys(sig):
+        if sig.get("keys"):
+            return sig["keys"]
+        kind, n = (sig.get("status"), sig.get("title"), bool(sig.get("is_html"))), sig.get("length") or 0
+        return kind + (n,), kind + (n - len(sig.get("first_url") or ""),)       # the page may repeat the address
+
+    @staticmethod
+    def _usable(sig):
+        return bool(sig) and not sig.get("blocked") and sig.get("status") not in BUSY
+
+    @classmethod
+    def _equal(cls, a, b):
+        ka, kb = cls._keys(a), cls._keys(b)
+        return ka[0] == kb[0] or ka[1] == kb[1]
+
+    @staticmethod
+    def _target(sig):
+        """Where the first redirect goes, without the query and the requested name."""
+        loc = sig.get("first_loc") or sig.get("location") or ""
+        if not loc:
+            return None
+        p = urlsplit(loc)
+        name = urlsplit(sig.get("first_url") or "").path.rstrip("/").rpartition("/")[2]
+        return p.netloc.lower(), "/".join("" if x == name else x for x in p.path.rstrip("/").split("/"))
+
+    def _like(self, sig, other, stable):
+        if sig.get("status") != other.get("status") or self._target(sig) != self._target(other):
+            return False
+        if self._equal(sig, other):
+            return True
+        if stable:
+            return False
+        # Made-up names get changing answers here, so only a clear difference counts.
+        if (sig.get("title") or "") != (other.get("title") or ""):
+            return False
+        if sig.get("is_html") and other.get("is_html") or sig.get("truncated") or other.get("truncated"):
+            return True
+        a, b = sig.get("length") or 0, other.get("length") or 0
+        return abs(a - b) <= max(80, int(b * 0.08))
+
+    def verdict(self, base, path, sig):
+        """live | same (as made-up names) | dead | busy | blocked | none (no answer) | unknown (nothing to compare)"""
+        if sig is None:
+            return "none"
+        if sig.get("blocked"):
+            return "blocked"
+        st, first = sig.get("status") or 0, sig.get("orig_status") or sig.get("status") or 0
+        if st in BUSY or first in BUSY:
+            return "live" if self._busy_alone(base, path, first) else "busy"
+        moved = 300 <= first < 400
+        if st in DEAD or st == 0:
+            return "dead"
+        target = self._target(sig)
+        if moved and target and _ERROR_PAGE.search(target[1]):
+            return "dead"
+        one = self.made_up(base, path)
+        if not self._usable(one):
+            return "unknown"
+        data = 200 <= st < 300 and not sig.get("is_html")
+        if one.get("status") in DEAD and data:
+            return "live"
+        two = self.made_up(base, path, 1)
+        stable = self._usable(two)
+        if not stable:
+            two = one
+        elif one.get("status") != two.get("status") or not self._equal(one, two):
+            stable = False
+        if self._like(sig, one, stable) or self._like(sig, two, stable):
+            return "same"
+        if not data:        # a firewall may have started to refuse everything since the made-up names were asked
+            for _ in range(2):
+                now = self.probe(base + neighbour(path, self._name(0)))
+                if now and (not self._usable(now) or self._like(sig, now, stable)):
+                    return "blocked"
+                again = self.probe(base + path)     # a server that answers 403 or 404 at random proves nothing
+                if again and again.get("status") != st:
+                    return "busy" if again.get("status") in BUSY else "same"
+        return "live"
+
+    def _busy_alone(self, base, path, status):
+        """502 or 429 at this address only, each time, while made-up names next to it are answered: a real route."""
+        for _ in range(2):
+            other = self.probe(base + neighbour(path, self._name(0)))
+            if not self._usable(other) or other.get("orig_status") in BUSY:
+                return False
+            time.sleep(0.4)
+            sig = self.probe(base + path)
+            if not sig or (sig.get("orig_status") or sig.get("status")) != status:
+                return False
+        return True
+
+    def own_404(self, base, path, sig):
+        """The 404 of a route ("no such customer") is not the 404 of an unknown path."""
+        if not sig or sig.get("status") not in DEAD or sig.get("redirected"):
+            return False
+        one, two = self.made_up(base, path), self.made_up(base, path, 1)
+        return bool(one and two and one.get("status") == two.get("status") == sig["status"]
+                    and not one.get("blocked") and self._equal(one, two) and not self._equal(sig, one)
+                    and not self._equal(sig, two))
+
+    def options(self, base, path):
+        """Status of OPTIONS if it shows a route that a made-up name does not have (POST-only endpoints), else None."""
+        path = path.split("#", 1)[0]
+        sig = self.once(base + path, method="OPTIONS")
+        if not sig or sig.get("blocked") or sig.get("status") in BUSY:
+            return None
+        other = self.made_up(base, path, 0, "OPTIONS")
+        if not other or other.get("blocked") or other.get("status") in BUSY:
+            return None
+        st, ost = sig.get("status") or 0, other.get("status") or 0
+        if 200 <= st < 300 and (400 <= ost < 500 or _methods(sig) - _methods(other)):
+            return st
+        return st if st in (401, 403, 405) and ost in DEAD else None

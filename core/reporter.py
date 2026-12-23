@@ -669,7 +669,12 @@ def print_report(analysis):
         _sep(); _header(_L(
             f"🧩 YENİDEN KURULMUŞ ENDPOINTLER ({len(parsed_rec)}: {n_hi} yüksek, {n_md} orta, {n_lo} düşük)",
             f"🧩 RECONSTRUCTED ENDPOINTS ({len(parsed_rec)}: {n_hi} high, {n_md} medium, {n_lo} low)"))
-        print(f"  {C['gray']}" + _L(
+        _n_ok = sum(1 for c in parsed_rec if c["basis"].startswith("✅"))
+        if _n_ok:
+            print(f"  {C['gray']}" + _L(f"✅ işaretli {_n_ok} tanesi istek atılarak doğrulandı.",
+                                        f"{_n_ok} marked ✅ were confirmed with a request.") + f"{C['reset']}")
+        if _n_ok < len(parsed_rec):
+            print(f"  {C['gray']}" + (_L("Diğerleri: ", "The others: ") if _n_ok else "") + _L(
             "PROBE EDİLMEDİ — route+baseURL kaynak-JS eşleştirmesiyle kuruldu (verify WAF/auth yüzünden 0 "
             "bulunca devrede). Geçerli session ile aç (Burp/curl/--cookie): 200/401/403=canlı. Tümü → HTML rapor.",
             "NOT probed — route+baseURL built via source-JS pairing (kicks in when verify finds 0 due to WAF/auth). "
@@ -1777,7 +1782,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.2.2 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.3.0 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
@@ -2479,13 +2484,14 @@ def _html_dataset(analysis):
             _basis = p[4] if len(p) > 4 else ""
             _rsev = "high" if _conf == "high" else ("medium" if _conf == "medium" else "low")
             _rsrc = _sub_host(_src) if _src and _src.startswith("http") else "-"
+            _todo = (_L("istek atılarak doğrulandı", "confirmed with a request") if _basis.startswith("✅") else
+                     _L("YAP: PROBE EDİLMEDİ — geçerli session ile aç (Burp/curl/--cookie), 200/401/403 = canlı",
+                        "DO: NOT probed — open with a valid session (Burp/curl/--cookie), 200/401/403 = live"))
             add(type="js_reconstructed", value=_full, severity=_rsev, priority=_rsev,
                 link=(_full if _full.startswith("http") else ""),
                 detail=_L(
-                    f"🧩 YENİDEN KURULDU [{_conf}] — baseURL eşleştirme ({_basis}) · pattern: {_pat} · kaynak JS: {_rsrc} · "
-                    f"YAP: PROBE EDİLMEDİ — geçerli session ile aç (Burp/curl/--cookie), 200/401/403 = canlı",
-                    f"🧩 RECONSTRUCTED [{_conf}] — baseURL pairing ({_basis}) · pattern: {_pat} · source JS: {_rsrc} · "
-                    f"DO: NOT probed — open with a valid session (Burp/curl/--cookie), 200/401/403 = live"),
+                    f"🧩 YENİDEN KURULDU [{_conf}] — baseURL eşleştirme ({_basis}) · pattern: {_pat} · kaynak JS: {_rsrc} · {_todo}",
+                    f"🧩 RECONSTRUCTED [{_conf}] — baseURL pairing ({_basis}) · pattern: {_pat} · source JS: {_rsrc} · {_todo}"),
                 extra="JS: " + _rsrc)
         elif k == "js_route":
 

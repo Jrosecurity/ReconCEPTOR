@@ -3,23 +3,31 @@ import re
 import base64
 import threading
 import time as _time
+import os as _os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
-from core.http_client import get_text, _JS_MAX_BYTES, last_fetch_status, last_fetch_url
+from core.http_client import auth_active, get_text, _JS_MAX_BYTES, last_fetch_link, last_fetch_status, last_fetch_url
 from core.js_eval import JsEval
-from core.js_parse import is_constant_rhs, unescape, loaded_chunk_ids, webpack_chunk_files
+from core.js_flow import Flow
+from core.js_parse import is_constant_rhs, plain_escapes, unescape, loaded_chunk_ids, webpack_chunk_files
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
 from core.normalizer import safe_urlparse, safe_urljoin, safe_host
-from core.js_refs import manifest_urls, refs_in_html, refs_in_js, refs_in_manifest
+from core.js_refs import (FIREWALL_PATH, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
+                          refs_in_manifest)
+from core.js_store import _CHALLENGE_PAGE_RE
+from core.url_constructor import changes_state
 from core.url_constructor import (resolve_js_ref, extract_public_path,
-                                  is_chunk_dir_junk)
+                                  is_chunk_dir_junk, is_static_asset_url, classify_base_role)
+from modules.active.deep_js import _collect_base_urls
 
 MAX_HTML_PAGES = 100
+MAX_NEXT_PAGES = 60         # frames and redirect targets of the scanned pages
 MAX_JS_FILES = 250
 MAX_DEPTH = 10
+RETRY_PAUSE = 4.0
 MAX_MANIFESTS = 40
 
 MAX_TOTAL_BYTES = 350_000_000
@@ -64,7 +72,7 @@ HIGH_SECRETS = [
 
     ("Mapbox Public Token", re.compile(r"\b(pk\.eyJ[0-9A-Za-z_\-]{20,}\.[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])")),
     ("Shopify Token",       re.compile(r"\b(shp(?:at|ss|pa|ca)_[0-9a-fA-F]{32})\b")),
-    ("Telegram Bot Token",  re.compile(r"\b([0-9]{8,10}:[A-Za-z0-9_\-]{35})(?![A-Za-z0-9_\-])")),
+    ("Telegram Bot Token",  re.compile(r"(?:\b|(?<=/bot))([0-9]{8,10}:[A-Za-z0-9_\-]{35})(?![A-Za-z0-9_\-])")),
     ("Postman API Key",     re.compile(r"\b(PMAK-[0-9a-f]{24}-[0-9a-f]{34})\b")),
     ("New Relic User Key",  re.compile(r"\b(NRAK-[A-Z0-9]{27})\b")),
     ("New Relic Browser",   re.compile(r"\b(NRJS-[0-9a-f]{19})\b")),
@@ -222,9 +230,9 @@ ENDPOINT_PATTERNS = [
 
     re.compile(r"""\b(?:url|uri|endpoint|baseURL|path|action|href)\s*[:=]\s*['"`]([^'"`]{2,400})['"`]""", re.I),
 
-    re.compile(r"""['"`]((?:https?|wss?)://[^'"`\s]{4,200})['"`]"""),
+    re.compile(r"""['"`]((?:https?|wss?):(?:\\?/){2}[^'"`\s]{4,200})['"`]"""),
 
-    re.compile(r"""['"`](//[a-z0-9][a-z0-9.\-]{2,63}\.[a-z]{2,10}/[^'"`\s]{0,200})['"`]""", re.I),
+    re.compile(r"""['"`]((?:\\?/){2}[a-z0-9][a-z0-9.\-]{2,63}\.[a-z]{2,10}/[^'"`\s]{0,200})['"`]""", re.I),
 
     re.compile(r"""['"`]((?:\\?/)[\w\-./%~@$+,;=\\]{2,400}(?:\?[^'"`]{0,100})?)['"`]"""),
 
@@ -439,13 +447,52 @@ def _js_model(blob):
         log_exception("js_eval: file could not be modelled, regex analysis continues")
         return JsEval("")
 
+_FULL_BASE = re.compile(r"https?://[A-Za-z0-9][\w.\-]*\.[A-Za-z]{2,}(?::\d{2,5})?((?:/[\w\-.~]+){0,5})/?")
+
+def _written_bases(js):
+    """{address: rank} of the complete addresses written in the code: new Client("https://api.x.com/v2"), {host: "https://..."}.
+    Tried for paths whose base URL could not be worked out; never assumed."""
+    out = {}
+    for i in range(1, js.n):
+        m = js.K[i] == "s" and js.V[i][:4] == "http" and _FULL_BASE.fullmatch(js.V[i])
+        if not m or re.search(r"\.[A-Za-z]\w{1,4}$", m.group(1)) or classify_base_role("", js.V[i]) != "api":
+            continue
+        given = js.V[i - 1] in ("(", ",", ":", "=", "||", "??", "?", "[")
+        out[js.V[i].rstrip("/")] = min(0 if given else 2, out.get(js.V[i].rstrip("/"), 9))
+    return out
+
+def _general_forms(js):
+    """[(offset, "/api/users/{}", False)] for "/api/users/me" where "me" is only the default in the code."""
+    out, longer = {}, set()
+    for pos, x, _r in js.found:
+        for i in range(len(x)) if js.general else ():
+            g = (x[i] == "/" or not i) and js.general.get(x[i:])
+            if g:
+                out.setdefault(x[:i] + g, (pos, x[i:] if not i else ""))
+                if i:
+                    longer.add(x[i:])
+    have = {x for _pos, x, _r in js.found}
+    return [(pos, g, False) for g, (pos, alone) in out.items() if g not in have and alone not in longer]     # the full address is known
+
 def _built_strings(js):
     """An error in the evaluator must not cost the whole file: the regex results are still reported."""
-    try:
-        return js.strings()
-    except Exception:
-        log_exception("js_eval: strings() failed, regex analysis continues")
-        return []
+    if js.found is None:
+        js.found = []
+        try:
+            js.found = js.strings()
+        except Exception:
+            log_exception("js_eval: strings() failed, regex analysis continues")
+        flow, asked = None, []
+        try:
+            flow = Flow(js)
+            asked = flow.requests()
+        except Exception:
+            log_exception("js_flow: request addresses could not be followed to the end, the ones found so far stay")
+            asked = flow.out if flow else []
+        old = {x for _pos, x, is_request in js.found if is_request}
+        js.found = js.found + [(pos, x, True) for pos, x in asked if x not in old]
+        js.found += _general_forms(js)
+    return js.found
 
 def _wait_all(futures):
     for f in as_completed(futures):
@@ -454,12 +501,26 @@ def _wait_all(futures):
         except Exception:
             log_exception("jsanalyzer: a file could not be analysed")
 
-def _reconstruct_dynamic(blob, js=None):
-    """URLs built from variables, templates, concat/join, object tables and wrapper calls."""
+_WRAPPED_BASE = re.compile(r"((?:https?://[\w.\-]+(?::\d+)?)?(?:/[\w.\-~]+){0,4})\{\}$")
+
+def _wrapper_bases(js, request=True):
+    """Base URLs of request wrappers: get(p) { return fetch("/svc/v2" + p) } evaluates to "/svc/v2{}"."""
+    out = []
+    for _pos, ep, is_request in _built_strings(js):
+        m = _WRAPPED_BASE.match(ep) if is_request or not request else None
+        b = m.group(1) if m else ""
+        if b[:len(b) // 2] == b[len(b) // 2:]:          # c.url = "/svc" + c.url reads itself
+            b = b[:len(b) // 2]
+        if len(b) > 2 and b not in out:
+            out.append(b)
+    return out[:5]
+
+def _reconstruct_dynamic(blob, js=None, asked=None):
+    """URLs built from variables, templates, concat/join, object tables and wrapper calls. asked: gets those a request uses."""
     out, seen = [], set()
     for _pos, ep, is_request in _built_strings(js or _js_model(blob)):
         ep = re.sub(r"^(?:https?|wss?)://\{\}(?=/[^/{])", "", ep)      # unknown host: keep the path
-        if is_request and _RELATIVE_EP.match(ep.replace("{}", "0")):       # fetch("users/list") through a wrapper
+        if is_request and not ep.startswith("{}/") and _RELATIVE_EP.match(ep.replace("{}", "0")):       # fetch("users/list") through a wrapper
             ep = "/" + ep
         ep = re.sub(r"(?:\{\})+", "{}", ep)
         if ep.startswith("{}"):
@@ -490,6 +551,8 @@ def _reconstruct_dynamic(blob, js=None):
         # npm registry keys, port-only hosts, glued schemes, "/{}-Regular": not addresses
         if re.match(r"[a-z]+://(?:[^/]*\{\}|\[)[^/]*/?$|[a-z]+://[a-z]+://|/{1,2}\{\}[^/]*$", ep) or ep.endswith(":") or "\\" in ep:
             continue
+        if is_request and asked is not None:
+            asked.add(ep)
         if ep in seen:
             continue
         seen.add(ep)
@@ -663,6 +726,7 @@ JS_REF = re.compile(r"""['"`]([A-Za-z0-9_\-./@%\[\]]+?\.(?:m|c)?js(?:\?[A-Za-z0-
 
 JS_REF_ABS = re.compile(
     r"""['"`](https?://[A-Za-z0-9_\-.@]+(?::\d+)?/[A-Za-z0-9_\-./@%\[\]]+?\.(?:m|c)?js(?:\?[A-Za-z0-9=._\-&%+]*)?)['"`]""")
+_NEXT_BUILD_ID = re.compile(r'"buildId"\s*:\s*"([A-Za-z0-9_\-]{6,60})"')
 NEXT_BUILD = re.compile(r"/_next/static/([A-Za-z0-9_\-]{6,})/_(?:ssg|build)Manifest\.js")
 SCRIPT_SRC = re.compile(
 
@@ -708,7 +772,7 @@ def _harvest_emails(text, domain, datastore, lock):
     apex = domain.lower().lstrip("*.").split("/")[0]
     try:
 
-        chunk = text[:500000]
+        chunk = text
         chunk = re.sub(r"\\u[0-9a-fA-F]{4}", " ", chunk)
         chunk = re.sub(r"\\[nrtfvb0]", " ", chunk)
         chunk = re.sub(r"&(?:gt|lt|amp|quot|apos|#x?[0-9a-fA-F]+);", " ", chunk)
@@ -724,7 +788,7 @@ def _harvest_emails(text, domain, datastore, lock):
                 continue
 
             if m.start() > 0 and chunk[m.start() - 1] == ":" \
-                    and re.search(r"://[^/\s:@'\"]+:$", chunk[:m.start()]):
+                    and re.search(r"://[^/\s:@'\"]+:$", chunk[max(0, m.start() - 200):m.start()]):
                 continue
 
             _email_ok = (ehost == apex or ehost.endswith("." + apex))
@@ -888,29 +952,33 @@ def _detect_libraries(content, source):
                 found[name] = mm.group(1)
     return list(found.items())
 
-def _app_sources_blob(map_text, cap=2_000_000):
+def _app_sources(map_text, part=2_000_000, cap=40_000_000):
+    """The application's own sources of a source map, in pieces of about `part` characters."""
+    out, buf, size, total = [], [], 0, 0
     try:
         import json as _json
-        d = _json.loads((map_text or "").lstrip("﻿"))
-        srcs = d.get("sources") or []
-        contents = d.get("sourcesContent") or []
-        if not isinstance(contents, list):
-            return ""
-        parts, total = [], 0
-        for i, c in enumerate(contents):
-            if not isinstance(c, str) or not c:
+        d = _json.loads(re.sub(r"^\)\]\}'[^\n]*\n", "", (map_text or "").lstrip("\ufeff")))
+        maps = [d] + [s.get("map") for s in d.get("sections") or () if isinstance(s, dict)]
+        for d in maps:
+            if not isinstance(d, dict) or not isinstance(d.get("sourcesContent"), list):
                 continue
-            s = srcs[i] if (i < len(srcs) and isinstance(srcs[i], str)) else ""
-            if "node_modules" in s:
-                continue
-            remaining = cap - total
-            if remaining <= 0:
-                break
-            parts.append(c[:remaining])
-            total += min(len(c), remaining)
-        return "\n".join(parts)
+            srcs = d.get("sources") or []
+            for i, c in enumerate(d["sourcesContent"]):
+                s = srcs[i] if i < len(srcs) and isinstance(srcs[i], str) else ""
+                if not isinstance(c, str) or not c or "node_modules" in s:
+                    continue
+                if size and size + len(c) > part:
+                    out.append("\n".join(buf))
+                    buf, size = [], 0
+                buf.append(c)
+                size += len(c)
+                total += len(c)
+                if total >= cap:
+                    break
     except Exception:
-        return ""
+        pass
+    return out + (["\n".join(buf)] if buf else [])
+
 
 def _host_of(url):
     try:
@@ -923,7 +991,8 @@ def _host_of(url):
 
 from core.js_store import is_cache_buster as _is_buster
 
-_JS_HASH_RE = re.compile(r"[.\-][0-9a-f]{8,}(?:\.[0-9a-f]{6,})?\.(?:m?js)(?:$|[?#])", re.I)
+# With a letter: app.20240101.js is a date, and two directories may hold different files of that name.
+_JS_HASH_RE = re.compile(r"[.\-](?=[0-9]*[a-f])[0-9a-f]{8,}(?:\.[0-9a-f]{6,})?\.(?:m?js)(?:$|[?#])", re.I)
 
 def _js_content_key(path):
     try:
@@ -965,7 +1034,27 @@ def _bare_root_hashed_penalty(u):
     except Exception:
         return 0
 
-def _dedup_js_urls(urls):
+def _order_pages(pages, domain):
+    """Pages in the order in which a page limit should spend itself: home pages and one page of each kind first,
+    the main domain and the other hosts in turn."""
+    by_kind, known = {}, {_host_of(u) for u in pages if safe_urlparse(u).path.strip("/")}
+    for u in sorted(pages, key=lambda x: (len(x), x)):
+        path = safe_urlparse(u).path.strip("/")
+        kind = re.sub(r"[^/]*\d[^/]*", "0", path.rpartition("/")[0]) if "/" in path else ("" if not path else "/")
+        by_kind.setdefault((_host_of(u), kind), []).append(u)
+    own, other = [], []
+    for (host, kind), us in by_kind.items():
+        for i, u in enumerate(us):
+            (own if host in (domain, "www." + domain) else other).append(
+                (bool(kind), i, host not in known, len(u), u))
+    own, other = ([x[-1] for x in sorted(l)] for l in (own, other))
+    out = []
+    for i in range(max(len(own), len(other))):
+        out += own[i:i + 1] + other[i:i + 1]
+    return out
+
+
+def _dedup_js_urls(urls, copies=None):
     from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
     groups = {}
     for u in urls:
@@ -992,6 +1081,11 @@ def _dedup_js_urls(urls):
         items.sort(key=lambda x: (_url_path_dup_penalty(x[1]), _bare_root_hashed_penalty(x[1]),
                                   -x[0], len(x[1]), x[1]))
         out.add(items[0][1])
+        if copies is not None:
+            for _v, u in items[1:]:
+                _known = copies.setdefault(_canon, [])
+                if u not in _known and len(_known) < 3:
+                    _known.append(u)
     return out, (len(urls) - len(out))
 
 def _canon_js_url(u):
@@ -1005,6 +1099,18 @@ def _canon_js_url(u):
             urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(sorted(real)), ""))
     except Exception:
         return u
+
+# Third parties whose scripts are never the application itself: not worth a line in the out-of-scope list.
+_THIRD_PARTY = re.compile(
+    r"(?:^|\.)(?:google(?:-analytics|tagmanager|tagservices|syndication|apis|adservices)?\.com|gstatic\.com|doubleclick\.net|"
+    r"recaptcha\.net|hcaptcha\.com|facebook\.(?:com|net)|twitter\.com|x\.com|linkedin\.com|licdn\.com|pinterest\.com|pinimg\.com|"
+    r"tiktok\.com|bing\.com|clarity\.ms|hotjar\.com|segment\.(?:com|io)|mixpanel\.com|amplitude\.com|optimizely\.com|"
+    r"intercom(?:cdn)?\.(?:io|com)|fullstory\.com|newrelic\.com|nr-data\.net|datadoghq(?:-browser-agent)?\.com|sentry(?:-cdn)?\.(?:io|com)|"
+    r"captcha-delivery\.com|px-(?:cdn|cloud)\.net|perimeterx\.net|awswaf\.com|bugsnag\.com|cloudflareinsights\.com|challenges\.cloudflare\.com|cookielaw\.org|onetrust\.com|cookiebot\.com|usercentrics\.eu|"
+    r"jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|bootstrapcdn\.com|jquery\.com|esm\.sh|skypack\.dev|polyfill\.io|"
+    r"fontawesome\.com|typekit\.net|youtube\.com|ytimg\.com|vimeo\.com|stripe\.com|paypal(?:objects)?\.com|zdassets\.com|"
+    r"hs-scripts\.com|hsforms\.net|hubspot\.com|mc\.yandex\.ru|criteo\.(?:com|net)|taboola\.com|outbrain\.com|adsrvr\.org)$")
+
 
 def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     raw_dir=None, js_max=500, map_guess=True, html_max=None,
@@ -1034,23 +1140,23 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if is_chunk_dir_junk(u) and not _stored_js:
             continue
 
-        (js_urls if (_is_js(u) or _stored_js) else html_pages).add(u)
+        if _is_js(u) or _stored_js or safe_urlparse(u).path.lower().endswith(".js.map"):
+            js_urls.add(u)
+        elif not is_static_asset_url(u):      # an image or a stylesheet must not use up the page limit
+            html_pages.add(u)
 
     if datastore._host_in_scope(domain):
         html_pages.add(f"https://{domain}")
     if scope == "all":
-        for s in datastore.get_values("subdomain")[:html_cap]:
+        for s in datastore.get_values("subdomain"):
             html_pages.add(f"https://{s}")
 
-    _apex_home = f"https://{domain}"
-    def _hp_rank(u):
-        if u == _apex_home:
-            return (0, u)
-        return (1, u) if _host_of(u) == domain else (2, u)
+    html_pages -= {u for u in html_pages if u.count("/") == 2 and u + "/" in html_pages}     # one page, two spellings
+
     if len(html_pages) > html_cap:
         progress.warn(t(f"HTML sayfa sınırı: {len(html_pages)} sayfadan {html_cap} tanesi taranacak",
                         f"HTML page limit: scanning {html_cap} of {len(html_pages)} pages"))
-    html_pages = set(sorted(html_pages, key=_hp_rank)[:html_cap])
+    html_pages = set(_order_pages(html_pages, domain)[:html_cap])
 
     _ja_offline = False
     try:
@@ -1080,14 +1186,21 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
 
     progress.info(t(f"{len(html_pages)} sayfa, {len(js_urls)} bilinen JS taranacak", f"{len(html_pages)} pages, {len(js_urls)} known JS to scan"))
 
+    _script_hosts = set()      # in-scope hosts from which a scanned page loads its own scripts
+    _outside = {}              # host out of scope -> scripts that scanned pages load from there (named, never fetched)
+    _follow = set()            # frames and redirect targets
+
+    def _js_scope(u):
+        return _same_scope(u, domain, scope, datastore) or _host_of(u) in _script_hosts
+
     lock = threading.Lock()
-    F = {"secret": [], "endpoint": [], "param_endpoint": [], "sink": [], "infra": [],
+    F = {"bases": set(), "base_hints": {}, "open_paths": {}, "base_refs": set(), "base_names": {}, "secret": [], "endpoint": [], "param_endpoint": [], "sink": [], "infra": [],
          "logic": [], "comment": [], "hidden": [], "dev": [], "library": [],
          "sourcemap": [], "files": set(), "hashes": {},
          "ext_infra": set()}
 
     def _scan_html(page):
-        html, _landed = None, page      # _landed: after redirects; relative addresses start there
+        html, _landed, _status, _links = None, page, None, ""      # _landed: after redirects; relative addresses start there
         if js_store is not None:
             html = js_store.get_html(page)
         if not html and _ja_offline:
@@ -1100,12 +1213,24 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     _d = _host_delay.get(_ph, 0.0)
                 if _d > 0:
                     _tt.sleep(_d + _rnd.uniform(0, _d * 0.25))
-            html = get_text(page, timeout=15, retries=2, expect_json=False)
-            _landed = last_fetch_url() or page
+            html = get_text(page, timeout=15, retries=2, expect_json=False, error_page=True)
+            _pp = safe_urlparse(page)
+            if last_fetch_status() == 404 and page in html_pages and "<script" not in (html or "").lower() and not _pp.query \
+                    and re.fullmatch(r"(?:/[^/.]+){1,3}", _pp.path or ""):     # URLs are stored without their last slash
+                html = get_text(page + "/", timeout=15, retries=1, expect_json=False, error_page=True)
+            elif not html and last_fetch_status() is None and page.startswith("https://") and _pp.path in ("", "/") \
+                    and "http" + page[5:].rstrip("/") not in _plain_http and not auth_active():     # a host without https
+                html = get_text("http" + page[5:], timeout=5, retries=1, expect_json=False, error_page=True)
+                page = "http" + page[5:] if html else page
+            _landed, _status, _links = last_fetch_url() or page, last_fetch_status(), last_fetch_link()
+            if html and _status in (401, 403, 404) and ("<script" not in html.lower() or _CHALLENGE_PAGE_RE.search(html[:20000])):
+                html = None         # nothing of the application in it
         if _throttle_max > 0:
             _ph = _host_of(page)
             with _thr_lock:
-                if html:
+                if html and _status in (401, 403, 404):
+                    pass
+                elif html:
                     _host_delay[_ph] = max(0.0, _host_delay.get(_ph, 0.0) - 0.05)
                 else:
                     _host_delay[_ph] = min(_throttle_max, _host_delay.get(_ph, 0.0) * 2 + 0.1)
@@ -1113,20 +1238,21 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             return
         _harvest_emails(html, domain, datastore, lock)
         base, next_root, local_script_src, local = refs_in_html(html, _landed, domain, ds=datastore)
+        local_script_src |= refs_in_link_header(_links, _landed)
+        local_script_src = {u for u in local_script_src if "/_Incapsula_Resource" not in u}
+        if _status in (401, 403, 404):          # what the firewall adds to its own page
+            local_script_src, local = ({u for u in x if not FIREWALL_PATH.search(u)} for x in (local_script_src, local))
+        _more_pages = set() if (har_fetch or _ja_offline) else next_pages(html, _landed)
 
         stripped = html.lstrip()[:1]
         if page.split("?")[0].endswith(".json") or stripped in ("{", "["):
             _analyze(html, page + " (json)", F, lock)
-        bm = NEXT_BUILD.search(html)
+        bm = NEXT_BUILD.search(html) or ("__NEXT_DATA__" in html and _NEXT_BUILD_ID.search(html))
         if bm:
-            host = f"{safe_urlparse(page).scheme}://{safe_urlparse(page).netloc}"
-            for man in (f"/_next/static/{bm.group(1)}/_buildManifest.js",
-                        f"/_next/static/{bm.group(1)}/_ssgManifest.js"):
-                local.add(safe_urljoin(host, man))
-        for m in INLINE_SCRIPT.finditer(html):
-            attrs = m.group(1) or ""
-            code = m.group(2)
-            if len(code) < 40:
+            for man in ("_buildManifest.js", "_ssgManifest.js"):
+                local.add(safe_urljoin(next_root or safe_urljoin(page, "/_next/"), f"static/{bm.group(1)}/{man}"))
+        for attrs, code in [(m.group(1) or "", m.group(2)) for m in INLINE_SCRIPT.finditer(html)] + [("", c) for c in data_scripts(html)]:
+            if len(code) < 40 and "/" not in code:       # var API="/svc/v2" is short too
                 continue
 
             _cfg_block = bool(_CONFIG_MARKER.search(attrs)) or bool(_JSON_BLOCK_TYPE.search(attrs))
@@ -1148,27 +1274,64 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 if not filtered.strip() or len(filtered) < 40:
                     continue
                 code = filtered
+            _bases = _collect_base_urls(code)       # window.__ENV = {API_URL: "/svc/v9"}: used by the JS files
+            with lock:
+                F["bases"].update((b, page) for b in _bases if classify_base_role("", b) == "api")
             _js = _analyze(code, page + " (inline)", F, lock)
             if _js:
                 local |= refs_in_js(code, base, domain, ds=datastore, next_root=next_root,
                                     built=[x[1] for x in _built_strings(_js)])
         with lock:
 
+            _follow.update(u for u in _more_pages if datastore._host_in_scope(_host_of(u)) and not is_static_asset_url(u)
+                           and not changes_state(safe_urlparse(u).path))
             for j in local_script_src:
-                if _same_scope(j, domain, scope, datastore):
+                _jh = _host_of(j)
+                if datastore._host_in_scope(_jh):
+                    _script_hosts.add(_jh)
+                elif _jh and not _THIRD_PARTY.search(_jh):
+                    _outside.setdefault(_jh, set()).add(j)
+                if _js_scope(j):
                     js_urls.add(j)
 
             for j in local:
-                if _is_js(j) and _same_scope(j, domain, scope, datastore):
+                if _is_js(j) and _js_scope(j):
                     js_urls.add(j)
 
     _host_delay = {}
     _thr_lock = threading.Lock()
     _throttle_max = float(fetch_throttle) if (fetch_throttle and fetch_throttle > 0) else 0.0
-    with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
-        _wait_all([pool.submit(_scan_html, p) for p in html_pages])
+    _plain_http = {u.rstrip("/") for u in html_pages if u.startswith("http://")}
+    _done_pages = {u.split("#")[0] for u in html_pages}
+    _done_pages |= {u + "/" for u in _done_pages if u.count("/") == 2}
+    _todo_pages, _room = html_pages, min(MAX_NEXT_PAGES, html_cap)
+    for _hop in range(3):       # the pages, then what they load by themselves, two steps deep
+        if not _todo_pages or skip_requested():
+            break
+        with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
+            _wait_all([pool.submit(_scan_html, p) for p in _todo_pages])
+        _todo_pages = _order_pages(_follow - _done_pages, domain)[:_room]
+        _room -= len(_todo_pages)
+        _done_pages.update(_todo_pages)
+        if _todo_pages and _hop < 2:
+            progress.info(t(f"{len(_todo_pages)} sayfa daha taranıyor (iframe / yönlendirme hedefi)",
+                            f"Scanning {len(_todo_pages)} more pages (frames / redirect targets)"))
+    if _outside:
+        _n_out = sum(map(len, _outside.values()))
+        _top = sorted(_outside, key=lambda h: (-len(_outside[h]), h))
+        progress.warn(t(f"{_n_out} JS dosyası kapsam dışı {len(_top)} hosttan yükleniyor, indirilmedi: {', '.join(_top[:5])}"
+                        f"{' …' if len(_top) > 5 else ''} → senin CDN'inse --scope ile ekle (liste: raw/_js_out_of_scope.txt)",
+                        f"{_n_out} JS files are loaded from {len(_top)} out-of-scope hosts and were not downloaded: {', '.join(_top[:5])}"
+                        f"{' …' if len(_top) > 5 else ''} → if it is the target's CDN, add it with --scope (list: raw/_js_out_of_scope.txt)"))
+        if raw_dir:
+            try:
+                with open(_os.path.join(raw_dir, "_js_out_of_scope.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(u for h in _top for u in sorted(_outside[h])) + "\n")
+            except OSError:
+                log_exception("jsanalyzer: _js_out_of_scope.txt could not be written")
 
-    js_urls, _cb_removed = _dedup_js_urls(js_urls)
+    _copies = {}        # content key -> the other addresses of the same file
+    js_urls, _cb_removed = _dedup_js_urls(js_urls, _copies)
     if _cb_removed > 0:
         try:
             progress.info(t(f"{_cb_removed} cache-buster tekrarı elendi → {len(js_urls)} unique JS "
@@ -1190,12 +1353,15 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                   "fail_status": {}}
 
     fstat_lock = threading.Lock()
+    _retried = set()
+    _named_man = set()
     reset_skip()
 
     _max_depth = max_depth if (max_depth and max_depth > 0) else MAX_DEPTH
     for depth in range(_max_depth):
         if map_guess and not har_fetch and not _ja_offline and not skip_requested():
-            _todo = [m for m in manifest_urls(queue) if m not in _manifests and _same_scope(m, domain, scope, datastore)]
+            _todo = [m for m in dict.fromkeys(sorted(_named_man) + manifest_urls(queue))
+                     if m not in _manifests and _js_scope(m)]
             _todo = _todo[:MAX_MANIFESTS - len(_manifests)]
             _manifests.update(_todo)
 
@@ -1209,7 +1375,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 _more = sorted({_u for _s in pool.map(_manifest, _todo) for _u in _s})
             if _more:
                 for _u in _more:
-                    if _same_scope(_u, domain, scope, datastore) and _canon_js_url(_u) not in _seen_canon:
+                    if _js_scope(_u) and _canon_js_url(_u) not in _seen_canon:
                         _seen_canon.add(_canon_js_url(_u))
                         queue.add(_u)
         # First-party files first, so that a full --js-max drops libraries and not the application.
@@ -1293,9 +1459,19 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 with fstat_lock:
                     fetch_stat["failed"].add(jsurl)
                     fetch_stat["fail_status"][jsurl] = _fst
+                    _more_copies = _copies.get(_canon_js_url(jsurl)) or []
+                    _copy = _more_copies.pop(0) if _more_copies else None
+                if _copy:
+                    _scan_js(_copy)
+                    with fstat_lock:
+                        if _copy not in fetch_stat["failed"]:       # same file, so nothing is missing
+                            fetch_stat["failed"].discard(jsurl)
+                            fetch_stat["fail_status"].pop(jsurl, None)
                 return
             with fstat_lock:
                 fetch_stat["ok"] += 1
+                fetch_stat["failed"].discard(jsurl)
+                fetch_stat["fail_status"].pop(jsurl, None)
                 fetch_stat["ok_hosts"].add(safe_host(jsurl))
 
             _content_bytes = len(content.encode("utf-8", "replace"))
@@ -1313,15 +1489,15 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     budget_hit[0] = True
             try:
                 if _is_sourcemap(content):
-                    _mblob = _app_sources_blob(content)
+                    _mblob = _app_sources(content)
                     for _nm, _ver in _libs_from_sourcemap(content):
                         with lock:
                             F["library"].append((_nm, _ver, jsurl))
                     with lock:
                         if not any(mu == jsurl for mu, _, _ in F["sourcemap"]):
                             F["sourcemap"].append((jsurl, jsurl, bool(_mblob)))
-                    _analyze(_mblob if _mblob else content,
-                             jsurl + (" (source)" if _mblob else ""), F, lock)
+                    for _part in _mblob or [content]:
+                        _analyze(_part, jsurl + (" (source)" if _mblob else ""), F, lock)
                     return
                 with lock:
                     F["files"].add(jsurl)
@@ -1340,13 +1516,13 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 _built = [x[1] for x in _built_strings(_js)] if _js else ()
                 _js = None
                 if _inline_map:
-                    blob = _app_sources_blob(_inline_map)
+                    blob = _app_sources(_inline_map)
                     with lock:
                         F["sourcemap"].append((jsurl + "#inline-map", jsurl, bool(blob)))
                         for nm, ver in _libs_from_sourcemap(_inline_map):
                             F["library"].append((nm, ver, jsurl))
-                    if blob:
-                        _analyze(blob, jsurl + " (source)", F, lock)
+                    for _part in blob:
+                        _analyze(_part, jsurl + " (source)", F, lock)
 
                 sm = _SOURCEMAP.search(content[-3000:])
                 declared_map = None
@@ -1362,7 +1538,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 if map_guess and guessed != declared_map:
                     map_candidates.append(guessed)
                 for map_url in map_candidates:
-                    if not _same_scope(map_url, domain, scope, datastore):
+                    if not _js_scope(map_url):
                         continue
                     _is_guessed = (map_url == guessed and map_url != declared_map)
                     with lock:
@@ -1385,7 +1561,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                                       max_bytes=js_byte_cap, use_cache=True)
                     if mc and _is_sourcemap(mc):
 
-                        blob = _app_sources_blob(mc)
+                        blob = _app_sources(mc)
                         has_src = bool(blob)
                         map_libs = _libs_from_sourcemap(mc)
                         with lock:
@@ -1393,12 +1569,13 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                                 F["sourcemap"].append((map_url, jsurl, has_src))
                             for nm, ver in map_libs:
                                 F["library"].append((nm, ver, map_url))
-                        if blob:
-                            _analyze(blob, map_url + " (source)", F, lock)
+                        for _part in blob:
+                            _analyze(_part, map_url + " (source)", F, lock)
                 refs = set()
                 _pp_js = extract_public_path(content)
+                _named_man.update(named_manifests(content, _landed or jsurl))
                 for ref in refs_in_js(content, _landed or jsurl, domain, public_path=_pp_js, ds=datastore, built=_built):
-                    if _is_js(ref) and _same_scope(ref, domain, scope, datastore):
+                    if _is_js(ref) and _js_scope(ref):
                         refs.add(ref)
 
                 _found = _webpack_chunks(content, jsurl, domain, datastore)
@@ -1419,7 +1596,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 for _rc, _ru in (_others[:4] if _new_ids else ()):
                     _found |= _webpack_chunks(_rc, _ru, domain, datastore, extra_ids=_new_ids)
                 for churl in _found:
-                    if _is_js(churl) and _same_scope(churl, domain, scope, datastore):
+                    if _is_js(churl) and _js_scope(churl):
                         refs.add(churl)
                 with nlock:
                     new.update(refs)
@@ -1431,7 +1608,19 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             _wait_all([pool.submit(_scan_js, u) for u in batch])
         analyzed.update(batch)
 
-        _new_dd, _xcb = _dedup_js_urls(new - analyzed)
+        # "Busy" is not "missing": ask those files once more, later and more slowly.
+        _busy = [u for u in sorted(fetch_stat["failed"] - _retried)
+                 if fetch_stat["fail_status"].get(u) in (429, 500, 502, 503, 504)
+                 or (fetch_stat["fail_status"].get(u) is None and _host_of(u) in fetch_stat["ok_hosts"])]
+        if _busy and not (_ja_offline or har_fetch or budget_hit[0] or skip_requested()):
+            _retried.update(_busy)
+            _time.sleep(RETRY_PAUSE)
+            with fstat_lock:
+                fetch_stat["attempt"] -= len(_busy)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                _wait_all([pool.submit(_scan_js, u) for u in _busy])
+
+        _new_dd, _xcb = _dedup_js_urls(new - analyzed, _copies)
         _xdedup_total += _xcb
         _depth_xskip = 0
         queue = set()
@@ -1744,7 +1933,7 @@ def _unwrap_eval_modules(text):
 def _analyze(content, source, F, lock):
     if not content:
         return
-    blob = _unwrap_eval_modules(content)
+    blob = plain_escapes(_unwrap_eval_modules(content))
     js = _js_model(blob)
     sec, eps, sinks, infra, logic, comments, hidden, dev = [], [], [], [], [], [], [], []
     route_eps = []
@@ -1793,7 +1982,7 @@ def _analyze(content, source, F, lock):
             ep = m.group(1).strip()
             if _pi == 0 and not ep.startswith(("/", "http", "ws", "\\/")) and _is_lookup_call(blob, m.start(), ep):
                 continue
-            if _REGEX_TAIL.match(ep) or _NO_HOST.match(ep):
+            if _NO_HOST.match(ep) or _REGEX_TAIL.match(ep) and not js.is_literal(m.start(1) - 1):      # "/sms" is an address
                 continue
             _is_frag = _is_continuation(blob, m.start(1) - 1)
 
@@ -1802,6 +1991,8 @@ def _analyze(content, source, F, lock):
 
             if "\\" in ep:
                 ep = ep.replace("\\/", "/")
+                if ep.endswith("\\") and ep.count("\\") == 1:       # "<form action=\"/save\">": the end of an attribute
+                    ep = ep[:-1]
                 if "\\" in ep or '"' in ep or "'" in ep:
                     continue
             ep = _unslash_scheme(ep)
@@ -1826,12 +2017,32 @@ def _analyze(content, source, F, lock):
     _static_eps_seen = {e for e, _ in eps}
 
     _dyn_reconstructed = set()
-    _rebuilt = _reconstruct_dynamic(blob, js)
+    _asked = set()
+    _rebuilt = _reconstruct_dynamic(blob, js, _asked)
+    if js:
+        _src = re.sub(r" \((?:inline|json|source)\)$", "", source)
+        with lock:
+            F.setdefault("bases", set()).update((_b, _src) for _b in _wrapper_bases(js) if classify_base_role("", _b) == "api")
+            F.setdefault("bases", set()).update((_b, _src) for _b in js.bases if classify_base_role("api", _b) == "api")
+            _hints = F.setdefault("base_hints", {}).setdefault(_host_of(_src), {})
+            _more = {_b: 1 for _b in _wrapper_bases(js, False) if _b.startswith("/")}
+            for _b, _rank in {**_more, **js.hints}.items():
+                if classify_base_role("", _b) == "api" or re.match(r"/[a-z]{2}/?$", _b):     # "/hr": tried, never assumed
+                    _hints[_b] = min(_rank, _hints.get(_b, 9))
+            _full = F.setdefault("full_hints", {}).setdefault(_host_of(_src), {})
+            for _b, _rank in _written_bases(js).items():
+                _full[_b] = min(_rank, _full.get(_b, 9))
+            F.setdefault("open_paths", {}).setdefault(_host_of(_src), set()).update(
+                (not _r, _e[2:].split("?")[0]) for _p, _e, _r in _built_strings(js)
+                if _e.startswith("{}/") and "{}" not in _e[2:])
+            F.setdefault("base_refs", set()).update((_p, _n, _src) for _p, _n in js.open_refs)
+            for _n, _vals in js.named.items():
+                F.setdefault("base_names", {}).setdefault((_host_of(_src), _n), set()).update(_vals)
     for ep in _rebuilt:
         if "${" in ep:
             ep = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", ep)
         ep = _unslash_scheme(ep)
-        if _REGEX_TAIL.match(ep) or _NO_HOST.match(ep):
+        if _NO_HOST.match(ep):
             continue
         if len(ep) < 3 or _ENDPOINT_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep):
             continue
@@ -2007,9 +2218,13 @@ def _analyze(content, source, F, lock):
 
             _src = f"[dyn] {source}" if ep in _dyn_reconstructed else source
             F["endpoint"].append((ep, interesting, _src))
+            if ep in _asked:
+                F.setdefault("joined", set()).add((ep, _src))
         for ep, interesting in route_eps:
             _src = f"[dyn] {source}" if ep in _dyn_reconstructed else source
             F["param_endpoint"].append((ep, interesting, _src))
+            if ep in _asked:
+                F.setdefault("joined", set()).add((ep, _src))
         F["sink"].extend(sinks)
         F["infra"].extend(infra)
         F["logic"].extend(logic)
@@ -2166,6 +2381,8 @@ def _store(F, ds, domain=None):
                 else:
                     kind = "js_external"
         ds.add("meta", f"{kind}={'1' if interesting else '0'}|{_m(source)}|{_m(ep)}", "jsanalyzer")
+        if ep.startswith("/") and (ep, source) in F.get("joined", ()):     # put together from a request: tried on every host and prefix
+            ds.add("meta", f"js_joined={_m(source)}|{_m(ep)}", "jsanalyzer")
 
     for _u, _src in F.get("ext_infra", set()):
         if f"{_host_of(_src)}|{_u}" in seen_ep:
@@ -2180,6 +2397,8 @@ def _store(F, ds, domain=None):
             continue
         seen_pe.add(key)
         ds.add("meta", f"js_param_endpoint={'1' if interesting else '0'}|{_m(source)}|{_m(ep)}", "jsanalyzer")
+        if ep.startswith("/") and (ep, source) in F.get("joined", ()):
+            ds.add("meta", f"js_joined={_m(source)}|{_m(ep)}", "jsanalyzer")
 
     seen_f = set()
     for cat in ("sink", "logic", "hidden", "infra", "comment", "dev"):
@@ -2207,6 +2426,28 @@ def _store(F, ds, domain=None):
 
     for f in sorted(F["files"]):
         ds.add("meta", f"js_file={_m(f)}", "jsanalyzer")
+
+    for _host, _hints in (F.get("full_hints") or {}).items():
+        _near = [b for b in sorted(_hints, key=lambda b: (_hints[b], b.count("/"), b)) if ds._host_in_scope(_host_of(b))]
+        for _b in _near[:12]:
+            ds.add("meta", f"js_basehint={_hints[_b]}|{_m(_b)}|{_m(_host)}", "jsanalyzer")
+    for _host, _hints in (F.get("base_hints") or {}).items():
+        for _b in sorted(_hints, key=lambda b: (_hints[b], b.count("/"), b))[:40]:
+            ds.add("meta", f"js_basehint={_hints[_b]}|{_m(_b)}|{_m(_host)}", "jsanalyzer")
+        if _hints:              # built from an unknown base: the best paths to try the short addresses with
+            _open = sorted(F["open_paths"].get(_host, ()), key=lambda x: (x[0], -x[1].count("/"), x[1]))
+            for _n, _p in enumerate(list(dict.fromkeys(x[1] for x in _open))[:20]):        # arguments of a request first
+                ds.add("meta", f"js_openpath={_n}|{_m(_p)}|{_m(_host)}", "jsanalyzer")
+    # config.js: {core: {url: "/svc"}}; app.js: H.core.url + "/users". The name leads to the value, if it is not ambiguous.
+    for _parent, _name, _src in F.get("base_refs") or ():
+        _vals = F["base_names"].get((_host_of(_src), _name), set())
+        _vals = {v for p, v in _vals if p and p == _parent} or {v for _p, v in _vals}
+        if len(_vals) <= 4:
+            F["bases"].update((v, _src) for v in _vals if classify_base_role("", v) == "api")
+    for base, page in sorted(F.get("bases") or ()):
+        bh = _host_of(base) if base.startswith("http") else ""
+        if not bh or ds._host_in_scope(bh):
+            ds.add("meta", f"js_apibase={_m(base)}|{_m(page)}", "jsanalyzer")
 
     for jsurl, h in (F.get("hashes") or {}).items():
         ds.add("meta", f"js_hash={_m(jsurl)}|{_m(h)}", "jsanalyzer")

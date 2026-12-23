@@ -4,6 +4,7 @@ import re
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import chain, islice, zip_longest
 from utils.dns_utils import dns_resolve_all
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
@@ -54,6 +55,11 @@ PREFIXES = [
     "debug", "dev2", "test2", "testing", "sandbox2",
 ]
 
+# The words of PREFIXES that most often stand before or after a hyphen, most frequent first (counted in the public
+# lists trickest, n0kovo and shubs). The candidate limit cuts each name's list early: the usual words must come first.
+_COMMON = """dev api test www prod gateway staging web demo stage qa mail app uat vpn admin stg new support portal beta mobile prd
+    shop service live store help auth login old cdn services alpha secure media corp v2 download db status preprod internal assets""".split()
+
 SEPARATORS = ["-", ".", "_"]
 
 LEVEL3_PREFIXES = ["dev", "staging", "stage", "stg", "test", "uat", "qa",
@@ -72,23 +78,43 @@ WORD_MUTATIONS = {
 }
 
 def _adaptive_cap(n_subs):
-    if n_subs < 20:      return 500
-    if n_subs < 100:     return 1000
-    if n_subs < 300:     return 2000
-    return 3000
+    if n_subs < 20:      return 1500
+    if n_subs < 100:     return 2500
+    if n_subs < 300:     return 4000
+    return 5000
 
-def _roundrobin_bases(per_base, bases):
-    out, i, active = [], 0, True
-    while active:
-        active = False
-        for b in bases:
-            lst = per_base.get(b)
-            if lst and i < len(lst):
-                out.append(lst[i]); active = True
-        i += 1
-    return out
+# Words that stand in for each other: admin-eu -> admin-us, web-prod-01 -> web-stg-01, grafana.infra -> kibana.infra
+_SWAPS = [
+    ("dev", "stg", "staging", "test", "qa", "uat", "prod", "stage", "preprod", "prd", "sandbox", "demo", "beta", "int", "live"),
+    ("eu", "us", "uk", "ap", "de", "fr", "asia", "apac", "emea", "na", "ca", "au", "in", "sg", "tr", "br"),
+    ("east", "west", "north", "south", "central"),
+    ("grafana", "kibana", "prometheus", "jenkins", "gitlab", "argocd", "vault", "sonar", "sonarqube", "nexus", "harbor",
+     "jira", "confluence", "wiki", "registry", "alertmanager", "consul", "airflow", "rabbitmq", "kafka", "minio",
+     "elastic", "jaeger", "loki", "rancher", "sentry", "git", "ci", "artifactory", "bitbucket"),
+    ("api", "app", "web", "admin", "portal", "gateway", "auth", "mobile", "backend", "static", "cdn"),
+    ("internal", "external", "public", "private", "corp"),
+]
+_SWAP_OF = {w: g for g in _SWAPS for w in g}
 
-_NUM_LABEL_RE = re.compile(r'^([a-z][a-z.\-]*?)(\d{1,3})([a-z.\-]*)$', re.I)
+def _swap_words(base):
+    """Every name that differs from `base` in one or two words of the same kind, single changes first."""
+    parts = re.split(r"([.\-_])", base)
+    def once(ps):
+        for i in range(0, len(ps), 2):
+            m = re.match(r"^([a-z]+)(\d*)$", ps[i])
+            for alt in _SWAP_OF.get(m.group(1), ()) if m else ():
+                if alt != m.group(1):
+                    yield i, ps[:i] + [alt + m.group(2)] + ps[i + 1:]
+    one = list(once(parts))
+    # gw-us-east -> gw-eu-west: a region and its direction change together
+    two = [q for i, p in one if parts[i] in _SWAPS[1] for j, q in once(p) if j == i + 2 and parts[j] in _SWAPS[2]]
+    return ["".join(p) for _, p in one] + ["".join(p) for p in two]
+
+def _roundrobin(lists):
+    """The first of every list, then the second of every list, ... Lazy: whoever has enough stops asking."""
+    return (x for row in zip_longest(*lists) for x in row if x is not None)
+
+_NUM_RE = re.compile(r"(?<!\d)\d{1,3}(?!\d)")
 
 _HIVALUE_TOKENS = ("api", "admin", "auth", "sso", "login", "oauth", "token", "secure", "pay", "payment",
                    "billing", "checkout", "merchant", "partner", "portal", "internal", "intranet",
@@ -132,45 +158,53 @@ def _rank_bases(all_bases, cap, live_bases=None):
     clean.sort(key=_score)
     return clean[:cap]
 
+def _other_numbers(base):
+    """web01.prod -> web02.prod, s3-prod-1 -> s3-prod-2: each number of the name in turn, the likeliest first."""
+    spots = list(_NUM_RE.finditer(base))
+    if not spots or len(spots) > 3:                         # ip-10-0-0-12: an address, not a counter
+        return []
+    # A number that ends its part (node-03, web01) counts something more often than the one inside k8s or i18n.
+    spots.sort(key=lambda m: (base[m.end():m.end() + 1].isalpha(), -m.start()))
+    lists = []
+    for m in spots:
+        pre, num, post = base[:m.start()], m.group(0), base[m.end():]
+        w, n, out = len(num), int(num), []
+        for k in dict.fromkeys([n + 1, max(1, n - 1), n + 2, 1, 2, 3]):
+            if k != n:
+                out.append(f"{pre}{str(k).zfill(w)}{post}")
+                if w > 1:
+                    out.append(f"{pre}{k}{post}")
+        if not post or post[0] == ".":
+            out.append(pre.rstrip("-._") + post)            # web01 -> web
+        lists.append(out)
+    return list(_roundrobin(lists))
+
 def _number_mutations(bases, domain, cap, exclude=None):
     exclude = exclude or set()
     out, seen = [], set()
-    def _add(label):
+    ok = [b for b in bases if not b.startswith("_") and len(b) <= 40 and not _BASE_JUNK_RE.match(b.split(".")[0])]
+    counted = [_other_numbers(b) for b in ok]
+    plain = [[b + x for x in ("1", "2", "3", "01", "02", "-1", "-2")] for b in ok
+             if "." not in b and len(b) <= 14 and not any(ch.isdigit() for ch in b)]
+    for label in chain(_roundrobin(counted), _roundrobin(plain)):
         label = label.strip("-._")
         c = f"{label}.{domain}"
-
-        if label and len(label) >= 2 and c not in seen and c not in exclude and len(out) < cap:
+        if len(label) >= 2 and c not in seen and c not in exclude:
             seen.add(c); out.append(c)
-    def _skip_base(base):
-        lb = base.lower()
-        return ("." in base or lb.startswith("_") or len(lb) > 40
-                or _BASE_JUNK_RE.match(lb.split(".")[0]))
-
-    for base in bases:
-        if _skip_base(base):
-            continue
-        m = _NUM_LABEL_RE.match(base)
-        if not m:
-            continue
-        pre, num, post = m.group(1), m.group(2), m.group(3)
-        w, n = len(num), int(num)
-        if not post:
-            _add(pre)
-
-        for k in list(range(max(1, n - 1), n + 3)) + [1, 2, 3]:
-            if k == n:
-                continue
-            _add(f"{pre}{str(k).zfill(w)}{post}")
-            if w > 1:
-                _add(f"{pre}{k}{post}")
-
-    for base in bases:
-        if _skip_base(base) or len(base) > 14 or any(ch.isdigit() for ch in base):
-            continue
-        for suf in ("1", "2", "3", "01", "02"):
-            _add(f"{base}{suf}")
-        _add(f"{base}-1"); _add(f"{base}-2")
+            if len(out) >= cap:
+                break
     return out
+
+def _own_affixes(bases):
+    """(before, after) pairs that the target itself puts around its names at least twice, most used first:
+    api.staging, docs.staging -> ("", ".staging"). Its own habits say more than any general word list."""
+    seen = defaultdict(int)
+    for b in bases:
+        for m in re.finditer(r"[.\-_]", b):
+            if 0 < m.start() < len(b) - 1:
+                seen[("", b[m.start():])] += 1
+                seen[(b[:m.end()], "")] += 1
+    return sorted((a for a, n in seen.items() if n > 1), key=lambda a: (-seen[a], a))
 
 def generate_permutations(subdomains, domain, max_results=None, live_bases=None):
 
@@ -182,7 +216,7 @@ def generate_permutations(subdomains, domain, max_results=None, live_bases=None)
     input_set = set(subdomains)
     suffix = "." + domain
 
-    found_prefixes = set()
+    found_prefixes = defaultdict(int)
     for sub in subdomains:
         if not sub.endswith(suffix):
             continue
@@ -190,13 +224,14 @@ def generate_permutations(subdomains, domain, max_results=None, live_bases=None)
         for part in base.replace(".", "-").split("-"):
 
             if part and len(part) > 1 and not part.startswith("_") and not _BASE_JUNK_RE.match(part):
-                found_prefixes.add(part.lower())
-    static_prefixes = list(PREFIXES)
-    extra_prefixes = sorted(found_prefixes - set(PREFIXES))[:60]
-    all_prefixes = static_prefixes + extra_prefixes
+                found_prefixes[part] += 1
+    # The target's own words, those it uses most first.
+    extra_prefixes = sorted(set(found_prefixes) - set(PREFIXES), key=lambda x: (-found_prefixes[x], x))[:max(60, max_results // 40)]
+    all_prefixes = list(dict.fromkeys(_COMMON + PREFIXES + extra_prefixes))
 
     _all_bases = sorted({s[:-len(suffix)] for s in subdomains if s.endswith(suffix)})
-    sub_bases = _rank_bases(_all_bases, min(max(50, len(_all_bases)), 120), live_bases=live_bases)
+    all_bases = _rank_bases(_all_bases, len(_all_bases), live_bases=live_bases)
+    sub_bases = all_bases[:max(120, max_results // 40)]         # each of these gets the whole word list
 
     out, seen = [], set()
     def _push(c):
@@ -208,45 +243,37 @@ def generate_permutations(subdomains, domain, max_results=None, live_bases=None)
         for m in WORD_MUTATIONS.get(prefix, []):
             _push(f"{m}.{domain}")
 
-    for _c in _number_mutations(sub_bases, domain, max(30, int(max_results * 0.2)), exclude=input_set):
+    for _c in _number_mutations(all_bases, domain, max(30, int(max_results * 0.2)), exclude=input_set):
         _push(_c)
+
+    for x in islice(_roundrobin([_swap_words(b) for b in all_bases]), int(max_results * 0.3)):
+        _push(f"{x}.{domain}")
 
     for prefix in extra_prefixes:
         if len(out) >= max_results:
             break
         _push(f"{prefix}.{domain}")
 
-    lvl_pb, combo_pb, us_pb = {}, {}, {}
-    for base in sub_bases:
-        lvl_pb[base] = ([f"{e}.{base}.{domain}" for e in LEVEL3_PREFIXES if e != base]
-                        if (base and "." not in base) else [])
-        cc, uu = [], []
-        if base:
-            for prefix in all_prefixes:
-                if prefix == base:
-                    continue
-                cc.append(f"{prefix}-{base}.{domain}"); cc.append(f"{base}-{prefix}.{domain}")
-                cc.append(f"{prefix}.{base}.{domain}"); cc.append(f"{base}.{prefix}.{domain}")
-                uu.append(f"{prefix}_{base}.{domain}"); uu.append(f"{base}_{prefix}.{domain}")
-        combo_pb[base], us_pb[base] = cc, uu
+    def _forms(b, *shapes):         # a function: each generator must keep its own name
+        return (f.format(p=p, b=b) for p in all_prefixes if p != b for f in shapes)
 
-    lvl_ord   = _roundrobin_bases(lvl_pb,   sub_bases)
-    combo_ord = _roundrobin_bases(combo_pb, sub_bases)
-    us_ord    = _roundrobin_bases(us_pb,    sub_bases)
+    # A zone that is known only through its children (grafana.infra -> infra) gets the usual names too.
+    zones = [z for z in dict.fromkeys(b.split(".", 1)[1] for b in sub_bases if "." in b) if z not in sub_bases]
+    for x in islice(_roundrobin([_forms(z, "{p}.{b}") for z in zones]), int(max_results * 0.15)):
+        _push(f"{x}.{domain}")
 
-    from itertools import zip_longest
-    for a, b in zip_longest(lvl_ord, combo_ord):
+    own = _own_affixes(all_bases)
+
+    def _like_own(b):
+        return (f"{pre}{b}{post}" for pre, post in own if not (pre and b.startswith(pre) or post and b.endswith(post)))
+
+    level3 = _roundrobin([[f"{e}.{b}" for e in LEVEL3_PREFIXES if e != b] for b in sub_bases if "." not in b])
+    combos = _roundrobin([_roundrobin([_like_own(b), _forms(b, "{p}-{b}", "{b}-{p}", "{p}.{b}", "{b}.{p}")]) for b in sub_bases])
+    under = _roundrobin([_forms(b, "{p}_{b}", "{b}_{p}") for b in sub_bases])
+    for x in chain(_roundrobin([level3, combos]), under):
         if len(out) >= max_results:
             break
-        if a is not None:
-            _push(a)
-        if b is not None:
-            _push(b)
-
-    for c in us_ord:
-        if len(out) >= max_results:
-            break
-        _push(c)
+        _push(f"{x}.{domain}")
 
     return out[:max_results]
 
@@ -278,28 +305,29 @@ def resolve_permutations(candidates, domain, progress,
         parts = fnd["value"].split(".", 1)
         if len(parts) == 2 and parts[1].lower() != _dl:
             by_parent[parts[1]].append(fnd)
-    drop = set()
+
+    # Is the name real, or would any name below the same parent resolve? Ask for random ones. Also for a parent with a
+    # single find: under *.staging, mail.eu.staging resolves too and is the only one below eu.staging.
+    def _random_ips(parent):
+        return [set(dns_resolve_all(f"{tag}{os.urandom(5).hex()}.{parent}", timeout=timeout)) for tag in ("zz9", "qz8", "zj7")]
+
+    drop, zones = set(), []
+    with ThreadPoolExecutor(max_workers=max(2, max_workers)) as pool:
+        answers = dict(zip(by_parent, pool.map(_random_ips, by_parent)))
     for parent, items in by_parent.items():
-        if len(items) < 4:
-            continue
-        r1 = dns_resolve_all(f"zz9{os.urandom(5).hex()}.{parent}", timeout=timeout)
-        r2 = dns_resolve_all(f"qz8{os.urandom(5).hex()}.{parent}", timeout=timeout)
+        r1, r2, r3 = answers[parent]
         if not (r1 and r2):
             continue
-        child_wips = set(r1) | set(r2)
-        r3 = dns_resolve_all(f"zj7{os.urandom(5).hex()}.{parent}", timeout=timeout)
-        if r3:
-            child_wips |= set(r3)
-
-        matched = [it for it in items if it.get("_ips") and set(it["_ips"]).issubset(child_wips)]
-
-        _rotating = (set(r1) != set(r2))
-        victims = items if (len(items) >= 8 and _rotating) else matched
-        for it in victims:
-            drop.add(it["value"])
+        child_wips = r1 | r2 | r3
+        victims = items if (len(items) >= 8 and r1 != r2) else [it for it in items if set(it["_ips"]) <= child_wips]
         if victims:
-            progress.warn(t(f"Child-zone wildcard: *.{parent} → {len(victims)} sahte permütasyon-sub elendi (flood koruması).",
-                            f"Child-zone wildcard: *.{parent} → {len(victims)} fake permutation subs dropped (flood guard)."))
+            drop.update(it["value"] for it in victims)
+            zones.append((len(victims), parent))
+    if zones:
+        zones.sort(key=lambda z: (-z[0], z[1]))
+        _list = ", ".join(f"*.{z} ({n})" for n, z in zones[:5]) + (" ..." if len(zones) > 5 else "")
+        progress.warn(t(f"Child-zone wildcard: {len(zones)} bölgede {len(drop)} sahte permütasyon-sub elendi: {_list}",
+                        f"Child-zone wildcard: {len(drop)} fake permutation subs dropped in {len(zones)} zones: {_list}"))
     if drop:
         found = [fnd for fnd in found if fnd["value"] not in drop]
     for fnd in found:

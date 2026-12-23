@@ -349,9 +349,12 @@ def fill_placeholders(ep):
     return out
 
 
-def options_only(ep):
-    """True for a filled-in endpoint whose name says it changes something: never send GET there."""
-    if FILL_ID not in ep:
-        return False
+def changes_state(ep):
+    """True if a word of the path says that the endpoint changes something: /session/logout, /users/7/delete."""
     path = re.sub(r"^https?://[^/]*", "", ep)
     return any(w.lower() in _CHANGES_STATE for w in _WORD.findall(path))
+
+
+def options_only(ep):
+    """True for a filled-in endpoint whose name says it changes something: never send GET there."""
+    return FILL_ID in ep and changes_state(ep)

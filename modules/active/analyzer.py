@@ -11,9 +11,11 @@ import ipaddress
 from core.ssl_context import make_ssl_context
 import http.client
 from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of
-from core.url_constructor import FILL_ID, fill_placeholders, options_only
+from core.url_constructor import FILL_ID, fill_placeholders, is_cdn_or_static_host, changes_state, options_only
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
+from core.logger import log_exception
+from modules.active.live_judge import Judge, hosts_of, body_keys
 
 SCORE_WEIGHTS = {
     "server_old": 3, "has_login": 2, "admin_keyword": 2, "api_keyword": 2,
@@ -270,7 +272,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         _blk = vr.get("blocked", 0)
         _cbroken = vr.get("circuit_broken", 0)
         _blk_probed = max(0, _blk - _cbroken)
-        _blktxt = (t(f" · {_blk_probed} WAF-bloklu (ölü DEĞİL)", f" · {_blk_probed} WAF-blocked (NOT dead)")) if _blk_probed else ""
+        _blktxt = (t(f" · {_blk_probed} yanıt alınamadı/engellendi (ölü DEĞİL)", f" · {_blk_probed} no answer/blocked (NOT dead)")) if _blk_probed else ""
         _cbtxt = (t(f" · {_cbroken} devre-kesici ile atlandı (throttled)", f" · {_cbroken} skipped by circuit-breaker (throttled)")) if _cbroken else ""
         progress.finish("js_endpoint_verify", "ok" if vr["live"] else "empty",
                         t(f"{vr['live']} canlı endpoint doğrulandı, {vr['dead']} ölü/soft-404 elendi",
@@ -280,27 +282,28 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         _notes = []
         if vr.get("unverified"):
             _notes.append(t(
-                f"{vr['unverified']} endpoint JS'te bulundu ama doğrulanamadı (ID/host bilinmiyor veya sınır) → "
+                f"{vr['unverified']} endpoint JS'te bulundu ama doğrulanamadı (ID/host bilinmiyor, giriş duvarı, yalnız POST veya sınır; nedeni satır başında) → "
                 "raw/_js_endpoints_unverified.txt",
-                f"{vr['unverified']} endpoints found in JS but not confirmed (unknown ID/host, or the limit) → "
+                f"{vr['unverified']} endpoints found in JS but not confirmed (unknown ID/host, login wall, POST only, or the limit; the line says why) → "
                 "raw/_js_endpoints_unverified.txt"))
+        if vr.get("same_answer"):
+            _notes.append(t(f"{vr['same_answer']} tanesi canlı sayılmadı: sunucu o dizindeki uydurma adlara da aynı yanıtı veriyor",
+                            f"{vr['same_answer']} of them not counted as live: the server gives made-up names in that directory the same answer"))
         if vr.get("over_limit"):
             _notes.append(t(f"{vr['over_limit']} endpoint --js-verify-max sınırı yüzünden hiç denenmedi",
                             f"{vr['over_limit']} endpoints were not tried at all because of --js-verify-max"))
         if _cbroken:
             _notes.append(t(
-                f"{_cbroken} endpoint devre-kesici ile atlandı — 60 ardışık blok (delay max'ta, arada "
-                "canlı YOK = WAF/CF challenge duvarı, rate-limit değil; körlemesine grind faydasız)",
-                f"{_cbroken} endpoints skipped by circuit-breaker — 60 consecutive blocks (delay at max, "
-                "no live in between = WAF/CF challenge wall, not rate-limit; blind grind futile)"))
+                f"{_cbroken} endpoint devre-kesici ile atlandı: yavaşlatmaya rağmen art arda yalnız engel yanıtı geldi",
+                f"{_cbroken} endpoints skipped by the circuit breaker: only refusals in a row, even at a slow rate"))
         if _blk_probed >= 5:
             _notes.append(t(
-                f"{_blk_probed} endpoint hâlâ WAF-bloklu (WAF/CF challenge) → raw/_js_endpoints_blocked.txt",
-                f"{_blk_probed} endpoints still WAF-blocked (WAF/CF challenge) → raw/_js_endpoints_blocked.txt"))
+                f"{_blk_probed} endpoint için ikinci denemede de yanıt yok/engel var → raw/_js_endpoints_blocked.txt",
+                f"{_blk_probed} endpoints gave no answer or a refusal twice → raw/_js_endpoints_blocked.txt"))
         if rl >= 10:
             _notes.append(t(
-                f"{rl} endpoint 429 (rate-limit) döndü → es geçildi (retry YOK, self-throttle önleme)",
-                f"{rl} endpoints returned 429 (rate-limit) → skipped (NO retry, self-throttle guard)"))
+                f"{rl} istek yavaşlatıp yinelemeye rağmen 429 (hız sınırı) aldı",
+                f"{rl} requests still got 429 (rate limit) after slowing down and repeating"))
         if _notes:
             try:
                 progress.warn_group(
@@ -677,7 +680,7 @@ _HTML_BODY_RE = re.compile(
 
 _PROBE_READ_BYTES = 65536
 
-def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"):
+def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET", echo=""):
 
     try:
         from core.http_client import cache_only_active as _coa
@@ -709,11 +712,12 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
         _title = (_tm.group(1).strip()[:120] if _tm else "")
         _clen = str(_hd.get("content-length", "") or "").strip()
         _has_cl = _clen.isdigit()
-        _out = {"status": _st, "length": int(_clen) if _has_cl else len(_bd), "title": _title,
+        _out = {"status": _st, "length": int(_clen) if _has_cl else len(_bd), "title": _title, "keys": body_keys(_bd[:_PROBE_READ_BYTES], url, echo),
 
                 "truncated": (not _has_cl) and len(_bd.encode("utf-8", "ignore")) >= 262000,
                 "location": _hd.get("location", ""),
 
+                "retry_after": _hd.get("retry-after", "") or "",
                 "allow": _hd.get("allow", "") or "", "acam": _hd.get("access-control-allow-methods", "") or "",
                 "body404": bool(_BODY_404.search(_title)) or bool(_BODY_404.search(_bd[:400])),
                 "body404_strong": bool(_BODY_404_STRONG.search(_title)) or bool(_BODY_404_STRONG.search(_bd[:400])),
@@ -753,7 +757,9 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
         conn.request(method, path, headers=_probe_hdrs)
         resp = conn.getresponse()
 
-        _raw = resp.read(_PROBE_READ_BYTES)
+        # An event stream never ends: its status and headers are the answer.
+        _stream = re.search(r"event-stream|x-ndjson", resp.getheader("Content-Type") or "", re.I)
+        _raw = b"" if _stream else resp.read(_PROBE_READ_BYTES)
         body = _raw.decode("utf-8", "replace")
         loc = resp.getheader("Location") or ""
         tm = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
@@ -772,10 +778,11 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
         _length = int(_clen) if _has_cl else len(body)
 
         _truncated = (not _has_cl) and (len(_raw) >= _PROBE_READ_BYTES)
-        out = {"status": resp.status, "length": _length, "title": title, "truncated": _truncated,
+        out = {"status": resp.status, "length": _length, "title": title, "truncated": _truncated, "keys": body_keys(body, url, echo),
                "location": loc, "body404": body404, "body404_strong": body404_strong,
                "api_error": api_error, "blocked": blocked,
 
+               "retry_after": resp.getheader("Retry-After") or "",
                "allow": resp.getheader("Allow") or "", "acam": resp.getheader("Access-Control-Allow-Methods") or "",
                "is_html": bool(_HTML_BODY_RE.match(body[:300]))}
         if want_body:
@@ -794,71 +801,52 @@ def _probe_sig(url, timeout=6.0, max_hops=4, allow_host=None):
     seen = set()
     cur = url
     orig_path = safe_urlparse(url).path or "/"
-    orig_status = None
-    redirected = False
-    redirect_generic = False
-    redirect_offsite = False
+    more = {"orig_status": None, "redirected": False, "redirect_generic": False, "redirect_offsite": False,
+            "first_loc": "", "first_url": url}
+    sig = None
     for _ in range(max_hops + 1):
-        sig = _probe_once(cur, timeout=timeout)
+        sig = _probe_once(cur, timeout=timeout, **({"echo": orig_path} if cur != url else {}))
         if sig is None:
             return None
 
         sig["final_url"] = cur
-        if orig_status is None:
-            orig_status = sig["status"]
-        if sig["status"] in (301, 302, 303, 307, 308) and sig.get("location"):
-            redirected = True
-            loc = sig["location"]
+        if more["orig_status"] is None:
+            more["orig_status"] = sig["status"]
+        if sig["status"] not in (301, 302, 303, 307, 308) or not sig.get("location"):
+            break
+        more["redirected"] = True
+        try:
+            nxt = urljoin(cur, sig["location"])
+            lp = safe_urlparse(nxt).path or "/"
+        except Exception:
+            break
+        more["first_loc"] = more["first_loc"] or nxt
+        if _GENERIC_REDIRECT.search(lp) or lp in ("/", ""):
+            more["redirect_generic"] = True
 
+        nsch = safe_urlparse(nxt).scheme.lower()
+        _same = _same_host(cur, nxt)
+
+        _follow_scope = False
+        if not _same and allow_host is not None and nsch in ("http", "https"):
             try:
-                nxt = urljoin(cur, loc)
-                lp = safe_urlparse(nxt).path or "/"
+                _nnet = safe_urlparse(nxt).netloc
+                _nhost = _url_host(nxt)
+
+                _follow_scope = ("@" not in _nnet) and bool(_nhost) and bool(allow_host(_nhost)) and not _is_ssrf_host(_nhost)
             except Exception:
-                sig["redirected"] = redirected
-                sig["redirect_generic"] = redirect_generic
-                sig["redirect_offsite"] = redirect_offsite
-                sig["orig_status"] = orig_status
-                return sig
-            if _GENERIC_REDIRECT.search(lp) or lp in ("/", ""):
-                redirect_generic = True
+                _follow_scope = False
 
-            nsch = safe_urlparse(nxt).scheme.lower()
-            _same = _same_host(cur, nxt)
+        if nsch in ("http", "https") and not _same and not _follow_scope:
+            more["redirect_offsite"] = True
 
-            _follow_scope = False
-            if not _same and allow_host is not None and nsch in ("http", "https"):
-                try:
-                    _nnet = safe_urlparse(nxt).netloc
-                    _nhost = _url_host(nxt)
+        if nxt in seen or nsch not in ("http", "https") or not (_same or _follow_scope) \
+                or (lp in ("/", "") and orig_path not in ("/", "")):
+            break
+        seen.add(nxt)
+        cur = nxt
 
-                    _follow_scope = ("@" not in _nnet) and bool(_nhost) and bool(allow_host(_nhost)) and not _is_ssrf_host(_nhost)
-                except Exception:
-                    _follow_scope = False
-
-            if nsch in ("http", "https") and not _same and not _follow_scope:
-                redirect_offsite = True
-
-            if nxt in seen or nsch not in ("http", "https") or not (_same or _follow_scope) \
-                    or (lp in ("/", "") and orig_path not in ("/", "")):
-                sig["redirected"] = redirected
-                sig["redirect_generic"] = redirect_generic
-                sig["redirect_offsite"] = redirect_offsite
-                sig["orig_status"] = orig_status
-                return sig
-            seen.add(nxt)
-            cur = nxt
-            continue
-
-        sig["redirected"] = redirected
-        sig["redirect_generic"] = redirect_generic
-        sig["redirect_offsite"] = redirect_offsite
-        sig["orig_status"] = orig_status
-        return sig
-
-    sig["redirected"] = redirected
-    sig["redirect_generic"] = redirect_generic
-    sig["redirect_offsite"] = redirect_offsite
-    sig["orig_status"] = orig_status
+    sig.update(more)
     return sig
 
 def _same_host(u1, u2):
@@ -998,18 +986,6 @@ def _is_live_ep(sig, baseline, home_anchor=None):
             return False
     return st in _WORTH_STATUS
 
-def _distinct_from_catchall(sig, baseline):
-    """The host answers 2xx to every path (SPA fallback). A route is real only if the answer is of another
-    kind: data instead of the fallback HTML page, or an auth/method error the fallback never gives."""
-    if not sig or not baseline or sig.get("blocked") or not (200 <= (baseline.get("status") or 0) < 300):
-        return False
-    st = sig.get("status")
-    if st in (401, 403, 405):
-        return True
-    return (st in (200, 201, 202) and bool(baseline.get("is_html")) and not sig.get("is_html")
-            and (sig.get("length") or 0) > 0
-            and not (sig.get("body404") or sig.get("body404_strong") or sig.get("api_error")))
-
 def _canon_target(sig, probe_host, probe_path):
     def _san(s):
         return str(s or "").replace("|", "%7C").replace("\n", "").replace("\r", "")
@@ -1026,7 +1002,7 @@ def _canon_target(sig, probe_host, probe_path):
     st = (sig.get("status") if sig else None)
     if sig and sig.get("redirect_generic"):
 
-        return ((sig.get("orig_status") or st), _san((fhost or probe_host) + probe_path))
+        return ((sig.get("orig_status") or st), _san(probe_host + probe_path))
     if fpath is not None:
         return (st, _san(fhost + fpath))
     return (st, _san(probe_host + probe_path))
@@ -1049,6 +1025,8 @@ def _is_api_shape_path(path):
     return bool(_API_SHAPE_RE.search(path))
 
 _DEEPJS_VERIFY_PATTERNS = frozenset({"http_call", "concat_path", "var_concat", "template_literal"})
+
+RETRY_PAUSE = 5.0
 
 def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=800, delay=0.0,
                          max_adaptive_delay=2.0, deep_js_verify_done=False):
@@ -1158,8 +1136,15 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     def _generated(ep):         # /invoices/{}.pdf is made per object, not a static file
         return FILL_ID in ep and bool(re.search(r"\.(?:pdf|csv|xlsx?|docx?|zip|xml)(?:$|\?)", ep, re.I))
 
+    def _is_file(ep):           # a picture is not an endpoint, /api/v1/export.pdf is
+        return bool(_STATIC_ASSET.search(ep)) and not _generated(ep) and not re.search(r"(?i)/(?:api|rest)/", ep)
+
+    methods = {}                # endpoint -> HTTP method with which the JS calls it, when that is not GET
+
     def _add_verify(ep, src_url, interesting):
 
+        if re.match(r"wss?://", ep, re.I):      # a WebSocket address also answers a plain request (400, 426)
+            ep = "http" + ep[2:]
         if ep.startswith("//") and not ep.startswith("///"):
             ep = "https:" + ep
         _tpl = ep
@@ -1177,7 +1162,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         if ep != _tpl:
             templates[ep if ep.startswith("/") else "/" + ep.split("://", 1)[-1].partition("/")[2]] = _tpl
         if ep.startswith("/"):
-            if _STATIC_ASSET.search(ep) and not _generated(ep):
+            if _is_file(ep):
                 return
             _so = origin_of(src_url[6:] if src_url.startswith("[dyn] ") else src_url)
             _hosts = _ep_hosts.setdefault(ep, [])
@@ -1196,7 +1181,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 return
             ah = (pr.hostname or "").rstrip(".")
             apath = (pr.path or "/") + (f"?{pr.query}" if pr.query else "")
-            if not ah or (_STATIC_ASSET.search(apath) and not _generated(apath)):
+            if not ah or _is_file(apath):
                 return
 
             try:
@@ -1220,6 +1205,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             seen.add(key)
             eps.append((apath, ah, interesting, src_url, ah, _auth))
 
+    _trpc_bases = {m.group(1) for v in datastore.get_values("meta") if v.startswith(("js_endpoint=", "js_candidate="))
+                   for m in re.finditer(r"\|(/[\w\-./]*trpc)(?=/|\||$)", v)} or {"/api/trpc"}
     _deep_live = set()
     for v in datastore.get_values("meta") if deep_js_verify_done else ():
         if v.startswith("js_candidate_live="):
@@ -1252,17 +1239,19 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     and (safe_urlparse(url_or_path).path.rstrip("/"), safe_host(src_js)) in _deep_live:
                 continue
 
-            if url_or_path.startswith(("[relative]", "[dotted-ref]", "[const-ref]",
-                                        "[trpc]", "[ember]")):
-                continue
-
-            if url_or_path.startswith(("ws://", "wss://")):
-                continue
-
-            if not (url_or_path.startswith("http") or url_or_path.startswith("/")):
-                continue
-
             interesting = conf in ("high", "medium")
+            if url_or_path.startswith("[trpc] "):
+                for _tb in sorted(_trpc_bases)[:3]:
+                    _add_verify(_tb + "/" + url_or_path.rsplit("/", 1)[-1], src_js, interesting)
+                continue
+
+            if not url_or_path.startswith(("http", "/", "ws://", "wss://")):
+                continue
+
+            _mt = re.search(r"method=(POST|PUT|PATCH|DELETE)\b|^(?:[\w$]+\.)?(post|put|patch|delete):", _hint)
+            if _mt:
+                _mp = fill_placeholders(url_or_path)
+                methods[re.sub(r"^(?:\w+:)?//[^/]*", "", _mp)] = (_mt.group(1) or _mt.group(2)).upper()
             _add_verify(url_or_path, src_js, interesting)
     if not eps and not unverified:
         return {"live": 0, "dead": 0, "rate_limited": 0}
@@ -1272,121 +1261,60 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     unverified.extend((templates.get(x[0], x[0]), x[3]) for x in _over)
     eps = eps[:cap]
 
-    baselines, blk = {}, threading.Lock()
     import os as _os
-
-    _root_anchors, _ranch_lock = {}, threading.Lock()
-
-    def _root_anchor(host):
-        with _ranch_lock:
-            if host in _root_anchors:
-                return _root_anchors[host]
-        a = _probe_sig(f"{host if '://' in host else 'https://' + host}/", allow_host=datastore._host_in_scope)
-        with _ranch_lock:
-            _root_anchors[host] = a
-        return a
-
-    def _baseline(host, path_prefix="", base_override=None):
-        _bbase = base_override or f"https://{host}"
-        cache_key = _bbase + "|" + path_prefix
-        with blk:
-            if cache_key in baselines:
-                return baselines[cache_key]
-        bl = _probe_sig(f"{_bbase}{path_prefix}/zz9{_os.urandom(6).hex()}-notfound",
-                        allow_host=datastore._host_in_scope)
-        _reliable = not (bl is None or bl.get("blocked") or bl.get("status") in (429, 502, 503, 504))
-        if _reliable and (bl.get("status") or 0) >= 400 and bl.get("status") not in (404, 410):
-            bl2 = _probe_sig(
-                f"{_bbase}{path_prefix}/qx7{_os.urandom(6).hex()}-missing-{_os.urandom(40).hex()}",
-                allow_host=datastore._host_in_scope)
-            if (bl2 is None or bl2.get("blocked") or bl.get("status") != bl2.get("status")
-                    or abs((bl.get("length") or 0) - (bl2.get("length") or 0))
-                    > max(80, int((bl.get("length") or 0) * 0.08))):
-                _reliable = False
-        if _reliable:
-            with blk:
-                baselines[cache_key] = bl
-            return bl
-        return None
-
-    _opt_bl = {}
-    def _opt_exists(host, path_prefix, ep, base_override=None, auth_counts=False):
-        _obase = base_override or f"https://{host}"
-
-        _full = (path_prefix + ep).split("?", 1)[0].split("#", 1)[0]
-        _dir = _full.rsplit("/", 1)[0] if _full.strip("/").count("/") >= 1 else path_prefix
-        ck = _obase + "|" + _dir
-        with blk:
-            obl = _opt_bl.get(ck, "NA")
-        if obl == "NA":
-            obl = _probe_once(f"{_obase}{_dir}/zz9{_os.urandom(6).hex()}-notfnd",
-                              method="OPTIONS")
-            if obl and not obl.get("blocked") and obl.get("status") != 429:
-                with blk:
-                    _opt_bl[ck] = obl
-        sig = _probe_once(f"{_obase}{path_prefix}{ep}", method="OPTIONS")
-        if not sig or sig.get("blocked"):
-            return None
-        if not obl or obl.get("blocked") or obl.get("status") == 429:
-            return None
-        st = sig.get("status")
-        _obl_st = obl.get("status") if obl else None
-
-        if _obl_st is None or not (400 <= _obl_st < 500):
-            return None
-        if st == _obl_st:
-            return None
-
-        if auth_counts and _obl_st in (404, 410) and st in (401, 403, 405):
-            return st
-        return st if st in (200, 201, 202, 204) else None
-
-    def _routed_404(url):
-        """404 for the made-up ID, but not the 404 an unknown path of the same shape gets: the route exists."""
-        head, _, tail = url.partition(FILL_ID)
-        root, _, seg = head.rstrip("/").rpartition("/")
-        if head[-1:] != "/" or len(seg) < 3 or "//" not in root or root.endswith(":/"):
-            return False
-        sigs = [_probe_once(url)]
-        for _ in range(2):          # same length, so that an echoed path does not change the size
-            rnd = "zz" + _os.urandom(len(seg)).hex()[:len(seg) - 2]
-            sigs.append(_probe_once(f"{root}/{rnd}/{FILL_ID}{tail}"))
-        if any(not x or x.get("blocked") or x.get("status") != 404 for x in sigs):
-            return False
-        a, b, c = [(x.get("length") or 0, bool(x.get("is_html")), x.get("title") or "") for x in sigs]
-        return b == c and (a[1:] != b[1:] or abs(a[0] - b[0]) > 2)
+    judge = Judge(lambda u, **k: _probe_sig(u, allow_host=datastore._host_in_scope, **k),
+                  lambda u, **k: _probe_once(u, **k), hosts_of(datastore))
 
     live, dead, blocked, lock = [], [], [], threading.Lock()
+    same_answer = []            # (endpoint, status, source): exists or not, the server answers the same
+    later = []                  # no usable answer from the endpoint's own host: asked once more at the end
+    _done = set()               # (endpoint, source) found live
     rl_count = [0]
 
     _base_delay = max(0.0, float(delay))
-    _cb = {"bsl": 0, "tripped": False, "adelay": _base_delay}
+    _cb = {"bsl": 0, "tripped": False, "adelay": _base_delay, "limit": 60}
     _CB_RAMP_EVERY = 8
     _CB_RAMP_STEP = 0.3
-    _CB_HARD_TRIP = 60
     _cb_skipped = [0]
 
     _COMMON_API_PREFIXES = ("", "/api", "/api/v1", "/v1")
 
-    _apibase_prefixes = []
-    try:
-        for _m in datastore.get_values("meta"):
-            if not _m.startswith("js_apibase="):
+    # Base URLs: JS file or page -> [(origin or "" for its own host, path prefix)], and the same per host.
+    _bases_src, _bases_host, _apibase_prefixes = {}, {}, []
+
+    def _file_of(src):
+        return re.sub(r"^\[dyn\] | \((?:inline|json|source)\)$", "", src or "")
+
+    for _m in datastore.get_values("meta"):
+        if not _m.startswith("js_apibase="):
+            continue
+        _b, _, _bs = _m[len("js_apibase="):].partition("|")
+        _b, _bo = _b.strip(), ""
+        if "://" in _b:
+            _bo, _pp = origin_of(_b), (safe_urlparse(_b).path or "").rstrip("/")
+            if not _bo or not datastore._host_in_scope(safe_host(_bo)):
                 continue
-            _b = _m[len("js_apibase="):].split("|", 1)[0].strip()
-            if not _b:
-                continue
-            if _b.startswith("/"):
-                _pp = _b.rstrip("/")
-            elif "://" in _b:
-                _pp = (safe_urlparse(_b).path or "").rstrip("/")
-            else:
-                continue
-            if _pp and _pp not in _apibase_prefixes and _pp not in _COMMON_API_PREFIXES:
-                _apibase_prefixes.append(_pp)
-    except Exception:
-        _apibase_prefixes = []
+        elif _b.startswith("/"):
+            _pp = _b.rstrip("/")
+        else:
+            continue
+        for _d, _k in ((_bases_src, _file_of(_bs)), (_bases_host, _host_of(_file_of(_bs)))):
+            if (_bo or _pp) and (_bo, _pp) not in _d.setdefault(_k, []):
+                _d[_k].append((_bo, _pp))
+        if _pp and _pp not in _apibase_prefixes:
+            _apibase_prefixes.append(_pp)
     _apibase_prefixes = tuple(_apibase_prefixes[:6])
+
+    def _own_bases(src_url, src_host):
+        """(origin, prefix, given in the same file)"""
+        _own = _bases_src.get(_file_of(src_url), [])
+        return [(o, p, True) for o, p in _own][:20] + [(*b, False) for b in _bases_host.get(src_host, []) if b not in _own][:20]
+
+    # A guess (another host, a base URL of another file) that never worked for a site's paths is dropped after a while;
+    # otherwise 500 paths x 12 hosts x 10 prefixes are 60,000 requests for nothing.
+    # Hosts that look like an API get more patience: one gateway may serve a small part of the paths.
+    _misses = {}
+    _patient_hosts = {*_api_pool_all, api_host, www_host, domain}
 
     def _looks_bare_action(_ep):
         if not _ep.startswith("/") or "?" in _ep or "." in _ep:
@@ -1414,23 +1342,24 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     _disc_prefixes = tuple(p for p, _ in sorted(_pref_freq.items(),
                                                 key=lambda x: (-x[1], x[0]))[:6])
 
-    def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None):
-        if skip_requested():
-            return
-        if _cb["tripped"]:
+    lost, undecided = [], []    # no host knows the path: the JS may hide the base URL; undecided: in no list yet
+
+    def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None, last=False, second=False):
+        """A live endpoint is recorded; any other ends up in exactly one list, with the reason."""
+        if skip_requested() and not second:
             with lock:
-                blocked.append((ep, fixed_host or src_host or "", src_url or ""))
+                unverified.append((t("[atlandı] ", "[skipped] ") + templates.get(ep, ep), src_url or ""))
+            return
+        own = fixed_host or src_host or ""
+        if _cb["tripped"] and not second:
+            with lock:
+                blocked.append((ep, own, src_url or ""))
                 _cb_skipped[0] += 1
             return
-        _was_blocked = [False]
-        _throttled = [False]
-        _opt_hosts = set()
-        _opt_done = set()
+        _opt_hosts, _probed = set(), set()
         _OPT_HOST_CAP = 6
-
         _ep_malformed = bool(set(ep) & {" ", "{", "}", "<", ">", "`", "|", "^", "\\"})
-        _got_response = [False]
-        _probed = set()
+        own_kinds, other_kinds = set(), set()
 
         is_api_shape = _is_api_shape_path(ep)
         if fixed_host:
@@ -1438,11 +1367,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         elif (ep, src_url) in own_host_only:
             tried = [src_host]
         else:
-            tried = []
-
-            candidates = []
-            if src_host:
-                candidates.append(src_host)
+            candidates = [src_host] if src_host else []
 
             for h in _related_api_hosts(src_host):
                 if h not in candidates:
@@ -1464,119 +1389,131 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     candidates.append(h)
 
             tried = candidates[:(20 if is_api_shape else 10)]
-        for h in tried:
-            if skip_requested():
-                break
-            if _throttled[0]:
-                break
+            if last and src_host and not is_cdn_or_static_host(src_host):
+                tried = [src_host]          # the other hosts have answered already
 
-            if fixed_host:
-                base_prefixes = ("",)
-            elif h == src_host:
-                base_prefixes = ("",) + _apibase_prefixes
+        def _found(status, sig, base, path):
+            if sig is None:
+                h, p = base.split("://", 1)[1], path
             else:
-                base_prefixes = _COMMON_API_PREFIXES + _apibase_prefixes
+                status, chp = _canon_target(sig, base.split("://", 1)[1], path)
+                h, _, p = chp.partition("/")
+                p = "/" + p
+            with lock:
+                live.append((p, h, status, interesting, src_url))
+                _done.add((ep, src_url or ""))
+                _cb["bsl"] = 0
+                _cb["adelay"] = max(_base_delay, _cb["adelay"] * 0.5)
 
-            _extra_prefixes = ()
-            if (_disc_prefixes and _looks_bare_action(ep)
-                    and h in (src_host, api_host, www_host)):
-                _extra_prefixes = tuple(p for p in _disc_prefixes if p not in base_prefixes)
-            for prefix in base_prefixes + _extra_prefixes:
+        def _ask_options(h, base, path):
+            if h not in _opt_hosts and len(_opt_hosts) >= _OPT_HOST_CAP:
+                return False
+            _opt_hosts.add(h)
+            st = judge.options(base, path)
+            if st:
+                _found(st, None, base, path)
+            return bool(st)
 
-                _probe_path = ep if (prefix and (ep == prefix or ep.startswith(prefix + "/"))) else (prefix + ep)
-                if (h, _probe_path) in _probed:
+        if second:              # everything was asked; only the reason is still to be written down
+            tried, own_kinds = [], {"dead"}
+        _wall, _busy = False, set()
+        for h in tried:
+            if skip_requested() or "busy" in own_kinds or (_wall and h != own):     # a login wall: others tell no more
+                break
+
+            _own_base = (fixed_auth if h == own else None) or f"https://{h}"
+            # Stated: the address the JS itself gives, the host of the file with no prefix or its own base URL.
+            places = [(_own_base, "", h == own, None)]
+            if not fixed_host:
+                if h == src_host:
+                    places += [(o or _own_base, p, True, None if same_file else (src_host, o, p))
+                               for o, p, same_file in _own_bases(src_url, src_host)]
+                    _guesses = ()
+                else:
+                    # "/api/v2/x" needs no guessed "/api/v1" in front of it
+                    _guesses = () if re.match(r"/(?:api|rest|v\d+)/", ep) else _COMMON_API_PREFIXES[1:]
+                    _guesses += tuple(p for o, p in _bases_host.get(h, []) + _bases_src.get(_file_of(src_url), [])
+                                      if not o or safe_host(o) == h)
+                _guesses += _apibase_prefixes
+                if _disc_prefixes and _looks_bare_action(ep) and h in (src_host, api_host, www_host):
+                    _guesses += _disc_prefixes
+                places += [(_own_base, p, False, (src_host, h, p)) for p in _guesses]
+            for base, prefix, stated, _guess in places:
+
+                path = ep if (prefix and (ep == prefix or ep.startswith(prefix + "/"))) else (prefix + ep)
+                if (base, path) in _probed or base in _busy:
                     continue
-                _probed.add((h, _probe_path))
-                _sl = _cb["adelay"]
-                if _sl > 0:
-                    time.sleep(_sl)
-                _auth = fixed_auth if (fixed_auth and (fixed_host or h == src_host)) else None
-                _pbase = _auth or f"https://{h}"
+                if _misses.get(_guess, 0) >= (200 if h in _patient_hosts else 40):
+                    continue
+                _probed.add((base, path))
+                if _cb["adelay"] > 0:
+                    time.sleep(_cb["adelay"])
                 if options_only(ep):
                     # The name says it changes something (cancel, delete, ...): never GET, only ask OPTIONS.
-                    if h in _opt_hosts or len(_opt_hosts) < _OPT_HOST_CAP:
-                        _opt_hosts.add(h)
-                        _got_response[0] = True
-                        _ost = _opt_exists(h, "", _probe_path, base_override=_auth, auth_counts=True)
-                        if _ost:
-                            with lock:
-                                live.append((_probe_path, _pbase.split("://", 1)[1], _ost, interesting, src_url))
-                            return
-                    continue
-                bl = _baseline(h, prefix, base_override=_auth)
-                if bl is None:
+                    if _ask_options(h, base, path):
+                        return
                     continue
 
-                sig = _probe_sig(f"{_pbase}{_probe_path}", allow_host=datastore._host_in_scope)
-                if sig is not None:
-                    _got_response[0] = True
+                sig = judge.ask(base, path, patient=stated)
+                kind = judge.verdict(base, path, sig)
                 if sig and sig.get("status") == 429:
-
                     with lock:
                         rl_count[0] += 1
-                    _was_blocked[0] = True
-                    _throttled[0] = True
-                    break
-                if sig and (sig.get("blocked") or sig.get("status") in (502, 503, 504)):
-                    _was_blocked[0] = True
-
-                if sig and sig.get("status") == 400 and _ep_malformed:
+                if kind == "live" and sig.get("status") == 400 and _ep_malformed:
+                    kind = "dead"
+                if kind == "live":
+                    _found(0, sig, base, path)
+                    _misses.pop(_guess, None)       # it does lead somewhere
+                    return
+                if _guess and kind == "dead":
+                    _misses[_guess] = _misses.get(_guess, 0) + 1
+                (own_kinds if stated else other_kinds).add(kind)
+                if kind == "busy":
+                    _busy.add(base)
                     continue
-
-                _ha = _root_anchor(_pbase) if (sig and sig.get("is_html")
-                                          and 200 <= (sig.get("status") or 0) < 300) else None
-                if _is_live_ep(sig, bl, home_anchor=_ha):
-
-                    full_ep = _probe_path
-
-                    _cst, _chp = _canon_target(sig, _pbase.split("://", 1)[1], full_ep)
-                    _canon_h = _chp.split("/", 1)[0] or h
-                    _canon_ep = ("/" + _chp.split("/", 1)[1]) if "/" in _chp else "/"
-                    with lock:
-                        live.append((_canon_ep, _canon_h, _cst, interesting, src_url))
-                        _cb["bsl"] = 0
-                        _cb["adelay"] = max(_base_delay, _cb["adelay"] * 0.5)
+                if kind in ("dead", "same") and (stated or (is_api_shape and kind == "dead")) \
+                        and _ask_options(h, base, path):
+                    _misses.pop(_guess, None)
                     return
-
-                if (is_api_shape and sig and sig.get("status") == 404 and not sig.get("blocked")
-                        and (h, prefix) not in _opt_done
-                        and (h in _opt_hosts or len(_opt_hosts) < _OPT_HOST_CAP)):
-                    _opt_done.add((h, prefix))
-                    _opt_hosts.add(h)
-                    _ost = _opt_exists(h, "", _probe_path, base_override=_auth)
-                    if _ost:
-                        full_ep = _probe_path
-                        with lock:
-                            live.append((full_ep, _pbase.split("://", 1)[1], _ost, interesting, src_url))
-                            _cb["bsl"] = 0
-                            _cb["adelay"] = max(_base_delay, _cb["adelay"] * 0.5)
-                        return
-                if (FILL_ID in ep and not prefix and (fixed_host or h == src_host) and sig
-                        and sig.get("status") == 404 and not sig.get("blocked")
-                        and _routed_404(f"{_pbase}{_probe_path}")):
+                if stated and kind == "same":
                     with lock:
-                        unverified.append((t("[muhtemelen var] ", "[probably exists] ") + templates.get(ep, ep), src_url or ""))
-                    return
+                        same_answer.append((prefix + templates.get(ep, ep) if path != ep else templates.get(ep, ep),
+                                            sig.get("orig_status") or sig.get("status"), src_url or "", ep))
+                    _wall = _wall or sig.get("status") in (401, 403)
+                if stated and kind == "dead" and judge.own_404(base, path, sig):
+                    own_kinds.add("maybe")
+
+        no_answer = own_kinds & {"busy", "none", "blocked", "unknown"}
+        if not no_answer and (not own_kinds - {"dead"}) and (not own_kinds or is_cdn_or_static_host(own)):
+            no_answer = other_kinds & {"busy", "blocked"} or (other_kinds if other_kinds == {"none"} else set())
         with lock:
-
-            if _was_blocked[0]:
-
-                _bhost = fixed_host or (tried[0] if tried else (src_host or ""))
-                blocked.append((ep, _bhost, src_url or ""))
+            if no_answer and not last:
+                later.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
+            if no_answer & {"busy", "blocked"}:
                 _cb["bsl"] += 1
-
                 _cap = max(max_adaptive_delay, _base_delay)
                 _ramp = _base_delay + (_cb["bsl"] // _CB_RAMP_EVERY) * _CB_RAMP_STEP
                 _cb["adelay"] = min(_cap, _ramp)
-
-                if _cb["bsl"] >= _CB_HARD_TRIP and _cb["adelay"] >= _cap:
+                if _cb["bsl"] >= _cb["limit"] and (last or _cb["adelay"] >= _cap):
                     _cb["tripped"] = True
-            elif not _got_response[0] and tried:
-
-                _bhost = fixed_host or (tried[0] if tried else (src_host or ""))
-                blocked.append((ep, _bhost, src_url or ""))
+            if no_answer:
+                if last:
+                    blocked.append((ep, own or (tried[0] if tried else ""), src_url or ""))
+            elif "same" in own_kinds:       # in same_answer already
+                if not fixed_host and src_host:
+                    lost.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
+            elif "maybe" in own_kinds:
+                unverified.append((t("[muhtemelen var: kendi 404 yanıtı] ", "[probably exists: a 404 of its own] ")
+                                   + templates.get(ep, ep), src_url or ""))
+            elif not fixed_host and ep.startswith("/") and src_host and not second:
+                lost.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
+                undecided.append(lost[-1])
             elif FILL_ID in ep:     # a 404 may only mean "no such ID"
                 unverified.append((templates.get(ep, ep), src_url or ""))
+            elif methods.get(ep):   # GET cannot show a POST-only endpoint, and POST may change something
+                unverified.append((t(f"[JS'te {methods[ep]} ile çağrılıyor, GET ile görünmüyor] ",
+                                     f"[called with {methods[ep]} in the JS, not visible with GET] ")
+                                   + templates.get(ep, ep), src_url or ""))
             else:
                 dead.append(ep)
 
@@ -1594,6 +1531,96 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     blocked.append((_e, _h, _su))
                 except Exception:
                     pass
+    if later and not skip_requested():
+        _again, later = later, []
+        time.sleep(RETRY_PAUSE)
+        judge.new_round()
+        _cb.update(bsl=0, tripped=False, adelay=max(_base_delay, 0.3), limit=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            _futs = [(pool.submit(_verify, *a, last=True), a) for a in _again]
+            for _f, _a in _futs:
+                try:
+                    _f.result()
+                except Exception:
+                    blocked.append((_a[0], _a[4] or _a[1] or "", _a[3] or ""))
+
+    def _hidden_bases():
+        """The base URL can be hidden (behind a function, in a class of another file). Short addresses in the JS of the
+        site are tried as base URL with a few of its lost paths; one that works is used for all of them."""
+        called, opened, hints, by_host, budget = set(), {}, {}, {}, [2000]
+        for v in datastore.get_values("meta"):
+            if v.startswith("js_basehint="):
+                rank, b, h = v.split("=", 1)[1].split("|", 2)
+                hints.setdefault(h, []).append((rank, b.rstrip("/")))
+            elif v.startswith("js_candidate=") and "|jsluice_stringLiteral|" not in v:
+                called.add("/" + v.split("|", 4)[3].lstrip("/"))
+            elif v.startswith("js_openpath="):
+                n, p = v.split("=", 1)[1].split("|", 1)
+                opened[tuple(p.rsplit("|", 1))] = int(n)
+        for x in lost:
+            by_host.setdefault(x[1], []).append(x)
+
+        def _live_at(base, b, x):
+            if b and (x[0] == b or x[0].startswith(b + "/")):
+                return False
+            with lock:
+                budget[0] -= 1
+            sig = judge.ask(base, b + x[0])
+            if judge.verdict(base, b + x[0], sig) != "live":
+                return False
+            status, chp = _canon_target(sig, base.split("://", 1)[1], b + x[0])
+            with lock:
+                live.append(("/" + chp.partition("/")[2], chp.partition("/")[0], status, x[2], x[3]))
+                _done.add((x[0], x[3] or ""))
+            return True
+
+        def _try(host, base, b):
+            for x in samples[host][0 if base in full else 1]:
+                if budget[0] <= 0 or _cb["tripped"] or skip_requested():
+                    return None
+                if _live_at(base, b, x):
+                    return base, b, x
+            return None
+        samples, full = {}, {b.split("/", 3)[0] + "//" + b.split("/", 3)[2] for h in hints.values() for _r, b in h if "://" in b}
+        for host, xs in by_host.items():
+            ok = [x for x in xs if FILL_ID not in x[0] and "?" not in x[0] and x[0] not in methods and not changes_state(x[0])]
+            ok.sort(key=lambda x: (opened.get((x[0], host), 99), x[0] not in called, not x[2], x[0]))
+            samples[host] = ok[:24], ok[:max(3, min(12, 60 // max(1, len(set(hints.get(host, ()))))))]
+        tasks = []
+        for host in sorted(by_host, key=lambda h: -len(by_host[h])):
+            known = {p for _o, p in _bases_host.get(host, ())}
+            at = [f"https://{h}" for h in dict.fromkeys((www_host, domain, api_host))
+                  if h and datastore._host_in_scope(h)] if is_cdn_or_static_host(host) \
+                else [next((x[5] for x in by_host[host] if x[5]), None) or f"https://{host}"]
+            short = sorted(x for x in set(hints.get(host, ())) if "://" not in x[1])
+            tasks += [(n, host, base, b) for base in at for n, (_r, b) in enumerate(short) if b and b not in known and not changes_state(b)]
+            for n, (_r, b) in enumerate(sorted(x for x in set(hints.get(host, ())) if "://" in x[1])):     # written out: new Client("https://...")
+                o, _, b = b.partition("://")[2].partition("/")
+                if not datastore._host_in_scope(o.split(":")[0]):
+                    continue
+                o, b = f"https://{o}", b and "/" + b
+                if (o, b) not in _bases_host.get(host, ()) and (b or o != f"https://{host}") and not changes_state(b):
+                    tasks.append((n - 100, host, o, b))
+        tasks = [a[1:] for a in sorted(tasks, key=lambda a: a[0])]          # the likely ones of every host first
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            hits = [r for r in pool.map(lambda a: (a[0], _try(*a)), tasks) if r[1]]
+            more = [(base, b, x) for host, (base, b, first) in hits[:200] for x in by_host[host]
+                    if x is not first and not options_only(x[0])]
+            budget[0] = max(budget[0], len(more))
+            list(pool.map(lambda a: _live_at(*a), more))
+
+    if lost and not skip_requested() and not _cb["tripped"]:
+        try:
+            _hidden_bases()
+        except Exception:
+            log_exception("js_verify: search for hidden base URLs")
+    for _a in undecided:
+        if (_a[0], _a[3] or "") not in _done:
+            _verify(*_a, last=True, second=True)
+
+    same_answer = [x[:3] for x in dict.fromkeys(same_answer) if (x[3], x[2]) not in _done]
+    unverified.extend((f"[{st}: " + t("uydurma ada da aynı yanıt", "same answer for a made-up name") + "] " + e, su)
+                      for e, st, su in same_answer)
 
     def _san(x):
         return str(x if x is not None else "").replace("|", "%7C").replace("\n", "").replace("\r", "")
@@ -1614,11 +1641,11 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 with open(_os.path.join(raw_dir, "_js_endpoints_blocked.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(sorted(f"{_e}  <= {_h}" for _e, _h, _ in blocked)) + "\n")
         except Exception:
-            pass
+            log_exception("js_verify: the endpoint lists could not be written")
 
     return {"live": len(live), "dead": len(dead), "blocked": len(blocked),
             "rate_limited": rl_count[0], "circuit_broken": _cb_skipped[0],
-            "unverified": len(set(unverified)), "over_limit": len(_over)}
+            "unverified": len(set(unverified)), "over_limit": len(_over), "same_answer": len(same_answer)}
 
 def _host_of(url):
     try:
@@ -1885,7 +1912,7 @@ def _analyze_meta(datastore):
             continue
         if v.startswith("js_hash="):
             continue
-        if v.startswith("js_apibase="):
+        if v.startswith(("js_apibase=", "js_basehint=", "js_openpath=", "js_joined=")):
             continue
         if v.startswith(("status=", "favicon_size=", "favicon_md5=")):
             continue

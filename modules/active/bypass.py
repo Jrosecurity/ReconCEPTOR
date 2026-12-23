@@ -204,7 +204,7 @@ def _raw_fetch(scheme, host, port, raw_path, timeout=8, headers=None):
             conn = _hcl.HTTPSConnection(host, port or 443, timeout=timeout, context=_mkctx())
         else:
             conn = _hcl.HTTPConnection(host, port or 80, timeout=timeout)
-        h = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.2", "Accept": "*/*"}
+        h = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0", "Accept": "*/*"}
         if headers:
             h.update(headers)
         conn.request("GET", raw_path, headers=h)
@@ -310,7 +310,7 @@ def _try_bypass(base_url, path, sig, timeout=8):
     import urllib.request as _ureq
     import urllib.error as _uerr
     from core.ssl_context import make_ssl_context as _make_ssl
-    _verb_ua = "Mozilla/5.0 (compatible; ReconCEPTOR/1.2.2)"
+    _verb_ua = "Mozilla/5.0 (compatible; ReconCEPTOR/1.3.0)"
     _ctx = _make_ssl()
 
     class _NoRedir(_ureq.HTTPRedirectHandler):

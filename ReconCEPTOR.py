@@ -55,7 +55,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.2.2{RS}
+{RS}{W}                                                                           v1.3.0{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.2.2 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.3.0 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.2.2 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.3.0 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -400,12 +400,12 @@ def build_parser():
                              "0 = use default (16MB)."))
     g_js.add_argument("--perm-max", type=int, default=0, metavar="N",
                       help=t("Permutation engine AZAMİ aday sayısı. Vars: 0 = otomatik "
-                             "(<20 sub=500, <100=1000, <300=2000, 300+=3000). "
+                             "(<20 sub=1500, <100=2500, <300=4000, 300+=5000). "
                              "Manuel override: 500-5000 aralığında. Yüksek = daha çok DNS istek, "
                              "daha çok kapsama; --threads ile DNS rate ayarla. "
                              "0=otomatik önerilir (hedef boyutuna göre dengeli)",
                              "MAX candidates for the permutation engine. Default: 0 = auto "
-                             "(<20 sub=500, <100=1000, <300=2000, 300+=3000). "
+                             "(<20 sub=1500, <100=2500, <300=4000, 300+=5000). "
                              "Manual override: 500-5000. Higher = more DNS requests, "
                              "more coverage; tune DNS rate with --threads. "
                              "0=auto recommended (balanced by target size)"))
@@ -745,7 +745,16 @@ def run_passive_module(name, fn, domain, ds, progress, delay):
         progress.finish(f"passive:{name}", "error", str(e))
         return
     status = result.get("status", "error")
-    values = result.get("values", [])
+    values = list(result.get("values", []))
+    unsure = [h for h in result.get("unsure", []) if ds._host_in_scope(h)]
+    if unsure:          # names from expired certificates: keep the ones that still exist in DNS
+        from utils.dns_utils import existing_names
+        progress.info(t(f"crt.sh: süresi dolmuş sertifikalardan {len(unsure)} ek ad DNS'te aranıyor",
+                        f"crt.sh: checking {len(unsure)} extra names from expired certificates in DNS"))
+        alive = existing_names(unsure, domain)
+        values += alive
+        _n = t(f"eski sertifika: {len(alive)}/{len(unsure)} tutuldu", f"expired certs: kept {len(alive)}/{len(unsure)}")
+        result["note"] = ", ".join(x for x in (result.get("note"), _n) if x)
     if status == "error":
 
         err = result.get("error", "hata")
@@ -1522,8 +1531,34 @@ def main():
                     "💡 If any step (tool / SSRF / discovery / JS) takes too long, press Ctrl+K → "
                     "it is skipped, its partial findings are kept and fed to the pipeline"))
 
+        _ct = {"done": False}
+        def _ct_recursive():
+            """Before httpx/katana, so that they see the new names too."""
+            if _ct["done"]:
+                return
+            _ct["done"] = True
+            reset_skip()
+            try:
+                from modules.passive.sources import module_crtsh_recursive
+                _known_subs = ds.get_values("subdomain")
+                if not _known_subs:
+                    return
+                prog.start("passive:crtsh-recursive")
+                _rec = module_crtsh_recursive(domain, _known_subs, cap=25)
+                _rvals = _rec.get("values", []) if isinstance(_rec, dict) else []
+                _radded = sum(1 for _v in _rvals if ds.add("subdomain", _v, "crtsh_recursive"))
+                prog.finish("passive:crtsh-recursive", "ok" if _radded else "empty",
+                            t(f"{_radded} yeni sub ({_rec.get('note','')})",
+                              f"{_radded} new subs ({_rec.get('note','')})"))
+            except Exception as _e:
+                try:
+                    prog.finish("passive:crtsh-recursive", "error", str(_e))
+                except Exception:
+                    pass
+
         _perm = {"done": False, "wc": None, "wcips": None}
         def _perm_hook():
+            _ct_recursive()
             try:
                 _wc, _wcips = _detect_wildcard(domain)
             except Exception:
@@ -1552,7 +1587,7 @@ def main():
                             "errors out but the scan won't crash — other tools run normally."))
             XToolRunner(domain=domain, raw_dir=paths["raw"], datastore=ds,
                         progress=prog,
-                        config={"timeout_read": args.timeout_read,
+                        config={"timeout_read": args.timeout_read, "deep": args.mode == "deep",
                                 "nuclei_severity": args.nuclei_severity,
                                 "tool_timeout_mult": args.tool_timeout_mult,
                                 "tool_max_output_mb": args.tool_max_output_mb,
@@ -1573,23 +1608,7 @@ def main():
 
         if not _js_urls_mode and not ckpt.is_done("xtool"):
             reset_skip()
-
-            try:
-                from modules.passive.sources import module_crtsh_recursive
-                _known_subs = ds.get_values("subdomain")
-                if _known_subs:
-                    prog.start("passive:crtsh-recursive")
-                    _rec = module_crtsh_recursive(domain, _known_subs, cap=25)
-                    _rvals = _rec.get("values", []) if isinstance(_rec, dict) else []
-                    _radded = sum(1 for _v in _rvals if ds.add("subdomain", _v, "crtsh_recursive"))
-                    prog.finish("passive:crtsh-recursive", "ok" if _radded else "empty",
-                                t(f"{_radded} yeni sub ({_rec.get('note','')})",
-                                  f"{_radded} new subs ({_rec.get('note','')})"))
-            except Exception as _e:
-                try:
-                    prog.finish("passive:crtsh-recursive", "error", str(_e))
-                except Exception:
-                    pass
+            _ct_recursive()         # no external tool ran: nothing has called it yet
 
         ckpt.mark_done("xtool", ds)
 
@@ -1679,7 +1698,7 @@ def main():
         if "jsluice" in available_xtools and args.js and not _js_done and not _jsluice_offline:
             try:
                 from modules.xtool.runner import run_jsluice_from_meta
-                run_jsluice_from_meta(ds, prog, domain, timeout_sec=300)
+                run_jsluice_from_meta(ds, prog, domain, timeout_sec=300, js_store=_js_store)
             except Exception as e:
                 prog.error(t(f"jsluice post-JS hatası: {e}", f"jsluice post-JS error: {e}"))
                 _js_ok = False

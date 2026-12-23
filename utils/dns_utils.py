@@ -72,6 +72,8 @@ def dns_resolve_all(hostname: str, timeout: float = 5.0) -> list:
             try:
                 ans = _resolver.resolve(hostname, rdtype, lifetime=timeout)
                 ips.extend(str(r) for r in ans)
+            except dns.resolver.NXDOMAIN:       # the name does not exist: no AAAA either
+                break
             except Exception:
                 continue
         return list(dict.fromkeys(ips))
@@ -81,6 +83,32 @@ def dns_resolve_all(hostname: str, timeout: float = 5.0) -> list:
         return list({r[4][0] for r in results})
     except Exception:
         return []
+
+def exists_in_dns(hostname: str, timeout: float = 5.0) -> bool:
+    """False only when DNS clearly says there is no such name. A dangling CNAME exists (takeover candidate)."""
+    if not _HAS_DNS:
+        return bool(dns_resolve_all(hostname, timeout))
+    try:
+        _resolver.resolve(hostname, "A", lifetime=timeout)
+        return True
+    except dns.resolver.NXDOMAIN:
+        return get_cname(hostname, timeout) is not None
+    except Exception:
+        return True
+
+def existing_names(names, domain: str, workers: int = 30) -> list:
+    """Names that exist in DNS. Under a wildcard every name resolves, so names
+    that only give its addresses are dropped; a dangling CNAME or a timeout gives no address and is kept."""
+    from concurrent.futures import ThreadPoolExecutor
+    wild, wips = detect_wildcard(domain)
+    def ok(h):
+        if not exists_in_dns(h):
+            return False
+        ips = set(dns_resolve_all(h)) if wild else ()
+        return not ips or bool(ips - set(wips))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        res = list(pool.map(ok, names))
+    return [h for h, keep in zip(names, res) if keep]
 
 def get_cname(hostname: str, timeout: float = 5.0) -> str | None:
     if not _HAS_DNS:

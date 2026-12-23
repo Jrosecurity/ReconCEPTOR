@@ -3,11 +3,14 @@ import os
 import re
 import json
 import glob
+import hashlib
+import tempfile
 import threading
 from urllib.parse import urlparse as urlparse_module
 from core.runner import run_tool, RunResult, tool_exists
 from core.i18n import t
 from core.i18n import t as _t
+from core.normalizer import safe_host
 from core.parser import parse_output, split_typed
 
 _JSLUICE_STATIC_ASSET = re.compile(
@@ -79,7 +82,7 @@ _JSLUICE_OOXML_NS = re.compile(
 )
 
 _JSLUICE_URL_LIMIT_PER_BATCH = 50
-_JSLUICE_MAX_TOTAL_JS = 500
+_JSLUICE_MAX_TOTAL_JS = 5000
 
 def _jsluice_confidence_score(js_type, is_absolute, has_api_shape):
 
@@ -163,17 +166,13 @@ FFUF_WORDLISTS = [
 ]
 
 _BUNDLED_DNS_WL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dns_fallback.txt")
-DNS_WORDLISTS = [
-
-    "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt",
-    "/usr/share/seclists/Discovery/DNS/subdomains-top1million-20000.txt",
-    "/usr/share/seclists/Discovery/DNS/bitquark-subdomains-top100000.txt",
-
-    "/usr/share/wordlists/seclists/Discovery/DNS/subdomains-top1million-5000.txt",
-    "/usr/share/wordlists/seclists/Discovery/DNS/subdomains-top1million-20000.txt",
+_SECLISTS_DNS = ("/usr/share/seclists/Discovery/DNS/", "/usr/share/wordlists/seclists/Discovery/DNS/")
+_OWN_DNS_WL = os.path.expanduser("~/.config/reconceptor/dns_wordlist.txt")      # the user's own list comes first
+DNS_WORDLISTS = [_OWN_DNS_WL] + [
+    d + f for f in ("subdomains-top1million-20000.txt", "subdomains-top1million-5000.txt",
+                    "bitquark-subdomains-top100000.txt") for d in _SECLISTS_DNS] + [
     "/usr/share/dnsrecon/subdomains-top1mil.txt",
     "/usr/share/amass/wordlists/subdomains-top1mil-5000.txt",
-    os.path.expanduser("~/.config/reconceptor/dns_wordlist.txt"),
     _BUNDLED_DNS_WL,
 ]
 PUBLIC_RESOLVERS = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
@@ -196,6 +195,7 @@ class XToolRunner:
         self._live_file = None
         self._resolvers = None
         self._random_agent = bool(config.get("random_agent", False))
+        self._brute_done = False
         self._headless = bool(config.get("headless", False))
 
         self._js_browser_dl = bool(config.get("js_browser_dl", False))
@@ -278,6 +278,10 @@ class XToolRunner:
         _hook_done = False
         for phase in sorted(phases):
             tools = phases[phase]
+            # Both run massdns with the same words and resolvers: shuffledns is only needed if puredns brings nothing.
+            spare = "puredns" in tools and "shuffledns" in tools
+            if spare:
+                tools.remove("shuffledns")
             if phase == 0 and ("puredns" in tools or "shuffledns" in tools):
                 self._write_resolvers()
 
@@ -302,6 +306,11 @@ class XToolRunner:
             else:
                 for t in tools:
                     self._run_one(t)
+            if spare and self._brute_done:
+                self.progress.finish("xtool:shuffledns", "skipped",
+                                     _t("puredns aynı listeyi zaten denedi", "puredns already tried the same list"))
+            elif spare:
+                self._run_one("shuffledns")
             if phase == 1:
                 self._build_live_file()
 
@@ -362,7 +371,7 @@ class XToolRunner:
 
     def _first_existing(self, paths):
         for p in paths:
-            if os.path.exists(p):
+            if os.path.exists(p) and os.path.getsize(p):
                 return p
         return None
 
@@ -855,7 +864,7 @@ class XToolRunner:
                              RunResult(stdout=content, returncode=0, error=None))
 
     _JSLUICE_URL_LIMIT_PER_BATCH = 50
-    _JSLUICE_MAX_TOTAL_JS = 500
+    _JSLUICE_MAX_TOTAL_JS = 5000
 
     def _run_jsluice(self, name):
         if not tool_exists("jsluice"):
@@ -934,38 +943,32 @@ class XToolRunner:
         return t("boş — çıktı ve stderr yok (araç bir şey bulamadı)",
                  "empty — no output and no stderr (tool found nothing)")
 
-    def _run_shuffledns(self, name):
+    def _dns_brute(self, name, tool, cmd_for):
+        """Brute force with the first word list that exists; the user's own list wins."""
         wl = self._first_existing(DNS_WORDLISTS)
         if wl == _BUNDLED_DNS_WL:
             self.progress.warn(_t("seclists DNS wordlist yok → gömülü 482-label fallback kullanılıyor (daha dar). "
                                   "Tam brute kapsamı için: apt install seclists",
                                   "seclists DNS wordlist missing → using bundled 482-label fallback (narrower). "
                                   "For full brute coverage: apt install seclists"))
-        out = os.path.join(self.raw_dir, "shuffledns_raw.txt")
-        cmd = ["shuffledns", "-d", self.domain, "-w", wl, "-r", self._resolvers,
-               "-silent", "-mode", "bruteforce", "-o", out]
-        result = run_tool(cmd, timeout=self._to("shuffledns"), max_output_bytes=self._max_out)
+        out = os.path.join(self.raw_dir, f"{tool}_raw.txt")
+        result = run_tool(cmd_for(wl, out), timeout=self._to(tool), max_output_bytes=self._max_out)
         content = self._read_out_or_stdout(out, result)
         if not content:
-            self.progress.finish(name, "empty", self._diagnose_empty("shuffledns", result)); return
-        total = self._store("shuffledns", parse_output("shuffledns", content).values)
-        self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("veri","items"))
+            self.progress.finish(name, "empty", self._diagnose_empty(tool, result)); return
+        total = self._store(tool, parse_output(tool, content).values)
+        self._brute_done = bool(total)
+        self.progress.finish(name, "ok" if total else "empty",
+                             f"{total} " + t("veri", "items") + f" ({os.path.basename(wl)})")
+
+    def _run_shuffledns(self, name):
+        self._dns_brute(name, "shuffledns", lambda wl, out: [
+            "shuffledns", "-d", self.domain, "-w", wl, "-r", self._resolvers,
+            "-silent", "-mode", "bruteforce", "-o", out])
 
     def _run_puredns(self, name):
-        wl = self._first_existing(DNS_WORDLISTS)
-        if wl == _BUNDLED_DNS_WL:
-            self.progress.warn(_t("seclists DNS wordlist yok → gömülü 482-label fallback kullanılıyor (daha dar). "
-                                  "Tam brute kapsamı için: apt install seclists",
-                                  "seclists DNS wordlist missing → using bundled 482-label fallback (narrower). "
-                                  "For full brute coverage: apt install seclists"))
-        out = os.path.join(self.raw_dir, "puredns_raw.txt")
-        cmd = ["puredns", "bruteforce", wl, self.domain, "-r", self._resolvers, "-q", "-w", out]
-        result = run_tool(cmd, timeout=self._to("puredns"), max_output_bytes=self._max_out)
-        content = self._read_out_or_stdout(out, result)
-        if not content:
-            self.progress.finish(name, "empty", self._diagnose_empty("puredns", result)); return
-        total = self._store("puredns", parse_output("puredns", content).values)
-        self.progress.finish(name, "ok" if total else "empty", f"{total} " + t("veri","items"))
+        self._dns_brute(name, "puredns", lambda wl, out: [
+            "puredns", "bruteforce", wl, self.domain, "-r", self._resolvers, "-q", "-w", out])
 
     def _resolved_hosts_for_ports(self, cap=200):
         from urllib.parse import urlparse
@@ -1352,7 +1355,7 @@ class XToolRunner:
         if ck and "cookie" not in seen:
             seen.add("cookie")
             out += ["-H", f"Cookie: {ck}"]
-        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.2"
+        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0"
         ua = dh.get("User-Agent")
         if ua and ua != _BOT_UA and "user-agent" not in seen:
             out += ["-H", f"User-Agent: {ua}"]
@@ -1413,7 +1416,25 @@ class XToolRunner:
             return ".xml"
         return ".txt"
 
-def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="jsluice"):
+def _local_js(url, js_store, tmp_dir):
+    """The file the JS stage already downloaded (with its headers, session and retries), or None."""
+    from core.http_client import _js_cache_path
+    body = js_store.get(url) if js_store is not None else None
+    if not body:
+        path = _js_cache_path(url)
+        return path if path and os.path.exists(path) else None
+    path = os.path.join(tmp_dir, hashlib.sha1(url.encode("utf-8", "replace")).hexdigest() + ".js")
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(body)
+    return path
+
+
+def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="jsluice", js_store=None):
+    with tempfile.TemporaryDirectory(prefix="recon_jsl_") as tmp_dir:
+        _run_jsluice_from_meta(ds, progress, domain, timeout_sec, progress_name, js_store, tmp_dir)
+
+
+def _run_jsluice_from_meta(ds, progress, domain, timeout_sec, progress_name, js_store, tmp_dir):
     if not tool_exists("jsluice"):
         try:
             progress.start(progress_name,
@@ -1458,7 +1479,7 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             if v.startswith("js_candidate=") and "|jsluice_" in v:
                 parts = v.split("|", 4)
                 if len(parts) >= 4:
-                    already_seen_urls.add(parts[3])
+                    already_seen_urls.add((parts[3], safe_host(parts[2])))
     except Exception:
         pass
 
@@ -1472,18 +1493,23 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
 
     found_lines = []
     errors = 0
+    url_of = {}
     for i in range(0, len(js_urls), _JSLUICE_URL_LIMIT_PER_BATCH):
         batch = js_urls[i:i + _JSLUICE_URL_LIMIT_PER_BATCH]
-        cmd = [
-            "jsluice", "urls",
-            "-c", "5",
-            "-u",
-        ] + batch
+        args = []
+        for u in batch:
+            path = _local_js(u, js_store, tmp_dir)
+            if path:
+                url_of[path] = u
+            args.append(path or u)
+        cmd = ["jsluice", "urls", "-c", "5", "-u"] + args
         try:
             result = run_tool(cmd, timeout=timeout_sec)
         except Exception:
             errors += 1
             continue
+        if getattr(result, "error", None) and (getattr(result, "timed_out", False) or not result.stdout):
+            errors += 1
         if getattr(result, "stdout", None):
             found_lines.extend(result.stdout.splitlines())
 
@@ -1535,6 +1561,7 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             continue
         js_type = str(data.get("type", "unknown"))
         src_js = data.get("filename", "").strip()
+        src_js = url_of.get(src_js, src_js)
         method = str(data.get("method", "")).strip()
         qparams = data.get("queryParams") or []
         bparams = data.get("bodyParams") or []
@@ -1542,7 +1569,7 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             qparams = []
         if not isinstance(bparams, list):
             bparams = []
-        key = (url, js_type)
+        key = (url, js_type, safe_host(src_js))
         if key in seen_global:
             continue
         seen_global.add(key)
@@ -1664,7 +1691,7 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             except Exception:
                 pass
 
-        if safe_url in already_seen_urls:
+        if (safe_url, safe_host(src_js)) in already_seen_urls:
             skipped_dup += 1
             continue
 
@@ -1673,7 +1700,7 @@ def run_jsluice_from_meta(ds, progress, domain, timeout_sec=300, progress_name="
             if ds.add("meta", meta_val, "jsluice") is not None:
                 counts[conf] = counts.get(conf, 0) + 1
                 emitted += 1
-                already_seen_urls.add(safe_url)
+                already_seen_urls.add((safe_url, safe_host(src_js)))
         except Exception:
             pass
 

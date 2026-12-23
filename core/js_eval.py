@@ -4,6 +4,8 @@ Answers one question: which strings can this expression produce? Unknown parts b
 It is deliberately not a full parser: anything it does not understand evaluates to "{}".
 """
 import bisect
+import json
+import posixpath
 import re
 from array import array
 
@@ -34,12 +36,36 @@ _REQ_VERB = frozenset(("get", "post", "put", "patch", "delete", "request", "head
 _ITER = frozenset(("map", "forEach", "flatMap"))
 _BASE_KEYS = ("baseURL", "baseUrl", "prefixUrl")
 _REQ_KEY = frozenset(("url", "uri", "endpoint", "baseURL", "baseUrl"))
+_BASE_NAME = re.compile(r"(?i)(?:\w*_)?(?:api|base|backend|server|service|gateway|root|host|prefix)(?:_?(?:api|base|url|uri|path|host|root|prefix|"
+                        r"endpoint))+(?:_\w*)?$|(?-i:API|BASE|BACKEND|GATEWAY)$")
+_BASE_VALUE = re.compile(r"(?:https?://[\w.\-]+(?::\d+)?)?(?:/[\w.\-~]+){0,5}/?$")
+_OPEN_PART = re.compile(r"\{\}(?:\.\w{1,5})?$")
+_VERSION_PART = re.compile(r"v?\d+(?:\.\d+)+$|v\d+$", re.I)
+_SIMPLE_REGEX = re.compile(r"/(\^?(?:\\/|\[\\?/\])[+*]?\$?)/(g?)$")       # /^\//, /\/+$/, /\//g
+_HINT = re.compile(r"/[A-Za-z][\w\-]{1,30}(?:/[A-Za-z][\w\-]{1,30})?/?$")
+# where a short address is a page, a pattern or the request itself, not a base URL
+_NOT_BASE_KEY = frozenset(("path", "to", "href", "pathname", "redirect", "redirectTo", "route", "as", "from", "src", "action"))
+_JSON_POINTER = ("instancePath", "dataPath", "schemaPath")
+_HINT_KEY = frozenset(("root", "mount", "base", "prefix", "host", "server", "service", "endpoint", "useValue", "namespace"))
+_NOT_BASE_CALL = _REQ_VERB | _REQ_FN | frozenset(("push", "navigate", "startsWith", "endsWith", "includes", "indexOf", "test", "match",
+                                                  "require", "replace", "split", "assign", "pushState", "replaceState", "open"))
+# bundlers write imported JSON as JSON.parse('{"apiBase":"/svc"}')
+_JSON_TEXT = re.compile(r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.)*`)\s*\)""", re.S)
+_JSON_TOK = re.compile(r'''"((?:[^"\\]|\\.)*)"|([{}\[\],:])|(-?\d[\d.eE+\-]*)|(true|false|null)''')
 UNKNOWN = "{}"
 MAX_VALUES, MAX_CALLERS, MAX_LEN = 8, 400, 500
 
 
 class _Stop(Exception):
     pass
+
+
+def _is_general(g, x):
+    """Is g = "/users/{}" the address x = "/users/me" with the last value left open? Not for versions: "/api/v1"."""
+    a, b = g.split("?")[0].split("/"), x.split("?")[0].split("/")
+    first = 4 if x[:4] == "http" else 2                     # one known part of the path comes before it
+    return len(a) == len(b) and a != b and a[:first] == b[:first] and a[first - 1] not in ("", UNKNOWN) and all(
+        p == q or q and _OPEN_PART.match(p) and not _VERSION_PART.match(q) for p, q in zip(a, b))
 
 
 class JsEval:
@@ -49,13 +75,21 @@ class JsEval:
         self._functions()
         self._scopes()
         self._memo, self._active, self._depth = {}, set(), 0
+        self.loose, self._wide = False, {}  # loose: a default (id || "me", let page = 0) is one value of many
+        self.general = {}                   # "/users/me" -> "/users/{}", when "me" is only a default
         self._strings = None
+        self.found = None                   # every address of the file, kept by jsanalyzer
+        self.bases = []                     # base URLs given by an expression: {baseURL: HOST + "/v2"}
+        self.open_refs = set()              # (parent, name) of an unknown base: H.core.url + "/users" -> ("core", "url")
+        self.hints = {}                     # short addresses that may be a base URL -> how likely (lower: more)
+        self.named = {}                     # name -> {(parent, value)} of short addresses: {core: {url: "/svc"}}
 
     # ------------------------------------------------------------------ lexer
     def _lex(self):
         b, n, pos = self.blob, len(self.blob), 0
         K, V, P, names = [], [], array("L"), {}
         M, st = {}, []                       # bracket token -> matching token
+        self._out, self._pos = (K, V), P
 
         def push(k, v, p):
             K.append(k)
@@ -69,6 +103,11 @@ class JsEval:
                 if pos >= n:
                     break
             c = b[pos]
+            if c in "'\"`" and V[-4:] == ["JSON", ".", "parse", "("] and b[pos + 1:pos + 2] in ("{", "["):
+                m = _JSON_TEXT.match(b, pos)
+                if m and m.end() - pos < 300_000 and self._json(push, st, M, unescape(m.group(1)[1:-1]), pos):
+                    pos = m.end()
+                    continue
             if c == "`":
                 st.append(len(V))
                 push("o", "`(", pos)
@@ -112,6 +151,26 @@ class JsEval:
             push("o", "", n)
         self.K, self.V, self.P, self.M, self.n = K, V, P, M, len(V) - 3
 
+    def _json(self, push, st, M, text, pos):
+        """The tokens of the object in place of JSON.parse("...")."""
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        K, V = self._out
+        del K[-4:], V[-4:], self._pos[-4:]
+        st.pop()
+        inner = []
+        for m in _JSON_TOK.finditer(text):
+            kind = m.lastindex
+            if kind == 2 and m.group() in "{[":
+                inner.append(len(V))
+            elif kind == 2 and m.group() in "}]":
+                o = inner.pop()
+                M[o], M[len(V)] = len(V), o
+            push("soni"[kind - 1], m.group(kind), pos)
+        return True
+
     def _chunk(self, push, st, M, V, pos):
         m = _CHUNK.match(self.blob, pos)
         push("c", m.group(), pos)
@@ -132,6 +191,11 @@ class JsEval:
         i = bisect.bisect_right(self.P, pos) - 1
         return 0 <= i < self.n and self.K[i] in "scr" and (
             self.P[i] < pos < self.P[i] + len(self.V[i]) + (2 if self.K[i] == "s" else 0))
+
+    def is_literal(self, pos):
+        """Does a string or a template really start at this offset? Quotes inside a regex look like one."""
+        i = bisect.bisect_left(self.P, pos)
+        return i < self.n and self.P[i] == pos and (self.K[i] == "s" or self.V[i] == "`(")
 
     # ----------------------------------------------------------------- scopes
     def _expr_end(self, i):
@@ -207,6 +271,8 @@ class JsEval:
         self.calls, self.modules, self.exports, self.mcalls, self.defaults = {}, {}, {}, {}, {}
         top, br, decl, done, pending, class_name = 0, [], {}, set(), [], None
         self.class_names = {}
+        self.whole, cjs = {}, {}            # module.exports = <token>; module scope -> names of (module, exports)
+        self.props = {}                     # name -> values assigned to that property of any object: App.root = "/svc"
 
         def declare(s, name, w=None, prm=None):
             b = self.names[s].setdefault(name, [[], None])
@@ -269,6 +335,8 @@ class JsEval:
                     if K[key] in "nsi":
                         self.modules.setdefault(num_key(V[key]) if K[key] == "n" and V[key][:2] not in ("0x", "0b", "0o")
                                                 and not V[key].endswith("n") and "_" not in V[key] else V[key], top)
+                        if prm:
+                            cjs[top] = (V[prm[0]], V[prm[0] + 2] if prm[0] + 2 < prm[1] else None)
                 outer = par[top]
                 if kd == "F" and V[j - 1] == "constructor" and kind[outer] == "C":
                     name, outer = self.class_names.get(outer), par[outer]
@@ -316,6 +384,14 @@ class JsEval:
                 if v in _BASE_KEYS and nv == "=" and V[j - 2] == "defaults":
                     a = self._path_start(j - 4)
                     self.defaults["".join(V[a:j - 3])] = (j + 2, a)
+                own = cjs.get(fn[top]) if nv == "=" and V[j - 3] not in (".", "?.") else None
+                if own and v == "exports" and V[j - 2] == own[0]:
+                    self.whole[fn[top]] = j + (2 if V[j + 3] != "=" else 4)
+                elif own and V[j - 2] == own[1] and V[j + 2] != "void" and V[j + 3] not in ("=", "=>", ".") \
+                        and V[self.M.get(j + 2, j) + 1] != "=>":
+                    self.exports.setdefault(fn[top], {}).setdefault(v, j + 2)
+                if nv == "=" and V[j - 2] != "this" and len(v) > 2:
+                    self.props.setdefault(v, []).append(j + 2)
                 if nv == "=" and V[j - 2] == "this":
                     s = top
                     while s > 0 and kind[s] != "C":
@@ -422,7 +498,7 @@ class JsEval:
         writes, prm = self.names[s][name]
         vals = []
         if prm:
-            vals = self._from_callers(prm)
+            vals = self._from_callers(prm) or ([UNKNOWN] if self.loose else [])
         if not writes:
             return vals or [UNKNOWN]
         here = self.fn[self.sc[j]]
@@ -479,7 +555,7 @@ class JsEval:
 
     def _from_callers(self, prm):
         if len(prm) == 4:
-            if prm[3] in ("instancePath", "dataPath", "schemaPath"):      # ajv validators: JSON pointers, not URLs
+            if prm[3] in _JSON_POINTER:      # ajv validators: JSON pointers, not URLs
                 return []
             r = self._from_callers(prm[:3])
             return self._member(r, prm[3]) if r else []
@@ -556,22 +632,25 @@ class JsEval:
             if self.K[i] == "i" and V[i] == "class" and i in self.class_at:
                 return [("cls", self.class_at[i])], self.M.get(self.class_at[i], self.n) + 1
             if self.K[i] == "i" and V[i + 1] == "=>" or V[i] == "(" and V[self.M.get(i, self.n) + 1] == "=>" \
-                    or V[i] in ("function", "async", "class"):
+                    or V[i] in ("function", "async", "class") and self.K[i] == "i":        # not typeof x == "function"
                 return [("fn", i)], self._expr_end(i)
+            start = i
             a, i = self._add(i)
             while True:
                 v = V[i]
                 if v in ("||", "??"):
+                    known = UNKNOWN not in a and self._decide(start, i) is True         # o.base || "/default", and o.base is given
                     b, i = self._add(i + 1)
-                    a = self._merge([x for x in a if x != UNKNOWN], b)
+                    a = a if known else self._merge([x for x in a if x != UNKNOWN or self.loose], b)
                 elif v == "&&":
                     a, i = self._add(i + 1)
                 elif v == "?":
+                    pick = self._decide(start, i)
                     a, i = self._expr(i + 1)
                     if V[i] != ":":
                         return [UNKNOWN], self._expr_end(i)
                     b, i = self._expr(i + 1)
-                    return self._merge(a, b), i
+                    return self._merge(a, b) if pick is None else a if pick else b, i
                 elif self.K[i] == "o" and v and v not in _CLOSE and v not in (",", ";", ":", "=>", "=") and v not in _OPEN \
                         or v in ("in", "instanceof"):
                     _, i = self._add(i + 1)
@@ -582,6 +661,10 @@ class JsEval:
                     return a, i
         finally:
             self._depth -= 1
+
+    def _decide(self, _i, _end):
+        """True or False when the condition at i.._end is certain."""
+        return None
 
     def _add(self, i):
         a, i = self._unary(i)
@@ -603,7 +686,7 @@ class JsEval:
         if k == "s":
             return [unescape(v) if "\\" in v else v], i + 1
         if k == "n":
-            return [v], i + 1
+            return [UNKNOWN if self.loose else v], i + 1
         if k == "i":
             if v == "this":
                 return [("this", i)], i + 1
@@ -612,6 +695,10 @@ class JsEval:
             if V[i + 1] == "(" and v in _PASS_FN:
                 end = M.get(i + 1, self.n)
                 r = self._values_of(i + 2) if i + 2 < end else [UNKNOWN]
+                nxt = self._expr_end(i + 2)
+                if v == "URL" and nxt + 1 < end:            # new URL("users/list", "https://api.x.com/v2/")
+                    b = self._values_of(nxt + 1)
+                    r = [self._relative_to(x, b[0]) for x in r]
                 return [x if isinstance(x, str) else UNKNOWN for x in r], end + 1
             if V[i + 1] == "(" and K[i + 2] in "ns" and M.get(i + 1) == i + 3:
                 key = V[i + 2]
@@ -619,6 +706,8 @@ class JsEval:
                     key = num_key(key) if K[i + 2] == "n" else key
                 except ValueError:
                     pass
+                if self.modules.get(key) in self.whole:
+                    return self._values_of(self.whole[self.modules[key]]), i + 4
                 if self.modules.get(key) in self.exports:
                     return [("mod", self.modules[key])], i + 4
             return self._name(v, i), i + 1
@@ -649,6 +738,14 @@ class JsEval:
             return [UNKNOWN], i + 1
         raise _Stop()
 
+    @staticmethod
+    def _relative_to(x, base):
+        m = re.match(r"([a-z]+://[^/?#]+|\{\})(/[^?#]*)?", base) if isinstance(base, str) else None
+        if not m or not isinstance(x, str) or x == UNKNOWN or re.match(r"[a-z][a-z+.\-]*:|//", x, re.I):
+            return x
+        path = x if x.startswith("/") else posixpath.normpath((m.group(2) or "/").rpartition("/")[0] + "/" + x)
+        return m.group(1) + path + ("/" if x.endswith("/") and not path.endswith("/") else "")
+
     def _member(self, base, name):
         out = []
         for x in base:
@@ -671,6 +768,9 @@ class JsEval:
                         out = self._merge(out, self._values_of(f))
             if i is not None:
                 out = self._merge(out, self._values_of(i))
+        if not out and len(self.props.get(name, ())) in (1, 2, 3):
+            for f in self.props[name]:
+                out = self._merge(out, [x for x in self._values_of(f) if isinstance(x, tuple) or "/" in x])
         return out or [UNKNOWN]
 
     def _path_start(self, i):
@@ -736,6 +836,12 @@ class JsEval:
                     ar = self._args(o)
                     if len(ar) == 2 and K[o + 1] == "s":
                         a = self._merge([], [x.replace(ar[0][0], ar[1][0], 1 if name == "replace" else -1) for x in a])
+                    elif len(ar) == 2 and K[o + 1] == "r":
+                        rx = _REGEX.match(self.blob, self.P[o + 1])
+                        rx = rx and _SIMPLE_REGEX.match(rx.group())
+                        if rx:
+                            a = self._merge([], [re.sub(rx.group(1), lambda _m: ar[1][0], x, count=0 if rx.group(2) else 1)
+                                                 for x in a])
                 elif name == "freeze":
                     a = self._values_of(o + 1)
                 elif name not in _KEEP_CALLS:
@@ -743,7 +849,14 @@ class JsEval:
             elif v == "[" or v == "?." and V[i + 1] == "[":
                 i += v == "?."
                 end = M.get(i, self.n)
-                a = self._member(a, V[i + 1]) if K[i + 1] == "s" and end == i + 2 else [UNKNOWN]
+                if K[i + 1] == "s" and end == i + 2:
+                    a = self._member(a, V[i + 1])
+                else:           # ROUTES[name] where every caller passes a known name
+                    keys = [x for x in self._values_of(i + 1) if isinstance(x, str) and x != UNKNOWN] if K[i + 1] == "i" else []
+                    of, a = a, []
+                    for x in keys[:MAX_VALUES]:
+                        a = self._merge(a, [y for y in self._member(of, x) if y != UNKNOWN])
+                    a = a or [UNKNOWN]
                 i = end + 1
             elif v in ("(", "`(") or v == "?." and V[i + 1] == "(":
                 i += v == "?."
@@ -829,18 +942,67 @@ class JsEval:
     def _build_strings(self, limit):
         """(offset, text, is_request_argument) for every built string that contains a slash."""
         K, V, n, out, seen = self.K, self.V, self.n, [], set()
+        clients = set()                     # c = got.extend({prefixUrl: ...}); c("users")
+        for j in range(n):
+            if V[j] in ("create", "extend", "defaults") and V[j + 1] == "(" and V[j - 1] == "." and self._client(j + 1) is not None:
+                a = self._path_start(j)
+                if V[a - 1] == "=" and K[a - 2] == "i":
+                    clients.add(V[a - 2])
 
-        def run(i, req, whole, base=None):
+        def lead(i):
+            """The reference with which a built address starts."""
+            if V[i] == "`(" and V[i + 1] == "" and V[i + 2] == "${":
+                i += 3
+            path = [V[i]] if K[i] == "i" else []
+            while path and V[i + 1] in (".", "?.") and K[i + 2] == "i":
+                i += 2
+                path.append(V[i])
+            if path and len(path[-1]) > 2 and V[i + 1] in ("+", "}") and "location" not in path:
+                self.open_refs.add((path[-2] if len(path) > 1 else "", path[-1]))
+
+        def base_at(i):
             try:
-                vals = self._values_of(i) if whole else self._add(i)[0]
+                vals = self._values_of(i)
             except (_Stop, RecursionError, ValueError, IndexError):
                 return
             finally:
                 self._depth = 0
                 self._active.clear()
             for x in vals:
-                if base and isinstance(x, str) and x != UNKNOWN and not re.match(r"[a-z]+://|//", x):
-                    x = base.rstrip("/") + "/" + x.lstrip("/")
+                x = re.sub(r"^\{\}(?=/)", "", x) if isinstance(x, str) else ""
+                if len(x) > 1 and _BASE_VALUE.match(x) and "/" in x and x not in self.bases:
+                    self.bases.append(x)
+        opened = []
+
+        def values(i, whole, base):
+            try:
+                vals = self._values_of(i) if whole else self._add(i)[0]
+            except (_Stop, RecursionError, ValueError, IndexError):
+                return []
+            finally:
+                self._depth = 0
+                self._active.clear()
+            return [base.rstrip("/") + "/" + x.lstrip("/") if base and isinstance(x, str) and x != UNKNOWN
+                    and not re.match(r"[a-z]+://|//", x) else x for x in vals]
+
+        def run(i, req, whole, base=None):
+            vals = values(i, whole, base)
+            fixed = [x for x in vals if isinstance(x, str) and x[:1] in "/h" and x.count("/") > 1 and x not in self.general]
+            if fixed:
+                self.loose, self._memo, self._wide = True, self._wide, self._memo       # its values are remembered apart
+                try:
+                    wide = [g for g in values(i, whole, base) if isinstance(g, str) and UNKNOWN in g and g not in vals]
+                except Exception:                           # an extra: it never costs what is already found
+                    wide = []
+                finally:
+                    self.loose, self._memo, self._wide = False, self._wide, self._memo
+                for x in fixed:
+                    g = next((g for g in wide if _is_general(g, x)), None)
+                    if g:
+                        self.general[x] = g
+            for x in vals:
+                if isinstance(x, str) and x.startswith("{}/") and not base:
+                    lead(i)
                 if isinstance(x, str) and "/" in x and (x, req) not in seen:
                     seen.add((x, req))
                     out.append((self.P[i], x, req))
@@ -848,7 +1010,40 @@ class JsEval:
             if len(out) >= limit:
                 break
             k, v = K[j], V[j]
+            if (k == "s" or k == "c" and V[j + 1] == "${") and v[:1] == "/" and _HINT.match(v):
+                p, q = V[j - 1] if j else "", V[j + 1]
+                if not (p in (":", "=") and V[j - 2] in _NOT_BASE_KEY or p == "(" and V[j - 2] in _NOT_BASE_CALL
+                        or p in ("==", "===", "!=", "!==") or q in ("==", "===", ":")
+                        or p == "+" and q != "+"):          # added behind something: the end of an address, not its start
+                    rank = 0 if k == "c" or q in ("+", ".") else 1 if p in ("=", "=>", "return", "||", "??", "[", "?") \
+                        or p == ":" and (V[j - 2] in _HINT_KEY or _BASE_NAME.match(V[j - 2])) else 2
+                    self.hints[v] = min(rank, self.hints.get(v, 9))
+            elif k == "s" and V[j - 1] == ":" and V[j - 2] == "namespace" and _HINT.match("/" + v):     # Ember: "api/v1"
+                self.hints.setdefault("/" + v, 2)
+            if k == "o":
+                if v == "{":
+                    opened.append(j)
+                elif v == "}" and opened and self.M.get(opened[-1], n) <= j:
+                    opened.pop()
+            elif k in "is" and V[j + 1] in (":", "=") and K[j + 1] == "o" and j + 2 < n:
+                if K[j + 2] == "s":
+                    if len(v) > 2 and len(V[j + 2]) > 1 and "/" in V[j + 2] and _BASE_VALUE.match(V[j + 2]):
+                        o = opened[-1] if opened else 0
+                        o -= 2 if V[o - 1] == "(" and V[o - 2] == "freeze" else 0
+                        o -= 2 if o > 3 and V[o] == "freeze" and V[o - 1] == "." else 0
+                        parent = V[o - 2] if o > 1 and V[o - 1] in (":", "=") and K[o - 2] in "is" else ""
+                        self.named.setdefault(v, set()).add((parent, V[j + 2]))
+                elif _BASE_NAME.match(v) and len(self.bases) < 20:
+                    base_at(j + 2)
+            elif v in ("setBaseURL", "setBaseUrl", "setBasePath") and V[j + 1] == "(":
+                base_at(j + 2)
             if k == "i" and V[j + 1] == "(" and j + 2 < n:
+                if v in clients and V[j - 1] != ".":
+                    try:
+                        for b in self._bases(j, j + 1):
+                            run(j + 2, True, True, b)
+                    except (_Stop, RecursionError, ValueError, IndexError):
+                        pass
                 if v in _REQ_VERB and V[j - 1] in (".", "?.") and K[j - 2] == "i":
                     try:
                         a = self._path_start(j - 2)
@@ -857,7 +1052,8 @@ class JsEval:
                     except (_Stop, RecursionError, ValueError, IndexError):
                         pass
                 if v in _REQ_FN or v in _REQ_VERB and V[j - 1] in (".", "?."):
-                    if K[j + 2] == "i" and v not in _REQ_VERB or K[j + 2] == "o" and V[j + 2] == "(":
+                    if K[j + 2] == "i" and v not in _REQ_VERB or K[j + 2] == "o" and V[j + 2] in ("(", "`(") \
+                            or K[j + 2] == "s" and V[j + 3] == "+":
                         run(j + 2, True, True)
                 elif v == "open" and V[j - 1] == "." and V[j + 3] == ",":
                     run(j + 4, True, True)
@@ -871,6 +1067,6 @@ class JsEval:
             if (k in "si" or v in ("`(", "[", "(")) and k != "c":
                 p = V[j - 1] if j else ";"
                 if (p in _START_AFTER and K[j - 1] == "o" or not j or K[j - 1] == "i" and (p in _KW_BEFORE_EXPR or v == "`(")) \
-                        and self._is_candidate(j):
+                        and self._is_candidate(j) and not (p == ":" and V[j - 2] in _JSON_POINTER):
                     run(j, False, False)
         return out

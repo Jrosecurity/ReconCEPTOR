@@ -142,7 +142,7 @@ def _get_session():
         return _session
 
 _DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.2",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0",
     "Accept": "application/json, text/plain, */*",
 
     "Accept-Encoding": ("gzip, deflate, br" if _HAS_BROTLI else "gzip, deflate"),
@@ -162,7 +162,7 @@ def set_random_agent(enabled=True):
     if enabled:
         _DEFAULT_HEADERS["User-Agent"] = _r.choice(_UA_POOL)
     else:
-        _DEFAULT_HEADERS["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.2.2"
+        _DEFAULT_HEADERS["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.0"
     return _DEFAULT_HEADERS["User-Agent"]
 
 def parse_header_line(s):
@@ -357,6 +357,12 @@ def last_fetch_url():
 def last_fetch_status():
     return getattr(_LAST_STATUS, "code", None)
 
+def last_fetch_link():
+    """`Link` header of the last answer of this thread ("" if there was none)."""
+    return getattr(_LAST_STATUS, "link", None) or ""
+
+_ERROR_PAGES = (401, 403, 404)      # a login page or an application shell may be sent with these
+
 _RESOLVE_MAP = {}
 _orig_getaddrinfo = None
 _resolve_lock = threading.Lock()
@@ -452,9 +458,11 @@ def _js_cache_write(p, text):
             pass
 
 def get_text(url, timeout=None, retries=None, headers=None, expect_json=False,
-             max_bytes=None, use_cache=False) -> str | None:
+             max_bytes=None, use_cache=False, error_page=False) -> str | None:
+    """`error_page`: also return the body of a 401/403/404 answer (last_fetch_status() tells which)."""
     _LAST_STATUS.code = None
     _LAST_STATUS.url = None
+    _LAST_STATUS.link = None
 
     _cpath = _js_cache_path(url) if use_cache else None
     if _cpath:
@@ -484,8 +492,8 @@ def get_text(url, timeout=None, retries=None, headers=None, expect_json=False,
         fn = _get_requests
     else:
         fn = _get_urllib
-    _res = fn(url, host, timeout, retries, hdrs, expect_json, deadline, cap)
-    if _cpath and _res:
+    _res = fn(url, host, timeout, retries, hdrs, expect_json, deadline, cap, _ERROR_PAGES if error_page else ())
+    if _cpath and _res and _LAST_STATUS.code not in _ERROR_PAGES:
         _js_cache_write(_cpath, _res)
     return _res
 
@@ -497,7 +505,7 @@ def _complete(text, expect_json):
     return True
 
 def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
-                  cap=_DEFAULT_MAX_BYTES):
+                  cap=_DEFAULT_MAX_BYTES, keep=()):
     sess = _get_session()
     verify = not is_insecure()
     for attempt in range(retries):
@@ -515,12 +523,13 @@ def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
             code = resp.status_code
             _LAST_STATUS.code = code
             _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
-            if code in (400, 401, 403, 404, 410):
+            _LAST_STATUS.link = resp.headers.get("Link")
+            if code in (400, 401, 403, 404, 410) and code not in keep:
                 return None
             if code == 429 or code >= 500:
                 time.sleep(min(_backoff(attempt) + 1.0, max(0, deadline - time.time())))
                 continue
-            if code >= 400:
+            if code >= 400 and code not in keep:
                 return None
             try:
 
@@ -536,7 +545,7 @@ def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
     return None
 
 def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
-                  cap=_DEFAULT_MAX_BYTES):
+                  cap=_DEFAULT_MAX_BYTES, keep=()):
     sess = _get_cc_session()
     verify = not is_insecure()
 
@@ -585,12 +594,13 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
             code = resp.status_code
             _LAST_STATUS.code = code
             _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
-            if code in (400, 401, 403, 404, 410):
+            _LAST_STATUS.link = resp.headers.get("Link")
+            if code in (400, 401, 403, 404, 410) and code not in keep:
                 return None
             if code == 429 or code >= 500:
                 time.sleep(min(_backoff(attempt) + 1.0, max(0, deadline - time.time())))
                 continue
-            if code >= 400:
+            if code >= 400 and code not in keep:
                 return None
             try:
                 chunks, total = [], 0
@@ -617,7 +627,7 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
     return None
 
 def _get_urllib(url, host, timeout, retries, hdrs, expect_json, deadline,
-                cap=_DEFAULT_MAX_BYTES):
+                cap=_DEFAULT_MAX_BYTES, keep=()):
     ctx = make_ssl_context()
     for attempt in range(retries):
         if time.time() >= deadline:
@@ -634,6 +644,12 @@ def _get_urllib(url, host, timeout, retries, hdrs, expect_json, deadline,
                 return text
             time.sleep(min(_backoff(attempt), max(0, deadline - time.time())))
         except urllib.error.HTTPError as e:
+            if e.code in keep:
+                _LAST_STATUS.code, _LAST_STATUS.url = e.code, e.url
+                try:
+                    return _decode_urllib_body(e.read(cap), e.headers.get("Content-Encoding")).decode("utf-8", errors="replace") or None
+                except Exception:
+                    return None
             if e.code in (400, 401, 403, 404, 410):
                 return None
             time.sleep(min(_backoff(attempt) + 1.0, max(0, deadline - time.time())))

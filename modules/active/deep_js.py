@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse as _urlparse
 from core.http_client import get_text
 from core.js_eval import JsEval
+from core.js_parse import plain_escapes
 from core.url_constructor import classify_base_role
 from modules.active.spa_routes import extract_spa_routes as _extract_spa_routes
 from core.i18n import t
@@ -123,6 +124,11 @@ _RTKQ_BASE_URL = re.compile(
     """,
     re.VERBOSE | re.DOTALL
 )
+
+# b.query({query: e => `users/${e}`}), b.mutation({query: e => ({url: "users", method: "POST"})}): joined to baseUrl
+_RTKQ_ENDPOINT = re.compile(
+    r"""\.(?:query|mutation)\s*\(\s*\{\s*query\s*:\s*(?:\w+|\([^()]*\))\s*=>\s*(?:\(\s*\{[^{}]{0,80}?\burl\s*:\s*)?"""
+    r"""(?:"([\w\-./]{2,150})"|'([\w\-./]{2,150})'|`([\w\-./${}()]{2,200})`)(?:[^{}]{0,60}?\bmethod\s*:\s*["'](\w+)["'])?""")
 
 _GRAPHQL_ENDPOINT = re.compile(
     r"""
@@ -347,7 +353,7 @@ _PASCAL_ROUTE = re.compile(
     (?:^|[,{;])                          # object baslangici
     \s*
     (?:['"`])?                           # opsiyonel key quote
-    ([a-z][a-zA-Z0-9_]{1,40})            # camelCase key ($1)
+    ([a-zA-Z][a-zA-Z0-9_]{1,40})         # key ($1); PascalCase only if it names a route
     (?:['"`])?
     \s*:\s*
     (['"`])                              # acilis tirnagi ($2)
@@ -730,6 +736,7 @@ _BASE_URL_DEF = re.compile(
         | API_URL | API_BASE | API_BASE_URL | API_ENDPOINT | API_HOST | API_ROOT | API_PREFIX
         | BASE_URL | BASE_API | BACKEND_URL | SERVER_URL | SERVICE_URL
         | GATEWAY_URL | ROOT_URL | HOST_URL
+        | (?-i:API|BASE|BACKEND|GATEWAY|SERVER)     # n.d(t,{Z:()=>r});const r={API:"/gw/v2"}, used by other chunks
     )
     (?:['"])?
     \s*[:=]\s*
@@ -743,10 +750,14 @@ _BASE_URL_DEF = re.compile(
     re.VERBOSE | re.IGNORECASE
 )
 
+# "/shop/v2/", "/svc/api": a whole string that ends like this is a base URL, whatever holds it
+_BASE_LITERAL = re.compile(r"""(["'`])(/(?:[\w\-]{1,30}/){0,3}(?:v\d{1,2}(?:\.\d)?|api|rest|bff)/?)\1""")
+
 def _collect_base_urls(blob):
     _api = []
     _other = []
     seen = set()
+    blob = plain_escapes(blob).replace("\\/", "/")      # PHP writes "https:\\/\\/api.example.com"
     for m in _BASE_URL_DEF.finditer(blob):
         key = m.group(1)
         b = m.group(3)
@@ -763,7 +774,8 @@ def _collect_base_urls(blob):
             _api.append(b)
         else:
             _other.append(b)
-    return (_api + _other)[:6]
+    _literal = [m.group(2) for m in _BASE_LITERAL.finditer(blob)]
+    return (_api + [b for b in dict.fromkeys(_literal) if b not in seen][:6] + _other)[:20]
 
 def _sanitize_meta_field(text, max_len):
     if not text:
@@ -775,6 +787,7 @@ def _extract_candidates_from_blob(blob, src_js):
     if not blob or len(blob) < 20:
         return []
 
+    blob = plain_escapes(blob)
     seen_keys = set()
     candidates = []
 
@@ -903,6 +916,13 @@ def _extract_candidates_from_blob(blob, src_js):
                 if verb in match_prefix.lower() or verb in match_prefix:
                     _method_hint = verb.rstrip("(").lstrip(".")
                     break
+            _head = m.group(0)[:m.start(2) - m.start()]
+            _mt = re.search(r"(?i)open\s*\(\s*['\"](post|put|patch|delete)\b", _head) or (
+                regex in (_HTTP_CALL_LITERAL, _AXIOS_CONFIG) and re.match(
+                    r"(?i)(?:(?!fetch\s*\()[^;]){0,200}?\bmethod['\"]?\s*:\s*['\"](post|put|patch|delete)\b",
+                    blob[m.end():m.end() + 230])) or ("sendBeacon" in _head and re.match("(POST)", "POST"))
+            if _mt:
+                _method_hint += " method=" + _mt.group(1).upper()
             hint = _clean_hint(f"{_method_hint}: {url}")
             candidates.append((conf, "http_call", url, hint))
 
@@ -986,6 +1006,16 @@ def _extract_candidates_from_blob(blob, src_js):
         seen_keys.add(key)
         hint = _clean_hint(f"Next.js Server Action — POST route'a 'Next-Action: {_aid}' header'ı ile (auth/IDOR)")
         candidates.append(("low", "next_server_action", cand_display, hint))
+
+    for m in _RTKQ_ENDPOINT.finditer(blob):
+        path = re.sub(r"\$\{[^{}]*\}", "{}", m.group(1) or m.group(2) or m.group(3))
+        key = ("relative_base", path)
+        if path.startswith(("/", "{}", ".")) or "$" in path or not re.search(r"[A-Za-z]", path) or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        verb = (m.group(4) or "").upper()
+        candidates.append(("medium", "relative_base", "[relative] " + path,
+                           _clean_hint("RTK Query" + (" method=" + verb if verb not in ("", "GET") else ""))))
 
     for m in _RTKQ_BASE_URL.finditer(blob):
         base_url = m.group(2)
@@ -1115,6 +1145,8 @@ def _extract_candidates_from_blob(blob, src_js):
 
         has_slash = "/" in value
         key_hint = _key_signals_route(key_name)
+        if key_name[:1].isupper() and not (key_hint and has_slash):
+            continue
         stem = value.split("/", 1)[0]
 
         double_signal = has_slash and key_hint
@@ -1308,20 +1340,22 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
             for _rp, _fw in routes:
                 found_routes.append((_rp, js_url, _fw))
             for b in bases:
-                api_bases.setdefault(b, js_url)
+                api_bases.setdefault((b, _host_of_url(js_url)), js_url)     # two sites may have the same "/api/v2"
 
     workers = max(2, min(threads, len(js_urls)))
     reset_skip()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(as_completed([pool.submit(_process, u) for u in js_urls]))
 
-    seen = set()
+    seen = {}
     deduped = []
     for conf, pat, src, url_or_path, hint in found:
-        key = (pat, url_or_path)
-        if key in seen:
+        # The same relative path in the JS of two hosts is two endpoints (5 hosts at most).
+        _hosts = seen.setdefault((pat, url_or_path), set())
+        _h = "" if url_or_path.startswith(("http", "//")) else _host_of_url(src)
+        if _h in _hosts or len(_hosts) >= 5:
             continue
-        seen.add(key)
+        _hosts.add(_h)
         deduped.append((conf, pat, src, url_or_path, hint))
 
     _conf_rank = {"high": 0, "medium": 1, "low": 2}
@@ -1376,7 +1410,7 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
             pass
 
     _ext_bases = 0
-    for base, src in sorted(api_bases.items()):
+    for (base, _), src in sorted(api_bases.items()):
         safe_b = _sanitize_meta_field(base, 120)
         safe_s = _sanitize_meta_field(src, 200)
 

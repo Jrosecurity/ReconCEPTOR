@@ -4,6 +4,7 @@ Not a full JS parser. It understands exactly the constructs where regex guessing
   * the chunk-filename expression webpack emits (evaluated, not guessed)
   * whether the right-hand side of a DOM sink is a constant
 """
+import base64
 import re
 
 _TOK = re.compile(
@@ -27,6 +28,30 @@ def unescape(s):
         return re.sub(r"\\(u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", rep, s, flags=re.S)
     except (ValueError, OverflowError):
         return s
+
+
+_ATOB = re.compile(r"""\batob\(\s*(['"`])([A-Za-z0-9+/]{6,2000}={0,2})\1\s*\)""")
+_PLAIN = re.compile(r"(?<!\\)(\\\\?)(?:u00(2[fF6]|3[dD])|x(2[fF]))")
+
+
+def _plain_atob(m):
+    try:
+        text = base64.b64decode(m.group(2) + "=" * (-len(m.group(2)) % 4)).decode("ascii")
+    except ValueError:
+        return m.group(0)
+    return '"' + text + '"' if re.fullmatch(r"[ !#-&(-\[\]-_a-~]+", text) else m.group(0)
+
+
+def plain_escapes(s):
+    """\\u002F, \\x2F, \\u0026 and \\u003D (server-side JSON, Nuxt state, Go) as readable characters. A slash
+    becomes \\/ so that a regex literal keeps its end. Also for JSON inside a string (\\\\u002F).
+    atob("L2FwaQ==") becomes "/api"."""
+    if "atob(" in s:
+        s = _ATOB.sub(_plain_atob, s)
+    if "\\u00" not in s and "\\x2" not in s:
+        return s
+    return _PLAIN.sub(lambda m: {"2f": "\\/" if len(m.group(1)) == 1 else "/", "26": "&",
+                                 "3d": "="}[(m.group(2) or m.group(3)).lower()], s)
 
 
 def num_key(s):
@@ -217,6 +242,9 @@ _CHUNK_FN = re.compile(
     r"|\(?\s*(?P<b>" + _ID + r")\s*\)?\s*=>\s*(?P<bb>\{)?)"
     # webpack 4: function s(e){return i.p+"static/js/"+...}
     r"|function\s*" + r"(?:" + _ID + r")?\s*\(\s*(?P<c>" + _ID + r")\s*\)\s*(?P<cb>\{)(?=\s*return\s+" + _ID + r"\.p\s*\+)")
+# webpack 1-3: script.src=o.p+"static/js/"+e+"."+{0:"aa",1:"bb"}[e]+".js"
+_CHUNK_SRC = re.compile(r"\.src\s*=\s*(?=" + _ID + r"\.p\s*\+)")
+_MAP_KEY = re.compile(r"\}\s*\[\s*(" + _ID + r")\s*\]")
 _LOAD_CALL = re.compile(r"(?<![\w$])" + _ID + r"\.e\(\s*(?:(\d+(?:[eE]\d+)?)|\"([^\"\\]{1,120})\"|'([^'\\]{1,120})')\s*\)")
 
 
@@ -251,11 +279,16 @@ def webpack_chunk_files(content, extra_ids=(), limit=5000):
     out, understood, called = {}, False, None
     if extra_ids is not None and not isinstance(extra_ids, (set, frozenset)):
         extra_ids = set(extra_ids)
-    for m in _CHUNK_FN.finditer(content):
-        prm = m.group("a") or m.group("b") or m.group("c")
-        t = _Tokens(content, m.end(), 400_000)
+    makers = [(m.end(), m.group("a") or m.group("b") or m.group("c"), bool(m.group("ab") or m.group("bb") or m.group("cb")))
+              for m in _CHUNK_FN.finditer(content)]
+    for m in _CHUNK_SRC.finditer(content):
+        key = _MAP_KEY.search(content, m.end(), m.end() + 400_000)
+        if key:
+            makers.append((m.end(), key.group(1), False))
+    for start, prm, block in makers:
+        t = _Tokens(content, start, 400_000)
         try:
-            ast = _body(t, prm) if (m.group("ab") or m.group("bb") or m.group("cb")) else _ternary(t, prm)
+            ast = _body(t, prm) if block else _ternary(t, prm)
         except (_Bad, RecursionError):
             continue
         ids = set()

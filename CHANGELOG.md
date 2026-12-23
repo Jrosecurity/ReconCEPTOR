@@ -5,6 +5,43 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-23
+
+### Added
+- **JavaScript flow analysis (`core/js_flow.py`)** — a step-budgeted abstract
+  evaluator that follows a request address back through the functions, classes,
+  and objects that build it, evaluated once for every way a wrapper is reached
+  (call sites, instances, loops). This recovers endpoint URLs that pattern/regex
+  extraction alone misses — wrapper functions (`fetch(this.base + path)`),
+  constant/route tables, dotted references, dependency-injection and merge
+  helpers — while anything that cannot be known stays a placeholder (no
+  fabricated hosts). Work is bounded by steps, never by time, so pathological or
+  minified input cannot hang the scan; results are merged additively with the
+  existing regex findings and a failure falls back to whatever was found so far.
+- **Unified endpoint-existence oracle (`modules/active/live_judge.py`)** — one
+  rule for "does this endpoint exist?" across the JS verification stages: an
+  endpoint exists when the server answers it differently from made-up names at
+  the same location (differential comparison), so a blanket `401` login wall or
+  a generic error page is no longer mistaken for a live route. Rate-limit aware
+  (`429`/`503` backoff, honours `Retry-After`). Shared by endpoint verification,
+  reconstruction, and deep-JS verification.
+
+### Changed
+- Endpoint verification now delegates existence decisions to the shared oracle,
+  with extra patience for API/gateway-style hosts that serve only part of a path
+  set.
+
+### Fixed
+- Broader, more accurate JavaScript extraction (`core/js_eval.py`,
+  `core/js_parse.py`, `core/js_refs.py`) — module-federation manifests, framework
+  file-naming conventions, and base-URL likelihood scoring, with validator/schema
+  pointers no longer treated as URLs.
+- Discovered hostnames are checked for DNS existence (`utils/dns_utils.py`)
+  before use, dropping names that no longer resolve.
+- Passive source robustness (`modules/passive/sources.py`) — large crt.sh
+  responses are no longer truncated (busy domains kept all names), with retry
+  when a host-sorted result fills the row limit.
+
 ## [1.2.2] - 2026-12-21
 
 ### Fixed
