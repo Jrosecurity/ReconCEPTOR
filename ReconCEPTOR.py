@@ -55,7 +55,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.3.1{RS}
+{RS}{W}                                                                           v1.3.2{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.3.1 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.3.2 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.3.1 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.3.2 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -817,10 +817,12 @@ def main():
 
     if args.bypass and not args.discover:
         args.discover = True
-        print("\033[93m[i] --bypass, 403 hedeflerini bulmak icin --discover gerektirir → discovery otomatik acildi.\033[0m")
+        print("\033[93m[i] " + t("--bypass, 403 hedeflerini bulmak icin --discover gerektirir → discovery otomatik acildi.",
+                                  "--bypass needs --discover to find 403 targets → discovery auto-enabled.") + "\033[0m")
     if args.origin_verbose and not args.origin:
         args.origin = True
-        print("\033[93m[i] -ov (origin verbose) → --origin otomatik acildi.\033[0m")
+        print("\033[93m[i] " + t("-ov (origin verbose) → --origin otomatik acildi.",
+                                  "-ov (origin verbose) → --origin auto-enabled.") + "\033[0m")
     if args.patient:
         args.tool_timeout_mult = max(args.tool_timeout_mult, 4.0)
     if args.no_tool_timeout:

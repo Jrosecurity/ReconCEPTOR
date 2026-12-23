@@ -85,14 +85,17 @@ def check_cors(live_urls, datastore, progress, threads=20, limit=500):
         if acao and acao.strip() == _EVIL_ORIGIN:
             if creds:
                 level = "critical"
-                detail = "keyfi Origin yansitiliyor + credentials:true (kimlikli veri sizar)"
+                detail = t("keyfi Origin yansitiliyor + credentials:true (kimlikli veri sizar)",
+                           "arbitrary Origin reflected + credentials:true (authenticated data leaks)")
             else:
                 level = "medium"
-                detail = "keyfi Origin yansitiliyor (kimliksiz veri okunabilir)"
+                detail = t("keyfi Origin yansitiliyor (kimliksiz veri okunabilir)",
+                           "arbitrary Origin reflected (unauthenticated data readable)")
 
         elif acao and acao.strip() == "*" and creds:
             level = "low"
-            detail = "ACAO:* + credentials:true (hatali config; tarayici bloklar ama incele)"
+            detail = t("ACAO:* + credentials:true (hatali config; tarayici bloklar ama incele)",
+                       "ACAO:* + credentials:true (invalid config; browser blocks but inspect)")
 
         if level:
             with lock:
@@ -108,7 +111,8 @@ def check_cors(live_urls, datastore, progress, threads=20, limit=500):
             if a2 and a2.strip() == sub_evil:
                 cr2 = (c2 or "").strip().lower() == "true"
                 lvl = "critical" if cr2 else "medium"
-                det = ("substring/suffix-match: hedef-host iceren keyfi Origin yansitiliyor"
+                det = (t("substring/suffix-match: hedef-host iceren keyfi Origin yansitiliyor",
+                         "substring/suffix-match: arbitrary Origin containing target-host is reflected")
                        + (" + credentials:true" if cr2 else ""))
                 with lock:
                     found.append((lvl, base, det))
@@ -119,7 +123,7 @@ def check_cors(live_urls, datastore, progress, threads=20, limit=500):
         if a3 and a3.strip().lower() == "null":
             cr3 = (c3 or "").strip().lower() == "true"
             lvl = "critical" if cr3 else "low"
-            det = "null Origin kabul ediliyor" + (" + credentials:true (sandboxed iframe sizar)" if cr3 else " (dusuk risk)")
+            det = t("null Origin kabul ediliyor", "null Origin is accepted") + (t(" + credentials:true (sandboxed iframe sizar)", " + credentials:true (sandboxed iframe leaks)") if cr3 else t(" (dusuk risk)", " (low risk)"))
             with lock:
                 found.append((lvl, base, det))
                 datastore.add("meta", f"cors={lvl}|{base}|{det}", "cors")

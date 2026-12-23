@@ -367,7 +367,7 @@ def print_report(analysis):
                 for label, src, snip in items:
                     print(f"    {C['white']}{label}{C['reset']}  {C['gray']}{src}{C['reset']}")
                     if snip:
-                        print(f"        {C['gray']}kod: …{snip}{C['reset']}")
+                        print(f"        {C['gray']}" + _L("kod: ", "code: ") + f"…{snip}{C['reset']}")
                     _hint = _js_test_hint(cat, label)
                     if _hint not in _seen_hints:
                         print(f"        {C['cyan']}{_hint}{C['reset']}")
@@ -531,7 +531,7 @@ def print_report(analysis):
             print(f"    {col}[{tag}]{C['reset']} {C['red']}{ip}{C['reset']} "
                   f"{C['gray']}(skor {score}){C['reset']}")
             if details:
-                print(f"        {C['gray']}" + _L("sinyaller: ", "signals: ") + f"{details}{C['reset']}")
+                print(f"        {C['gray']}" + _L("sinyaller: ", "signals: ") + f"{_origin_signals_disp(details)}{C['reset']}")
             if srcs:
                 print(f"        {C['gray']}" + _L("kaynaklar: ", "sources: ") + f"{srcs}{C['reset']}")
 
@@ -1232,6 +1232,23 @@ def _dnsintel_detail(cat, f1, f2, f3=""):
         return "info", "🔎", f"NS: {provider}", tr, en
     return "info", "🔎", f"DNS intel: {cat}", f"DNS intel: {cat} {f1} {f2}", f"DNS intel: {cat} {f1} {f2}"
 
+def _origin_signals_disp(details):
+    if not details:
+        return details
+    _en = details
+    for _tr_tok, _en_tok in (
+        ("SERVER-ESLESTI", "SERVER-MATCHED"),
+        ("FAVICON-ESLESTI", "FAVICON-MATCHED"),
+        ("ROBOTS-ESLESTI", "ROBOTS-MATCHED"),
+        ("SSL-SAN-ESLESTI", "SSL-SAN-MATCHED"),
+        ("SSL-CN-TAM", "SSL-CN-FULL"),
+        ("NO-SNI-DEFAULT-VHOST-SIZINTISI", "NO-SNI-DEFAULT-VHOST-LEAK"),
+        ("CERT-KANITI-YOK(CDN-edge-olabilir)", "NO-CERT-PROOF(may-be-CDN-edge)"),
+    ):
+        _en = _en.replace(_tr_tok, _en_tok)
+    _en = re.sub(r"(x\d+)-KAYNAK", r"\1-SOURCE", _en)
+    return _L(details, _en)
+
 def _supplychain_detail(risk, sc_type, sc_value, sc_reason):
     r = sc_reason.lower()
     tlabel_tr = "npm paketi" if sc_type == "package" else "harici script/CDN"
@@ -1370,7 +1387,7 @@ def _supplychain_detail(risk, sc_type, sc_value, sc_reason):
               f"3) Alone: informational/low. Chained: high.")
         return tr, en
 
-    if "belirsiz" in r or "kontrol edilemedi" in r:
+    if "belirsiz" in r or "kontrol edilemedi" in r or "uncertain" in r or "could not check" in r:
         tr = (f"🟡 DURUM BELİRSİZ — '{sc_value}' paketinin npm'deki durumu doğrulanamadı (ağ/rate-limit). "
               f"Manuel kontrol et: https://www.npmjs.com/package/{sc_value} — 404 ise dependency confusion adayı.")
         en = (f"🟡 STATUS UNKNOWN — could not verify '{sc_value}' on npm (network/rate-limit). Check manually: "
@@ -1782,7 +1799,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.3.1 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.3.2 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
@@ -2283,19 +2300,19 @@ def _html_dataset(analysis):
             if len(p) >= 2:
                 _tag, _bhost = p[0], p[1]
                 _cnt = p[2] if len(p) > 2 else "?"
-                _sev = "high" if _tag == "WAF-BLOKLU" else ("low" if _tag == "KISMİ" else "medium")
+                _sev = "high" if _tag == "WAF_BLOCKED" else ("low" if _tag == "PARTIAL" else "medium")
                 _dt = {
-                    "WAF-BLOKLU": _L(f"🚫 {_cnt} JS WAF/CF-bloklu → tarayıcıda (challenge geçilmiş) topla, --js-urls ile besle",
-                                     f"🚫 {_cnt} JS WAF/CF-blocked → collect in browser (challenge passed), feed via --js-urls"),
-                    "ÇEKİLEMEDİ": _L(f"⚪ {_cnt} JS çekilemedi (WAF kanıtı YOK — çoğu 404/ölü/ağ-hatası)",
-                                     f"⚪ {_cnt} JS unfetchable (no WAF evidence — mostly 404/dead/network)"),
-                    "KISMİ": _L(f"🟡 {_cnt} JS başarısız (host'un bazısı geldi — boş/hata olabilir)",
-                                f"🟡 {_cnt} JS failed (host partly worked — may be empty/error)"),
+                    "WAF_BLOCKED": _L(f"🚫 {_cnt} JS WAF/CF-bloklu → tarayıcıda (challenge geçilmiş) topla, --js-urls ile besle",
+                                      f"🚫 {_cnt} JS WAF/CF-blocked → collect in browser (challenge passed), feed via --js-urls"),
+                    "UNFETCHED": _L(f"⚪ {_cnt} JS çekilemedi (WAF kanıtı YOK — çoğu 404/ölü/ağ-hatası)",
+                                    f"⚪ {_cnt} JS unfetchable (no WAF evidence — mostly 404/dead/network)"),
+                    "PARTIAL": _L(f"🟡 {_cnt} JS başarısız (host'un bazısı geldi — boş/hata olabilir)",
+                                  f"🟡 {_cnt} JS failed (host partly worked — may be empty/error)"),
                 }.get(_tag, f"{_cnt} JS")
                 _tagL = {
-                    "WAF-BLOKLU": _L("WAF-BLOKLU", "WAF-BLOCKED"),
-                    "ÇEKİLEMEDİ": _L("ÇEKİLEMEDİ", "UNFETCHED"),
-                    "KISMİ": _L("KISMİ", "PARTIAL"),
+                    "WAF_BLOCKED": _L("WAF-BLOKLU", "WAF-BLOCKED"),
+                    "UNFETCHED": _L("ÇEKİLEMEDİ", "UNFETCHED"),
+                    "PARTIAL": _L("KISMİ", "PARTIAL"),
                 }.get(_tag, _tag)
                 add(type="js_blocked_host", value=_bhost, link=f"https://{_bhost}",
                     detail=f"[{_tagL}] " + _dt, priority=_sev, severity=_sev,
@@ -2413,7 +2430,7 @@ def _html_dataset(analysis):
             add(type="js_finding", value=label,
                 detail=_js_test_hint(cat, label),
                 source=(_sub_host(js_url) if js_url else ""),
-                extra=("kod: " + p[3]) if len(p) > 3 and p[3] else "",
+                extra=(_L("kod: ", "code: ") + p[3]) if len(p) > 3 and p[3] else "",
                 links=([js_url] if js_url.startswith("http") else []))
         elif k == "js_secret":
             p = body.split("|", 2)
@@ -2656,12 +2673,13 @@ def _html_dataset(analysis):
             srcs = p[4] if len(p) > 4 else ""
             sev = "critical" if verdict == "confirmed" else "high"
             tag = _L("DOĞRULANDI", "CONFIRMED") if verdict == "confirmed" else _L("OLASI", "LIKELY")
+            _sig = _origin_signals_disp(details)
             add(type="origin_verified", value=ip, severity=sev,
                 detail=_L(f"🎯 ORIGIN IP [{tag}] (skor {score}) — CDN/WAF arkasındaki GERÇEK sunucu, "
-                          f"hedef fingerprint'le doğrulandı. Sinyaller: {details}. Kaynaklar: {srcs}. "
+                          f"hedef fingerprint'le doğrulandı. Sinyaller: {_sig}. Kaynaklar: {srcs}. "
                           f"Doğrudan bağlanıp WAF'ı bypass etmeyi dene.",
                           f"🎯 ORIGIN IP [{tag}] (score {score}) — the REAL server behind CDN/WAF, "
-                          f"verified against the target fingerprint. Signals: {details}. Sources: {srcs}. "
+                          f"verified against the target fingerprint. Signals: {_sig}. Sources: {srcs}. "
                           f"Try connecting directly to bypass the WAF."),
                 source="origin")
         elif k == "favicon_origin":

@@ -567,17 +567,23 @@ def _priority(score, signals):
     return "low"
 
 INTERESTING_PORTS = {
-    "21": "FTP — cleartext", "22": "SSH", "23": "Telnet — cleartext", "25": "SMTP",
-    "445": "SMB — kritik", "3306": "MySQL", "5432": "PostgreSQL",
-    "6379": "Redis — auth olmayabilir", "8080": "HTTP-alt — staging?",
-    "8443": "HTTPS-alt", "8888": "Admin panel?", "9200": "Elasticsearch — auth?",
-    "27017": "MongoDB — auth?", "5601": "Kibana", "15672": "RabbitMQ UI",
+    "21": ("FTP — cleartext", "FTP — cleartext"), "22": ("SSH", "SSH"),
+    "23": ("Telnet — cleartext", "Telnet — cleartext"), "25": ("SMTP", "SMTP"),
+    "445": ("SMB — kritik", "SMB — critical"), "3306": ("MySQL", "MySQL"),
+    "5432": ("PostgreSQL", "PostgreSQL"),
+    "6379": ("Redis — auth olmayabilir", "Redis — auth may be missing"),
+    "8080": ("HTTP-alt — staging?", "HTTP-alt — staging?"),
+    "8443": ("HTTPS-alt", "HTTPS-alt"), "8888": ("Admin panel?", "Admin panel?"),
+    "9200": ("Elasticsearch — auth?", "Elasticsearch — auth?"),
+    "27017": ("MongoDB — auth?", "MongoDB — auth?"), "5601": ("Kibana", "Kibana"),
+    "15672": ("RabbitMQ UI", "RabbitMQ UI"),
 }
 
 def _analyze_ports(datastore):
     out = []
     for e in datastore.get_all("port"):
-        note = INTERESTING_PORTS.get(e["value"], "")
+        _note_pair = INTERESTING_PORTS.get(e["value"])
+        note = t(*_note_pair) if _note_pair else ""
         out.append({"port": e["value"], "sources": e["sources"],
                     "note": note, "flag": bool(note)})
     out.sort(key=lambda x: (not x["flag"], int(x["port"]) if x["port"].isdigit() else 99999))

@@ -1478,8 +1478,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             if _content_bytes >= js_byte_cap - 1024:
                 datastore.add("meta",
                     f"js_finding=warning|truncated|{_m(jsurl)}|"
-                    f"JS dosyasi {js_byte_cap//1024//1024}MB sinirinda kesildi; "
-                    f"son endpoint'ler kayip olabilir (--js-max-mb ile artir)",
+                    + t(f"JS dosyasi {js_byte_cap//1024//1024}MB sinirinda kesildi; son endpoint'ler kayip olabilir (--js-max-mb ile artir)",
+                        f"JS file truncated at {js_byte_cap//1024//1024}MB limit; last endpoints may be lost (increase with --js-max-mb)"),
                     "jsanalyzer")
             _harvest_emails(content, domain, datastore, lock)
             clen = len(content)
@@ -1717,7 +1717,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
 
     if not _ja_offline:
         for _h, _urls in _fail_by_host.items():
-            _tag = ("WAF-BLOKLU" if _waf else "ÇEKİLEMEDİ") if _h in _blocked_hosts else "KISMİ"
+            _tag = ("WAF_BLOCKED" if _waf else "UNFETCHED") if _h in _blocked_hosts else "PARTIAL"
             datastore.add("meta", f"js_blocked_host={_m(_tag)}|{_m(_h)}|{len(_urls)}", "jsanalyzer")
 
     if raw_dir:
@@ -1747,10 +1747,11 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                        t("#   [throttle/429|5xx] veya [boş/throttle]=rate-limit/geçici/boş (daha yavaş / taze-IP / retry).", "#   [throttle/429|5xx] or [empty/throttle]=rate-limit/transient/empty (slower / fresh-IP / retry)."), ""]
                 for _h in sorted(_fail_by_host):
                     if _h in _blocked_hosts:
-                        _tag = "WAF-BLOKLU" if _waf else "ÇEKİLEMEDİ"
+                        _tag = "WAF_BLOCKED" if _waf else "UNFETCHED"
                     else:
-                        _tag = "KISMİ"
-                    _tagr = t(_tag, {"WAF-BLOKLU": "WAF-BLOCKED", "ÇEKİLEMEDİ": "UNFETCHED", "KISMİ": "PARTIAL"}.get(_tag, _tag))
+                        _tag = "PARTIAL"
+                    _tagr = t({"WAF_BLOCKED": "WAF-BLOKLU", "UNFETCHED": "ÇEKİLEMEDİ", "PARTIAL": "KISMİ"}.get(_tag, _tag),
+                              {"WAF_BLOCKED": "WAF-BLOCKED", "UNFETCHED": "UNFETCHED", "PARTIAL": "PARTIAL"}.get(_tag, _tag))
                     _bl.append(f"## [{_tagr}] {_h}  ({len(_fail_by_host[_h])} JS)")
                     for _fu in sorted(_fail_by_host[_h]):
                         _fc = _fs.get(_fu)

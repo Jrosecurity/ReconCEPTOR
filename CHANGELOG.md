@@ -5,6 +5,28 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-23
+
+### Fixed
+- `--lang en`: supply-chain packages whose npm status could not be verified
+  were shown as "🟢 SAFE" in English reports instead of "🟡 STATUS UNKNOWN"
+  (dependency-confusion candidate). The report now keys on the internal risk
+  state in both languages, so an uncertain package is never mislabeled as safe.
+- Monitor diff no longer reports spurious "new" findings when the scan language
+  changes between runs. Supply-chain, JS-secret and CORS diff keys now use the
+  language-stable fields (risk/type/identifier, source/value, level/URL) instead
+  of the translated description text. The baseline stamp is bumped accordingly,
+  so an existing baseline is treated as a clean first scan on upgrade.
+
+### Changed
+- English (`--lang en`) report/terminal localization gaps closed: CORS finding
+  details, interesting-port notes, origin-verification signal labels, the JS
+  truncation warning, the "code:" snippet prefix, origin candidate-filtering
+  messages and the `--bypass`/`-ov` auto-enable notices are now bilingual.
+- JS "unfetchable host" status tags stored in machine-readable output
+  (`report.json`/JSONL) are now language-neutral codes (`WAF_BLOCKED`/
+  `UNFETCHED`/`PARTIAL`); the human-facing badges stay localized.
+
 ## [1.3.1] - 2026-12-23
 
 ### Security

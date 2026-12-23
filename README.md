@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
 
-<p align="center"><strong>v1.3.1</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.3.2</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 

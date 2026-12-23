@@ -16,7 +16,7 @@ except Exception:
 
 _VERIFY_TOKENS = {
     "google-site-verification": ("Google Workspace/Search Console", None),
-    "ms=ms": ("Microsoft 365 (eski MS= format)", None),
+    "ms=ms": ("Microsoft 365 (legacy MS= format)", None),
     "ms-domain-verification": ("Microsoft 365", None),
     "facebook-domain-verification": ("Meta Business Manager", None),
     "atlassian-domain-verification": ("Atlassian (Jira/Confluence/Bitbucket)", "{org}.atlassian.net"),

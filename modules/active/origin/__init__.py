@@ -47,7 +47,8 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
         if fp.get("cert_cn"):
             _v(f"    cert CN: {fp['cert_cn']}")
     if not (fp.get("title") or fp.get("body_hash") or fp.get("favicon_md5") or fp.get("cert_cn")):
-        _warn("origin: hedef fingerprint'i bos (site erisilemez?) — dogrulama zayif olabilir")
+        _warn(t("origin: hedef fingerprint'i bos (site erisilemez?) — dogrulama zayif olabilir",
+                "origin: target fingerprint is empty (site unreachable?) — verification may be weak"))
 
     _v(t("2/4 Aday IP'ler toplanıyor (ücretsiz kaynaklar + key'li kaynaklar + ReconCEPTOR verisi)...", "2/4 Collecting candidate IPs (free sources + keyed sources + ReconCEPTOR data)..."))
     cand_map = _cand.collect_candidates(domain, datastore, progress if verbose else None)
@@ -66,10 +67,12 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
             pass
 
     if not cand_map:
-        _warn("origin: aday IP yok (once subdomain/favicon tarama gerekli)")
+        _warn(t("origin: aday IP yok (once subdomain/favicon tarama gerekli)",
+                "origin: no candidate IPs (run subdomain/favicon scan first)"))
         return result
     if verbose:
-        _v(f"    toplam {len(cand_map)} benzersiz aday IP bulundu")
+        _v(t(f"    toplam {len(cand_map)} benzersiz aday IP bulundu",
+             f"    {len(cand_map)} unique candidate IPs found in total"))
 
         by_src = {}
         for ip, srcs in cand_map.items():
@@ -78,13 +81,14 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
         for s, n in sorted(by_src.items(), key=lambda x: -x[1]):
             _v(f"      • {s}: {n} IP")
 
-    _v("3/4 CDN/WAF IP'leri eleniyor (origin olamaz)...")
+    _v(t("3/4 CDN/WAF IP'leri eleniyor (origin olamaz)...",
+         "3/4 Filtering out CDN/WAF IPs (cannot be origin)..."))
     all_ips = list(cand_map.keys())
     origin_ips, cdn_ips = _cdn.filter_cdn_ips(all_ips)
     result["cdn_filtered"] = len(cdn_ips)
     for ip, prov in cdn_ips:
         datastore.add("meta", f"origin_cdn={ip}|{prov or 'CDN'}", "origin")
-        _v(f"    ✗ {ip} → CDN ({prov}) — elendi")
+        _v(t(f"    ✗ {ip} → CDN ({prov}) — elendi", f"    ✗ {ip} → CDN ({prov}) — filtered out"))
 
     origin_ips.sort(key=lambda ip: -len(cand_map.get(ip, set())))
     if len(origin_ips) > _MAX_CANDIDATES:
@@ -93,7 +97,8 @@ def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=Fal
     _v(t(f"    {len(cdn_ips)} CDN IP elendi, {len(origin_ips)} origin adayı doğrulanacak", f"    {len(cdn_ips)} CDN IPs filtered, {len(origin_ips)} origin candidates to verify"))
 
     if not origin_ips:
-        _warn(f"origin: tum adaylar ({len(cdn_ips)}) CDN'e ait — dogrudan origin adayi yok")
+        _warn(t(f"origin: tum adaylar ({len(cdn_ips)}) CDN'e ait — dogrudan origin adayi yok",
+                f"origin: all candidates ({len(cdn_ips)}) belong to a CDN — no direct origin candidate"))
 
         keyed = any(s in ("securitytrails", "shodan-ssl", "shodan-host", "censys",
                           "zoomeye", "fofa", "virustotal", "netlas", "leakix", "whoisxml")

@@ -3,7 +3,7 @@ import os
 import json
 import time
 
-_BASELINE_VERSION = "2026-11-20-v3-security-categories"
+_BASELINE_VERSION = "2026-12-23-v4-lang-stable-metakeys"
 
 CATEGORIES = [
     ("subdomains",   "Yeni Subdomain",         "New Subdomain"),
@@ -68,6 +68,12 @@ def _meta_key(kind, value):
         return p[1] if len(p) > 1 else body
     if kind == "js_candidate_live":
         return p[1] if len(p) > 1 else body
+    if kind == "supplychain":
+        return f"{p[0]}|{p[1]}|{p[2]}" if len(p) > 2 else body
+    if kind == "js_secret":
+        return f"{p[1]}|{p[2]}" if len(p) > 2 else body
+    if kind == "cors":
+        return f"{p[0]}|{p[1]}" if len(p) > 1 else body
     return body
 
 def snapshot(analysis, datastore):

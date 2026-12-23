@@ -8,7 +8,7 @@ _PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 CONFIG_FILE = os.path.join(_PROJECT_ROOT, "config.yaml")
 
 EXAMPLE_CONFIG = """\
-# ReconCEPTOR v1.3.1 - Configuration
+# ReconCEPTOR v1.3.2 - Configuration
 # If a key is missing the related module is skipped; the scan keeps running.
 #   Chaos         : https://cloud.projectdiscovery.io
 #   Shodan        : https://account.shodan.io/register
