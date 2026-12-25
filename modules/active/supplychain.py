@@ -280,7 +280,7 @@ def check_sri(scripts):
     out = []
     for s in scripts:
         if s.get("cross_origin") and not s.get("sri"):
-            out.append({"url": s["url"], "reason": "harici script, integrity (SRI) hash'i yok"})
+            out.append({"url": s["url"], "reason": t("harici script, integrity (SRI) hash'i yok", "external script, no integrity (SRI) hash")})
     return out
 
 _NPM_CDN_PKG_RE = re.compile(
@@ -537,8 +537,9 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                     if p:
                         all_pkgs.add(p)
                 elif ref == "script":
-
                     all_cdn.add(ext_url)
+                    if ext_url.startswith("http://"):
+                        all_scripts.append({"url": ext_url, "sri": False, "cross_origin": True})
 
     all_pkgs = set(list(all_pkgs)[:_MAX_PKGS])
 
@@ -582,7 +583,8 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
 
     dep_conf = check_dependency_confusion(all_pkgs, timeout=timeout, threads=threads) if do_network else {}
     sri_missing = check_sri(all_scripts)
-    cdn_status = check_dangling_cdn(list(all_cdn)[:_MAX_CDN], timeout=timeout, threads=threads) if do_network else {}
+    _dangle_targets = list(dict.fromkeys(list(all_cdn) + [s["url"] for s in all_scripts if s.get("cross_origin")]))[:_MAX_CDN]
+    cdn_status = check_dangling_cdn(_dangle_targets, timeout=timeout, threads=threads) if do_network else {}
     typos = check_typosquat(all_pkgs)
     typo_map = {t["pkg"]: t for t in typos}
 
@@ -591,7 +593,11 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
     for pkg in sorted(all_pkgs):
         status = dep_conf.get(pkg, "unknown")
         if status == "unclaimed":
-            risk, reason = "red", t("npm'de SAHİPSİZ (404) → dependency confusion / RCE riski", "UNCLAIMED on npm (404) → dependency confusion / RCE risk")
+            if pkg in manifest_pkgs:
+                risk, reason = "red", t("npm'de SAHİPSİZ (404) → dependency confusion / RCE riski", "UNCLAIMED on npm (404) → dependency confusion / RCE risk")
+            else:
+                risk, reason = "yellow", t("npm'de YOK (404), manifest'te değil, bundle'dan çıkarıldı → build-alias ya da gerçek internal paket olabilir (DOĞRULA)",
+                                           "not on npm (404), not in a manifest, scraped from bundle → may be a build-alias or a real internal package (VERIFY)")
         elif pkg in typo_map:
             _tp = typo_map[pkg]
             risk, reason = "yellow", t(f"'{_tp['target']}' paketine çok benzer (typosquat? doğru paketi kullandığından emin ol)", f"very similar to package '{_tp['target']}' (typosquat? make sure you use the right package)")
@@ -644,7 +650,20 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
             seen_scripts.add(url)
             result["scripts"].append({
                 "url": url, "risk": "red",
-                "reason": "dangling CDN referansı (<link>/preload/harici) ÖLÜ (404) → saldırgan domain'i kapıp kod/stil enjekte edebilir",
+                "reason": t("dangling CDN referansı (<link>/preload/harici) ÖLÜ (404) → saldırgan domain'i kapıp kod/stil enjekte edebilir",
+                            "dangling CDN reference (<link>/preload/external) DEAD (404) → an attacker can claim the domain and inject code/styles"),
+                "sri": None, "cross_origin": True})
+
+    for url in all_cdn:
+        if url in seen_scripts:
+            continue
+        _full = url if url.startswith("http") else ("https:" + url if url.startswith("//") else "https://" + url)
+        if _cdn_host_match(_full, _COMPROMISED_CDN):
+            seen_scripts.add(url)
+            result["scripts"].append({
+                "url": url, "risk": "red",
+                "reason": t("BİLİNEN ele geçirilmiş/riskli CDN (geçmiş supply-chain olayı) → derhal kaldır",
+                            "KNOWN compromised/risky CDN (past supply-chain incident) → remove immediately"),
                 "sri": None, "cross_origin": True})
 
     for p, info in result["packages"].items():

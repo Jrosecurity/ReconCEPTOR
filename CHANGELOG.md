@@ -5,6 +5,30 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-25
+
+### Fixed
+- Supply chain: known-compromised CDNs (polyfill.io, bootcss, etc.) referenced
+  via import-maps, bare URLs or JS-discovered external refs were only flagged
+  when they appeared as an actual `<script>`/`<link>` tag. They are now matched
+  across every CDN reference, closing a false-negative that missed compromised
+  dependencies not written as script tags.
+- Supply chain: dead/dangling detection now also covers arbitrary cross-origin
+  `<script src>` hosts (not just known CDN hosts), so a dead third-party script
+  host open to takeover is no longer silently missed.
+- Supply chain: an `http://` (cleartext) external `.js` discovered from JS
+  references is now flagged as an HTTP/MITM risk; previously only dead/compromised
+  checks ran on those references.
+- `--lang en`: the dangling-CDN `<link>`/preload reason and the SRI-missing
+  reason were hardcoded Turkish; both are now bilingual.
+
+### Changed
+- Supply chain dependency-confusion severity is now gated on provenance:
+  a package that is unclaimed on npm (404) and declared in a dependency manifest
+  (package.json/lock) stays 🔴 high-confidence dependency-confusion, while one
+  only scraped from bundle JS (not in any manifest) is reported as 🟡 "may be a
+  build alias — verify" to avoid false RCE alarms on webpack/tsconfig aliases.
+
 ## [1.3.2] - 2026-12-23
 
 ### Fixed

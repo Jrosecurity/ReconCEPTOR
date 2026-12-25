@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.3.2 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.3.3 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.3.2 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.3.3 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,

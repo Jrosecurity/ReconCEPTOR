@@ -1394,6 +1394,23 @@ def _supplychain_detail(risk, sc_type, sc_value, sc_reason):
               f"https://www.npmjs.com/package/{sc_value} — if 404, it's a dependency-confusion candidate.")
         return tr, en
 
+    if "build-alias" in r or "build alias" in r:
+        tr = (f"🟡 SAHİPSİZ AMA MANİFEST'TE DEĞİL — '{sc_value}' npm'de 404 (sahipsiz) ama bir dependency "
+              f"manifest'inde (package.json vb.) DEĞİL; bundle JS'inden çıkarıldı. İki ihtimal: (a) gerçek bir "
+              f"internal bağımlılık → dependency-confusion riski (saldırgan ismi npm'de kapıp build'e kod sokabilir), "
+              f"(b) sadece bir build/tsconfig alias'ı (webpack resolve.alias) → zararsız.\n\n"
+              f"NASIL DEĞERLENDİRİLİR (yetkili): 1) İsmin gerçek bir paket mi yoksa proje-içi alias mı olduğunu "
+              f"kaynak/build config'ten teyit et. 2) Gerçek paketse: npm'de placeholder olarak rezerve et + zararsız "
+              f"postinstall PoC (DNS callback) → callback hedef ASN'den gelirse P1. 3) Alias'sa: FP, raporlama.")
+        en = (f"🟡 UNCLAIMED BUT NOT IN A MANIFEST — '{sc_value}' is 404 on npm (unclaimed) but NOT in a dependency "
+              f"manifest (package.json etc.); it was scraped from the bundle JS. Two possibilities: (a) a real internal "
+              f"dependency → dependency-confusion risk (an attacker can claim the name on npm and inject code into the "
+              f"build), (b) just a build/tsconfig alias (webpack resolve.alias) → harmless.\n\nHOW TO ASSESS "
+              f"(authorized): 1) Confirm from source/build config whether the name is a real package or a project-local "
+              f"alias. 2) If real: reserve it as a placeholder on npm + a benign postinstall PoC (DNS callback) → if the "
+              f"callback comes from the target ASN it's P1. 3) If an alias: false positive, no report.")
+        return tr, en
+
     tr = (f"🟢 GÜVENLİ ({tlabel_tr}) — '{sc_value}' bilinen/kayıtlı bir bağımlılık, bariz risk yok. "
           f"Bilgi amaçlı listelendi (envanter). İstersen versiyonunu bilinen CVE'lerle karşılaştırabilirsin.")
     en = (f"🟢 SAFE ({tlabel_en}) — '{sc_value}' is a known/registered dependency, no obvious risk. "
@@ -1799,7 +1816,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.3.2 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.3.3 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
