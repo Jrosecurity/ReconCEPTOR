@@ -55,7 +55,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.3.2{RS}
+{RS}{W}                                                                           v1.3.4{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +173,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.3.3 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t("ReconCEPTOR v1.3.4 — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.3.3 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      "ReconCEPTOR v1.3.4 — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -185,11 +185,11 @@ def build_parser():
     g_target.add_argument("-d", "--domain", required=True, metavar="DOMAIN",
                           help=t("Taranacak hedef domain (ör. hedef.com). ZORUNLU.",
                                  "Target domain to scan (e.g. target.com). REQUIRED."))
-    g_target.add_argument("--lang", choices=["tr", "en"], default="tr",
-                          help=t("Çıktı dili / Output language: tr (varsayılan) veya en. "
-                                 "Rapor ve mesajları İngilizce göstermek için: --lang en",
-                                 "Output language: tr (default) or en. "
-                                 "Use --lang en to show reports and messages in English."))
+    g_target.add_argument("--lang", choices=["tr", "en"], default="en",
+                          help=t("Çıktı dili / Output language: en (varsayılan) veya tr. "
+                                 "Rapor ve mesajları Türkçe göstermek için: --lang tr",
+                                 "Output language: en (default) or tr. "
+                                 "Use --lang tr to show reports and messages in Turkish."))
     g_target.add_argument("--no-debug-log", action="store_true",
                           help=t("Merkezi hata günlüğünü KAPAT. Varsayılan: açık → logs/reconceptor_debug.log'a "
                                  "her hata/uyarı/çökme yazılır (modülleri etkilemez, sessiz). Sorun yaşarsan "
@@ -786,6 +786,15 @@ DEEP_MODULES = list(PASSIVE_MODULES.keys())
 def main():
     import sys as _sys
     _t0 = time.time()
+    _pre = "en"
+    for _i, _a in enumerate(_sys.argv):
+        if _a == "--lang" and _i + 1 < len(_sys.argv):
+            _pre = _sys.argv[_i + 1]
+        elif _a.startswith("--lang="):
+            _pre = _a.split("=", 1)[1]
+    from core.i18n import set_lang, t
+    set_lang(_pre)
+
     if "-h" not in _sys.argv and "--help" not in _sys.argv:
         try:
             print_intro_banner()
@@ -799,14 +808,6 @@ def main():
         except Exception:
             pass
 
-    _pre = "tr"
-    for _i, _a in enumerate(_sys.argv):
-        if _a == "--lang" and _i + 1 < len(_sys.argv):
-            _pre = _sys.argv[_i + 1]
-        elif _a.startswith("--lang="):
-            _pre = _a.split("=", 1)[1]
-    from core.i18n import set_lang, t
-    set_lang(_pre)
     args = build_parser().parse_args()
     set_lang(args.lang)
 

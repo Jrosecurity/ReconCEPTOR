@@ -308,7 +308,7 @@ def print_report(analysis):
                 src = p[3] if len(p) > 3 else ""
                 by_h.setdefault(p[0], []).append((p[1], p[2], src))
         for host in sorted(by_h, key=lambda h: (h != domain, h)):
-            tag = "ANA DOMAIN" if host == domain else "subdomain"
+            tag = _L("ANA DOMAIN", "MAIN DOMAIN") if host == domain else "subdomain"
             print(f"\n  {C['bold']}{C['white']}{host}{C['reset']} {C['gray']}({tag}){C['reset']}")
             for status, ep, src in sorted(by_h[host], key=lambda x: x[1]):
                 sc = C["green"] if status.startswith("2") else C["yellow"]
@@ -351,7 +351,7 @@ def print_report(analysis):
         order = ["sink", "logic", "hidden", "infra", "comment", "dev", "warning"]
         for host in _host_order(domain, by_host):
             data = by_host[host]
-            tag = "ANA DOMAIN" if host == domain else "SUBDOMAIN"
+            tag = _L("ANA DOMAIN", "MAIN DOMAIN") if host == domain else "SUBDOMAIN"
             print(f"\n{C['bold']}{C['white']}  ══ {host}  ({tag}) ══{C['reset']}")
             if data["secrets"]:
                 print(f"  {C['red']}🔑 " + _L("SECRET'LER (tam değer)","SECRETS (full value)") + f"{C['reset']}")
@@ -652,7 +652,7 @@ def print_report(analysis):
             src_short = c["src"].split("/")[-1][:35] if c["src"] else "-"
             print(f"    {col}[{c['status']:3s}]{reset} "
                   f"{C['cyan']}{c['url']}{reset} "
-                  f"{C['gray']}[{c['pat']}] kaynak: {src_short}{reset}")
+                  f"{C['gray']}[{c['pat']}] " + _L("kaynak:", "source:") + f" {src_short}{reset}")
 
     js_recon = [m for m in metas if m["kind"] == "js_reconstructed"]
     if js_recon:
@@ -821,7 +821,7 @@ def print_report(analysis):
                 src_short = c["src_js"].split("/")[-1][:40] if c["src_js"] else "-"
                 print(f"    {col}[{c['conf']:6s}]{reset} "
                       f"{C['cyan']}{c['url']}{reset} "
-                      f"{C['gray']}[{c['pattern']}] kaynak: {src_short}"
+                      f"{C['gray']}[{c['pattern']}] " + _L("kaynak:", "source:") + f" {src_short}"
                       + (f" · {c['hint']}" if c["hint"] else "") + reset)
 
         _print_cat(
@@ -1536,7 +1536,7 @@ def save_markdown(analysis, path):
                      "warning": _L("⚠️ Uyarılar (truncation / cap)","⚠️ Warnings (truncation / cap)")}
         for host in _host_order(domain, by_host):
             data = by_host[host]
-            tag = "ANA DOMAIN" if host == domain else "subdomain"
+            tag = _L("ANA DOMAIN", "MAIN DOMAIN") if host == domain else "subdomain"
             L.append(f"### {host}  ({tag})\n")
             if data["secrets"]:
                 L.append("**" + _L("🔴 SIZAN SECRET'LAR (tam değer)", "🔴 LEAKED SECRETS (full value)") + ":**\n")
@@ -1586,7 +1586,7 @@ def save_markdown(analysis, path):
             if len(p) >= 3:
                 by_h.setdefault(p[0], []).append((p[1], p[2], p[3] if len(p) > 3 else ""))
         for host in sorted(by_h, key=lambda h: (h != domain, h)):
-            tag = "ANA DOMAIN" if host == domain else "subdomain"
+            tag = _L("ANA DOMAIN", "MAIN DOMAIN") if host == domain else "subdomain"
             L.append(f"### {host} ({tag})\n")
             L.append("| Status | Endpoint | " + _L("Kaynak JS","Source JS") + " |\n|---|---|---|")
             for status, ep, src in sorted(by_h[host], key=lambda x: x[1]):
@@ -1816,7 +1816,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.3.3 — created by JRosecurity*")
+    L.append("---\n*ReconCEPTOR v1.3.4 — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 

@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
 
-<p align="center"><strong>v1.3.3</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.3.4</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -42,7 +42,7 @@ ReconCEPTOR traces the URLs a web application actually calls. It reads JavaScrip
 | **Resumable scans** | Power loss or a crash mid-scan? Re-run with `--resume` — it continues from the **last completed phase**; finished work (katana crawl, JS fetch, analysis) is reused, not redone. Crash-safe checkpoint (atomic + WAL-synced); changing args safely forces a fresh scan |
 | **Reporting** | Interactive HTML (search, regex, filter chips, one-click full-URL export) + JSON + Markdown + JSONL |
 | **WAF-aware** | Cloudflare/Akamai challenge detection, optional browser-TLS (JA3) impersonation, `blocked ≠ dead` (never silently drops a WAF'd endpoint) |
-| **Bilingual** | Turkish (default) and English (`--lang en`) |
+| **Bilingual** | English (default) and Turkish (`--lang tr`) |
 
 </details>
 
@@ -68,7 +68,7 @@ ReconCEPTOR compares responses with a random-path baseline for each host. This h
 
 ## <img src="assets/readme/setup.svg" alt="" width="24" height="24"> Installation
 
-Python 3.10+ on Linux (Kali or Parrot). The default interface language is Turkish. Use `--lang en` for English.
+Python 3.10+ on Linux (Kali or Parrot). The default interface language is English. Use `--lang tr` for Turkish.
 
 ```bash
 git clone https://github.com/Jrosecurity/ReconCEPTOR.git
@@ -114,14 +114,14 @@ python3 ReconCEPTOR.py -d example.com
 # origin discovery, unlimited JS + endpoint verification, noisy/slow tools excluded.
 python3 ReconCEPTOR.py -d example.com --xtool all \
   --exclude amass,gowitness,nmap,ffuf,asn,bbot,naabu,dalfox,arjun \
-  --lang en --js --js-max 0 --js-html-max 500 --js-scope all --verify-secrets --no-tool-timeout \
+  --js --js-max 0 --js-html-max 500 --js-scope all --verify-secrets --no-tool-timeout \
   --js-verify-max 0 --threads 10 --js-verify-delay 0.3 --random-agent \
   --oob --discover --cloud --mode deep --bypass --origin -ov \
   --historical --cachetest --supplychain --deep-js --deep-js-verify --deep-js-verify-max 0 \
   --js-fetch-throttle 0.5
 
-# English output
-python3 ReconCEPTOR.py -d example.com --lang en
+# Turkish output (English is the default)
+python3 ReconCEPTOR.py -d example.com --lang tr
 
 # Deep scan + full JS pipeline (reconstruct + live-verify the hidden API)
 python3 ReconCEPTOR.py -d example.com --mode deep --deep-js --deep-js-verify

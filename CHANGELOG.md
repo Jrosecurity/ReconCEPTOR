@@ -5,6 +5,22 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-25
+
+### Changed
+- The default interface language is now **English** (`--lang en`). Use `--lang tr`
+  for Turkish. Language is resolved before the intro banner, so the whole run —
+  banner included — honours the selected language.
+
+### Fixed
+- `--lang en`: six report strings were still hardcoded Turkish and leaked in
+  English mode — the `MAIN DOMAIN` host label (terminal live-endpoints, terminal
+  JS analysis, Markdown JS analysis, Markdown live-endpoints) and the `source:`
+  prefix (terminal reconstructed-endpoints and terminal deep-JS candidates) are
+  now bilingual.
+- Version strings aligned to 1.3.4 across the banner, argparse description and
+  report footer (the scan banner still read v1.3.2).
+
 ## [1.3.3] - 2026-12-25
 
 ### Fixed
