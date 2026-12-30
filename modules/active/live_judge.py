@@ -50,10 +50,17 @@ def neighbour(path, name):
     return "/" + name + q + query
 
 
+def _fresh(url):
+    """The same address with a query for which no CDN has an answer in store."""
+    url = url.partition("#")[0]
+    return url + ("&" if "?" in url else "?") + "zz9=" + os.urandom(4).hex()
+
+
 class _Rate:
     """How fast requests go out. Hosts that are refused at the same moment share one: a firewall in front of a whole
     domain counts them together."""
     FIRST_PAUSE = 0.3
+    WIDEST = 2.0            # seconds between two requests at most
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -95,11 +102,12 @@ class _Rate:
                 self.too_fast = 1.0 / max(10, sum(x > now - 1.0 for x in self.recent))
             self.recent.clear()
             if penalty:                         # each one costs seconds: worth keeping some distance from the limit
-                self.gap = self.floor = max(self.floor, self.too_fast * 1.6)
+                again = self.gap * 1.6 if self.floor and self.good >= 10 else self.floor        # that pace was still too fast
+                self.gap = self.floor = min(self.WIDEST, max(again, self.too_fast * 1.6))
             elif now - self.raised > 1.0:         # one step for a whole burst of refusals
                 self.raised, self.gap = now, min(0.5, max(0.02, self.floor, self.gap * 1.5))
             self.held_at, self.hold, self.good = now, now + max(self.pause, at_least), 0
-            self.pause = min(3.0, self.pause * 2.5)
+            self.pause = min(10.0, self.pause * 2.5)            # twelve tries outlast a limit of one minute
 
 
 class _Host:
@@ -107,19 +115,29 @@ class _Host:
     ask again), everything is refused for a while (all wait, then slower), or only this address is refused while others
     are answered (that is its own answer; nobody waits)."""
     SILENCE, SILENCE_NEW = 12, 6            # unanswered requests in a row; _NEW: the host has never answered
-    LOST = 40                               # addresses in a row refused to the last try, as many as stop deep_js_verify
+    LOST = 8                                # addresses in a row refused to the last try
     LONGEST = 60                            # a longer Retry-After is not slept through: the host is asked now and then
+    PATIENCE = 90                           # seconds without any answer before a host is given up (twice that with fewer than
+                                            # LOST addresses): many limits last a minute
+    AREA = 5                                # addresses of one directory refused to the last try, while others are answered
 
     def __init__(self):
         self.lock, self.rate = threading.Lock(), _Rate()
         self.silent, self.answered, self.refusing = 0, False, 0.0
         self.control = self.refusal = None      # an address answered normally; the last refusal
-        self.lost = 0
+        self.lost, self.areas = 0, {}
         self.slow = self.measured = False       # needs more than the usual timeout for its answers, see is_slow()
         self.kept, self.made = {}, {}           # answers of a slow host, for the stages that ask the same again
 
+    @property
+    def limits(self):
+        """The host counts requests and has made us wait for seconds."""
+        return bool(self.rate.floor)
+
     def dead(self):
-        return self.lost >= self.LOST or self.silent >= (self.SILENCE if self.answered else self.SILENCE_NEW)
+        if self.lost and time.monotonic() - self.refusing > self.PATIENCE * (1 if self.lost >= self.LOST else 2):
+            return True
+        return self.silent >= (self.SILENCE if self.answered else self.SILENCE_NEW)
 
     def refused(self, sig):
         st = {sig.get("status"), sig.get("orig_status")} if sig else ()
@@ -132,6 +150,7 @@ class _Host:
             if not sig or {sig.get("status"), sig.get("orig_status")} & BUSY:
                 return
             self.answered, self.control, self.refusing, self.lost, self.refusal = True, url, 0.0, 0, None
+            self.areas.pop(Judge._area(url), None)
         self.rate.answered()
 
     def is_slow(self, base, ask):
@@ -157,7 +176,8 @@ class _Host:
         """A host that was given up gets a second chance."""
         with self.lock:
             self.silent = min(self.silent, (self.SILENCE if self.answered else self.SILENCE_NEW) - 1)
-            self.lost = min(self.lost, self.LOST - 1)
+            if self.lost:                       # one address decides
+                self.lost, self.refusing = 0, time.monotonic() - 2 * self.PATIENCE
 
 
 def hosts_of(datastore):
@@ -225,7 +245,7 @@ class Judge:
 
     def _paced(self, fn):
         def ask(url, **kw):
-            host, sig, alone = self._host(url), None, 0
+            host, sig, alone, area = self._host(url), None, 0, ""
             for _ in range(12):
                 if host.dead():
                     return host.refusal
@@ -244,8 +264,12 @@ class Judge:
                             host.is_slow("{0.scheme}://{0.netloc}".format(urlsplit(url)), fn)
                     return sig
                 control = host.control
-                other = fn(control) if control and control != url else None
+                other = fn(_fresh(control)) if control and control != url else None     # not the copy a CDN keeps
                 if other and not host.refused(other):
+                    if self._area_limited(host, url, sig, fn):          # a limit for /api/ only: slower, like any limit
+                        host.slow_down(sig, began)
+                        area = url
+                        continue
                     alone += 1
                     if alone == 3:          # three times refused while another address was answered each time
                         return sig
@@ -254,9 +278,24 @@ class Judge:
                 self._common_rate(host, url)
                 host.slow_down(other or sig, began)
             with host.lock:
-                host.lost, host.refusal = host.lost + 1, sig
+                if area:
+                    host.areas[self._area(area)] = host.areas.get(self._area(area), 0) + 1
+                else:
+                    host.lost, host.refusal = host.lost + 1, sig
             return sig
         return ask
+
+    @staticmethod
+    def _area(url):
+        return urlsplit(url).path.lstrip("/").partition("/")[0]
+
+    def _area_limited(self, host, url, sig, fn):
+        """429 for this address while others are answered: does the whole directory get it? A directory that never
+        answers is not waited for again and again."""
+        if 429 not in (sig.get("status"), sig.get("orig_status")) or host.areas.get(self._area(url), 0) >= host.AREA:
+            return False
+        p = urlsplit(url)
+        return host.refused(fn(f"{p.scheme}://{p.netloc}{neighbour(p.path or '/', self._name(0))}"))
 
     SLOW = 15.0             # seconds
 
@@ -271,6 +310,9 @@ class Judge:
 
     def slow(self, base):
         return self._host(base).slow
+
+    def limits(self, base):
+        return self._host(base).limits
 
     def new_round(self):
         with self._lock:
@@ -391,7 +433,17 @@ class Judge:
                 again = self.probe(base + path, **self._time(sig))      # a server that answers 403 or 404 at random proves nothing
                 if again and again.get("status") != st:
                     return "busy" if again.get("status") in BUSY else "same"
+            if st >= 400 and not self._lasts(base, path, sig, one, two):
+                return "unknown"
         return "live"
+
+    def _lasts(self, base, path, sig, *made_up):
+        """An error that a CDN has stored for one address looks like a route of its own. Asked past the store, a real
+        route still answers differently from made-up names."""
+        now = self.probe(_fresh(base + path), **self._time(sig))
+        return now is None or self._usable(now) and (
+            now.get("status") == sig.get("status")
+            or now.get("status") not in DEAD and not any(self._like(now, x, True) for x in made_up))
 
     def _busy_alone(self, base, path, status, **more):
         """502 or 429 at this address only, each time, while made-up names next to it are answered: a real route."""
@@ -402,6 +454,10 @@ class Judge:
             time.sleep(0.4)
             sig = self.probe(base + path, **more)
             if not sig or (sig.get("orig_status") or sig.get("status")) != status:
+                return False
+        for _ in range(2):                                      # not only a copy that a CDN keeps of one bad moment
+            now = self.probe(_fresh(base + path), **more)
+            if not now or (now.get("orig_status") or now.get("status")) != status:
                 return False
         return True
 
@@ -423,6 +479,33 @@ class Judge:
         other = self.made_up(base, path, 0, "OPTIONS", sig)
         if not other or other.get("blocked") or other.get("status") in BUSY:
             return None
+        st = self._shows_route(sig, other)
+        if not st:
+            return None
+        # One refusal out of turn, or one that a CDN keeps, is no route: both are asked once more.
+        sig, other = (self.once(u, method="OPTIONS") for u in (_fresh(base + path), base + neighbour(path, self._name(0))))
+        return st if self._usable(sig) and self._usable(other) and self._shows_route(sig, other) == st else None
+
+    def refutes(self, base, path, careful=False):
+        """Is a result of an earlier run clearly wrong? No answer, a refusal or a missing comparison prove nothing.
+        `careful`: an address that is never asked with GET."""
+        if not careful:
+            sig = self.ask(base, path)
+            kind = self.verdict(base, path, sig)
+            if kind == "unknown":                                   # an error: gone past the store, or could it not be compared?
+                one, now = self.made_up(base, path, sig=sig), self.probe(_fresh(base + path), **self._time(sig))
+                if not (self._usable(one) and self._usable(now) and (now.get("status") in DEAD or self._like(now, one, True))):
+                    return False
+            elif kind not in ("dead", "same") or not sig.get("status"):
+                return False
+        if self.options(base, path):
+            return False
+        sig = self.once(base + path, method="OPTIONS")
+        other = self.made_up(base, path, 0, "OPTIONS", sig)
+        return self._usable(sig) and self._usable(other) and not self._shows_route(sig, other)
+
+    @staticmethod
+    def _shows_route(sig, other):
         st, ost = sig.get("status") or 0, other.get("status") or 0
         if 200 <= st < 300 and (400 <= ost < 500 or _methods(sig) - _methods(other)):
             return st

@@ -234,6 +234,12 @@ class DataStore:
         for v in values:
             self.add(data_type, v, source)
 
+    def discard(self, data_type: str, values):
+        """Removes results that a repeated check (--resume) has refuted or replaced."""
+        with self._lock:
+            self._conn.executemany("DELETE FROM items WHERE type=? AND value=?", [(data_type, v) for v in values])
+            self._conn.commit()
+
     def _row_to_dict(self, r):
         return {"value": r[1], "sources": json.loads(r[2] or "[]"),
                 "raw_samples": json.loads(r[3] or "[]"), "source_count": r[4],

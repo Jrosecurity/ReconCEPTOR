@@ -14,6 +14,7 @@ import http.client
 from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of, page_origins, source_file
 from core.url_constructor import (FILL_ID, fill_placeholders, is_cdn_or_static_host, changes_state, destructive,
                                   hands_off, options_only)
+from core.js_refs import CHALLENGE_JS
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
@@ -122,7 +123,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             run_oob=False, oob_server=None, run_discover=False, run_cloud=False, run_bypass=False,
             run_origin=False, origin_verbose=False, origin_asn_scan=True, origin_hosts=30,
             perm_max=0, wildcard=None, wildcard_ips=None, run_perm=True,
-            deep_js_verify_done=False, max_hosts=200) -> dict:
+            deep_js_verify_done=False, max_hosts=200, js_verify_limited=10.0) -> dict:
     progress.section(t("Analiz & Skor", "Analysis & Score"))
 
     try:
@@ -272,7 +273,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         vr = _verify_js_endpoints(datastore, domain, threads, raw_dir,
                                   verify_max=js_verify_max, delay=js_verify_delay,
                                   max_adaptive_delay=js_verify_max_delay,
-                                  deep_js_verify_done=deep_js_verify_done)
+                                  deep_js_verify_done=deep_js_verify_done, limited_minutes=js_verify_limited)
         _blk = vr.get("blocked", 0)
         _cbroken = vr.get("circuit_broken", 0)
         _blk_probed = max(0, _blk - _cbroken)
@@ -298,8 +299,14 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
                             f"{vr['over_limit']} endpoints were not tried at all because of --js-verify-max"))
         if _cbroken:
             _notes.append(t(
-                f"{_cbroken} endpoint devre-kesici ile atlandı: yavaşlatmaya rağmen art arda yalnız engel yanıtı geldi",
-                f"{_cbroken} endpoints skipped by the circuit breaker: only refusals in a row, even at a slow rate"))
+                f"{_cbroken} endpoint denenemedi: hostları yavaşlatmaya ve beklemeye rağmen art arda yalnız engel yanıtı verdi → raw/_js_endpoints_blocked.txt",
+                f"{_cbroken} endpoints were not tried: their hosts gave only refusals in a row, even at a slow rate and after a pause → raw/_js_endpoints_blocked.txt"))
+        if vr.get("similar"):
+            _notes.append(t(
+                f"{vr['similar']} benzer sayfa (aynı türden örnekleri denendi: /en/skin/a, /de/skin/b …) hız sınırı yüzünden tek tek denenmedi "
+                f"→ raw/_js_endpoints_similar.txt (süreyi artırmak için --js-verify-limited DK, 0 = sınırsız)",
+                f"{vr['similar']} similar pages (others of their kind were tried: /en/skin/a, /de/skin/b …) were not tried one by one because of the rate limit "
+                f"→ raw/_js_endpoints_similar.txt (for more time: --js-verify-limited MIN, 0 = no limit)"))
         if _blk_probed >= 5:
             _notes.append(t(
                 f"{_blk_probed} endpoint için ikinci denemede de yanıt yok/engel var → raw/_js_endpoints_blocked.txt",
@@ -311,11 +318,11 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         if _notes:
             try:
                 progress.warn_group(
-                    t("⚠ Doğrulama eksik olabilir — aşağıdaki endpoint'ler ÖLÜ DEĞİL (bloklu kovasında):",
-                      "⚠ Verification may be incomplete — the endpoints below are NOT dead (in blocked bucket):"),
+                    t("⚠ Doğrulama eksik olabilir — aşağıdaki endpoint'ler ÖLÜ DEĞİL, yalnız kesinleşmedi:",
+                      "⚠ Verification may be incomplete — the endpoints below are NOT dead, only not settled:"),
                     _notes,
-                    t("Çözüm: `--js-urls` (tarayıcıdan toplanmış JS) ya da `--js-verify-delay 1 --threads 3` ile tekrar dene",
-                      "Fix: retry with `--js-urls` (browser-collected JS) or `--js-verify-delay 1 --threads 3`"))
+                    t("Çözüm: hız sınırı geçince `--resume <klasör>` ile tekrar dene; sürerse `--js-verify-delay 1 --threads 3`",
+                      "Fix: try again with `--resume <folder>` when the rate limit is over; if it stays: `--js-verify-delay 1 --threads 3`"))
             except Exception:
                 pass
 
@@ -1076,9 +1083,78 @@ def _is_api_shape_path(path):
 _DEEPJS_VERIFY_PATTERNS = frozenset({"http_call", "concat_path", "var_concat", "template_literal"})
 
 RETRY_PAUSE = 5.0
+RETRY_LATE = 60.0           # a second pause, only for what a host has refused: many limits last a minute
+
+_LANG_DIR = re.compile(r"/([a-z]{2}(?:[-_][A-Za-z]{2,4})?)(?=/|$)")
+_PAGE_DATA = re.compile(r" \((?:inline|json)\)$")
+
+def _similar_pages(paths, never, alone=(), least=20, samples=3):
+    """{index: 1..3} of the pages that can wait because others of their kind are asked first: 1 the samples of a large
+    group (/en/skin/a, /de/skin/b, ...), 2 the rest of it, 3 the same page in one more language. paths: [(path, host)];
+    never: indexes that do not wait; alone: those that belong to no group, only their other languages wait."""
+    langs, split = {}, {}
+    for i, (path, host) in enumerate(paths):
+        p = path.partition("?")[0].partition("#")[0].rstrip("/")
+        m = _LANG_DIR.match(p)
+        split[i] = (host, m.group(1) if m else "", p[m.end():] if m else p)
+        if m and p[m.end():]:           # /en, /ws, /me alone say nothing
+            langs.setdefault((host, p[m.end():]), set()).add(m.group(1))
+    known = {}          # host -> its languages: directories below which the same names appear again
+    for (host, _rest), found in langs.items():
+        if len(found) >= 3:
+            known.setdefault(host, set()).update(found)
+    groups, wait = {}, {}
+    for i, (host, lang, rest) in split.items():
+        if lang and lang not in known.get(host, ()):
+            lang, rest = "", "/" + lang + rest
+        folder, _, name = rest.rpartition("/")
+        groups.setdefault((host, folder), {}).setdefault(name, []).append((bool(lang), lang != "en", lang, i))
+    for (_host, folder), names in groups.items():
+        for same in names.values():
+            same.sort()
+            seen = set()
+            for _p, _en, lang, i in same:       # one address with several queries is asked with each of them
+                if lang in seen or not seen - {""}:         # without a language, and in one language
+                    seen.add(lang)
+                else:
+                    wait[i] = 3
+        if not folder or len(names) < least:        # /login, /cart, ...: no group
+            continue
+        order = sorted(names)
+        chosen = {order[k * (len(order) - 1) // max(1, samples - 1)] for k in range(samples)}
+        for name in order:
+            for *_x, i in names[name]:
+                if i not in wait and i not in alone:
+                    wait[i] = 1 if name in chosen else 2
+    return {i: n for i, n in wait.items() if i not in never}
+
+def _spread(jobs, workers, fn):
+    """fn(job) for every (host, job). A free worker takes the next one of the host with the fewest running, so that a
+    host that makes us wait does not hold up the others."""
+    from collections import deque
+    queues, running, lock = {}, {}, threading.Lock()
+    for host, job in jobs:
+        queues.setdefault(host, deque()).append(job)
+
+    def work():
+        while True:
+            with lock:
+                host = min((h for h in queues if queues[h]), key=lambda h: running.get(h, 0), default=None)
+                if host is None:
+                    return
+                job = queues[host].popleft()
+                running[host] = running.get(host, 0) + 1
+            try:
+                fn(job)
+            finally:
+                with lock:
+                    running[host] -= 1
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for f in [pool.submit(work) for _ in range(min(workers, len(jobs)))]:
+            f.result()
 
 def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=800, delay=0.0,
-                         max_adaptive_delay=2.0, deep_js_verify_done=False):
+                         max_adaptive_delay=2.0, deep_js_verify_done=False, limited_minutes=10.0):
     reset_skip()
     subs = set(datastore.get_values("subdomain"))
     api_host = f"api.{domain}" if f"api.{domain}" in subs else None
@@ -1195,6 +1271,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             r"(?i)/(?:api|rest)/|\.(?:pdf|zip|gz|tar|rar|7z)(?:[?#]|$)", ep)        # jsanalyzer lists only documents that are asked for
 
     methods = {}                # endpoint -> HTTP method with which the JS calls it, when that is not GET
+    in_code = set()             # written in a script file or sent by a page; the rest are links in the data of pages
 
     def _add_verify(ep, src_url, interesting):
 
@@ -1202,6 +1279,9 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             ep = "http" + ep[2:]
         if ep.startswith("//") and not ep.startswith("///"):
             ep = "https:" + ep
+        if CHALLENGE_JS.match(source_file(src_url)):            # from a scan with an older version
+            return
+        ep = re.sub(r"(?<=.)#(?:/schema/|(?![/!])).*$", "", ep, flags=re.S)      # /faq#webpage is /faq; #/users is a route
         _tpl = ep
         ep = fill_placeholders(ep)
         if not ep:
@@ -1214,6 +1294,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _jp = ep
         if _is_junk_endpoint(_jp):
             return
+        if not _PAGE_DATA.search(src_url):
+            in_code.add(ep if ep.startswith("/") else "/" + ep.split("://", 1)[-1].partition("/")[2])
         if ep != _tpl:
             templates[ep if ep.startswith("/") else "/" + ep.split("://", 1)[-1].partition("/")[2]] = _tpl
         if ep.startswith("/"):
@@ -1325,6 +1407,11 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     if not eps and not unverified:
         return {"live": 0, "dead": 0, "rate_limited": 0}
     eps.sort(key=lambda x: ((x[0], x[1]) in own_host_only, not x[2], x[0]))
+    _paths = [(x[0], x[4] or x[1] or "") for x in eps]
+    _wait = _similar_pages(_paths, {i for i, x in enumerate(eps) if x[0] in in_code or x[0] in methods or _is_api_shape_path(x[0])},
+                           {i for i, x in enumerate(eps) if x[2]})
+    _rank = {(*_paths[i], eps[i][3]): n for i, n in _wait.items()}
+    eps.sort(key=lambda x: _rank.get((x[0], x[4] or x[1] or "", x[3]), 0))      # the sort above stays within each rank
     cap = verify_max if (verify_max and verify_max > 0) else 10_000_000
     _over = eps[cap:]
     unverified.extend((templates.get(x[0], x[0]), x[3]) for x in _over)
@@ -1332,6 +1419,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     import os as _os
     judge = make_judge(datastore)
+    earlier = [r["value"] for r in datastore.get_all("meta") if r["value"].startswith(("js_live=", "js_blocked_endpoint="))
+               and set(r.get("sources") or ()) == {"js_verify"}]
 
     _host_bases = getattr(datastore, "host_bases", {})     # "http://h" for a host without https
     live, dead, blocked, lock = [], [], [], threading.Lock()
@@ -1341,10 +1430,24 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     rl_count = [0]
 
     _base_delay = max(0.0, float(delay))
-    _cb = {"bsl": 0, "tripped": False, "adelay": _base_delay, "limit": 60}
+    _cb, _cb_start = {}, {"bsl": 0, "tripped": False, "adelay": _base_delay, "limit": 60}
     _CB_RAMP_EVERY = 8
     _CB_RAMP_STEP = 0.3
     _cb_skipped = [0]
+
+    def _breaker(h):            # one for each host: a host that refuses must not stop the others
+        with lock:
+            return _cb.setdefault(h, dict(_cb_start))
+
+    # On a host that limits requests, similar pages and guesses get this much time after the endpoints themselves.
+    _extra_since, similar_left, _cut = {}, [], set()
+
+    def _no_time(h, base):
+        if limited_minutes <= 0 or not judge.limits(base):
+            return False
+        now = time.monotonic()
+        with lock:
+            return now - _extra_since.setdefault(h, now) > limited_minutes * 60
 
     _COMMON_API_PREFIXES = ("", "/api", "/api/v1", "/v1")
 
@@ -1411,26 +1514,35 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     _api_hosts = {*_api_pool_all, api_host}
     _not_asked, _late_pool = [], 2
+    _refused = []               # (entry in `blocked`, arguments) of the last round
     lost, undecided = [], []    # no host knows the path: the JS may hide the base URL; undecided: in no list yet
 
-    def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None, last=False, second=False):
-        """A live endpoint is recorded; any other ends up in exactly one list, with the reason."""
+    def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None, last=False, second=False, own_only=False, state=None):
+        """A live endpoint is recorded; any other ends up in exactly one list, with the reason. own_only: asks only where
+        the JS says and returns what is known so far if guesses are left; they are made later, with it as `state`."""
         if skip_requested() and not second:
             with lock:
                 unverified.append((t("[atlandı] ", "[skipped] ") + templates.get(ep, ep), src_url or ""))
             return
         own = fixed_host or src_host or ""
-        if _cb["tripped"] and not second:
+        args, similar = (ep, src_host, interesting, src_url, fixed_host, fixed_auth), _rank.get((ep, own, src_url), 0) > 1
+        brk = _breaker(own)
+        if not second and similar and (brk["tripped"] or _no_time(own, fixed_auth or _host_bases.get(own) or f"https://{own}")):
             with lock:
-                if cf_gate.on() and not last:
-                    _not_asked.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
-                blocked.append((ep, own, src_url or ""))
-                _cb_skipped[0] += 1
+                similar_left.append((ep, own, src_url or ""))
             return
-        _opt_hosts, _probed = set(), set()
+        if brk["tripped"] and not second and not state:
+            with lock:
+                if last:
+                    blocked.append((ep, own, src_url or ""))
+                    _refused.append((blocked[-1], args))
+                    _cb_skipped[0] += 1
+                else:
+                    _not_asked.append(args)
+            return
+        _opt_hosts, _probed, own_kinds, other_kinds, _busy, _wall = state or (set(), set(), set(), set(), set(), False)
         _OPT_HOST_CAP = 6
         _ep_malformed = bool(set(ep) & {" ", "{", "}", "<", ">", "`", "|", "^", "\\"})
-        own_kinds, other_kinds = set(), set()
 
         is_api_shape = _is_api_shape_path(ep)
         if fixed_host:
@@ -1476,8 +1588,6 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             with lock:
                 live.append((p, h, status, interesting, src_url))
                 _done.add((ep, src_url or ""))
-                _cb["bsl"] = 0
-                _cb["adelay"] = max(_base_delay, _cb["adelay"] * 0.5)
 
         def _ask_options(h, base, path):
             if h not in _opt_hosts and len(_opt_hosts) >= _OPT_HOST_CAP:
@@ -1490,7 +1600,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
         if second:              # everything was asked; only the reason is still to be written down
             tried, own_kinds = [], {"dead"}
-        _wall, _busy = False, set()
+        guesses_left = False
         for h in tried:
             if skip_requested() or "busy" in own_kinds:
                 break
@@ -1519,7 +1629,13 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 path = ep if (prefix and (ep == prefix or ep.startswith(prefix + "/"))) else (prefix + ep)
                 if (base, path) in _probed or base in _busy:
                     continue
-                if _misses.get(_guess, 0) >= (200 if h in _patient_hosts else 40):
+                if own_only and not stated:
+                    guesses_left = True
+                    continue
+                if _misses.get(_guess, 0) >= (200 if h in _patient_hosts and not judge.limits(base) else 40):
+                    continue
+                if not stated and _no_time(h, base):
+                    _cut.add((ep, src_url or ""))
                     continue
                 if not stated and judge.slow(base):         # seconds per request: a few guesses, not hundreds
                     with lock:
@@ -1527,8 +1643,9 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                         if _slow_guesses[base] > 20:
                             continue
                 _probed.add((base, path))
-                if _cb["adelay"] > 0:
-                    time.sleep(_cb["adelay"])
+                pace = _breaker(h)
+                if pace["adelay"] > 0:
+                    time.sleep(pace["adelay"])
                 if options_only(ep) or hands_off(ep):
                     # The name says it changes something (cancel, delete, ...): never GET, only ask OPTIONS.
                     if _ask_options(h, base, path):
@@ -1537,9 +1654,11 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
                 sig = judge.ask(base, path, patient=stated)
                 kind = judge.verdict(base, path, sig)
-                if sig and sig.get("status") == 429:
-                    with lock:
+                with lock:
+                    if sig and sig.get("status") == 429:
                         rl_count[0] += 1
+                    if kind in ("live", "dead", "same"):        # this host does answer
+                        pace.update(bsl=0, adelay=max(_base_delay, pace["adelay"] * 0.5))
                 if kind == "live" and sig.get("status") == 400 and _ep_malformed:
                     kind = "dead"
                 if kind == "live":
@@ -1564,22 +1683,27 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 if stated and kind == "dead" and judge.own_404(base, path, sig):
                     own_kinds.add("maybe")
 
+        if guesses_left and "busy" not in own_kinds and not skip_requested():
+            return _opt_hosts, _probed, own_kinds, other_kinds, _busy, _wall
+
         no_answer = own_kinds & {"busy", "none", "blocked", "unknown"}
         if not no_answer and (not own_kinds - {"dead"}) and (not own_kinds or is_cdn_or_static_host(own)):
             no_answer = other_kinds & {"busy", "blocked"} or (other_kinds if other_kinds == {"none"} else set())
         with lock:
             if no_answer and not last:
-                later.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
-            if no_answer & {"busy", "blocked"}:
-                _cb["bsl"] += 1
+                later.append(args)
+            if own_kinds & {"busy", "blocked"}:
+                brk["bsl"] += 1
                 _cap = max(max_adaptive_delay, _base_delay)
-                _ramp = _base_delay + (_cb["bsl"] // _CB_RAMP_EVERY) * _CB_RAMP_STEP
-                _cb["adelay"] = min(_cap, _ramp)
-                if _cb["bsl"] >= _cb["limit"] and (last or _cb["adelay"] >= _cap):
-                    _cb["tripped"] = True
+                _ramp = _base_delay + (brk["bsl"] // _CB_RAMP_EVERY) * _CB_RAMP_STEP
+                brk["adelay"] = min(_cap, _ramp)
+                if brk["bsl"] >= brk["limit"] and (last or brk["adelay"] >= _cap):
+                    brk["tripped"] = True
             if no_answer:
                 if last:
                     blocked.append((ep, own or (tried[0] if tried else ""), src_url or ""))
+                    if own_kinds & {"busy", "blocked"}:
+                        _refused.append((blocked[-1], args))
             elif hands_off(ep):
                 unverified.append((t("[login açık: oturumu bitirebilir/silebilir, GET atılmadı] ",
                                      "[logged in: may end the session or delete, no GET was sent] ")
@@ -1602,41 +1726,63 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 unverified.append((t(f"[JS'te {methods[ep]} ile çağrılıyor, GET ile görünmüyor] ",
                                      f"[called with {methods[ep]} in the JS, not visible with GET] ")
                                    + templates.get(ep, ep), src_url or ""))
+            elif (ep, src_url or "") in _cut and not similar:
+                unverified.append((t("[kendi hostunda yok; hız sınırı yüzünden diğer hostlarda denenmedi] ",
+                                     "[not on its own host; not tried on the others because of the rate limit] ")
+                                   + templates.get(ep, ep), src_url or ""))
             else:
                 dead.append(ep)
 
     workers = max(1, threads) if delay > 0 else max(4, threads)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
 
-        _futs = {pool.submit(_verify, e, s, i, su, fh, auth): (e, (fh or s or ""), su or "")
-                 for e, s, i, su, fh, auth in eps}
-        for _f in as_completed(_futs):
+    def _go(jobs, n=workers, **how):
+        """jobs: (arguments of _verify, state). Returns those with guesses left."""
+        more = []
+
+        def one(job):
+            a, state = job
             try:
-                _f.result()
+                state = _verify(*a, state=state, **how)
+                if state:
+                    more.append((a, state))
             except Exception:
-                _e, _h, _su = _futs[_f]
-                try:
-                    blocked.append((_e, _h, _su))
-                except Exception:
-                    pass
+                log_exception(f"js_verify: {a[0]}")
+                with lock:
+                    blocked.append((a[0], a[4] or a[1] or "", a[3] or ""))
+        _spread([(a[4] or a[1] or "", (a, state)) for a, state in jobs], n, one)
+        return more
+
+    # First what the JS states for every endpoint, then the guesses (other hosts, other base URLs), then the similar pages.
+    _by_rank = {}
+    for a in eps:
+        _by_rank.setdefault(_rank.get((a[0], a[4] or a[1] or "", a[3]), 0), []).append((a, None))
+    _left = [_go(_by_rank.get(n, []), own_only=True) for n in (0, 1)]
+    for jobs in (*_left, _by_rank.get(2, []), _by_rank.get(3, [])):
+        _go(jobs)
+
+    _late_pool, _pause = 2, RETRY_PAUSE
     if (later or _not_asked) and not skip_requested() and cf_gate.last_chance():
-        later += _not_asked
-        _gone = {(a[0], a[4] or a[1] or "", a[3] or "") for a in _not_asked}
-        blocked[:] = [x for x in blocked if x not in _gone]
-        _cb_skipped[0] = 0
         _late_pool = workers
-    if later and not skip_requested():
-        _again, later = later, []
-        time.sleep(RETRY_PAUSE)
+    while (later or _not_asked) and not skip_requested():
+        _again = later + _not_asked
+        later, _not_asked, _refused = [], [], []
+        for _ in range(int(_pause)):
+            if not skip_requested():
+                time.sleep(1.0)
         judge.new_round()
-        _cb.update(bsl=0, tripped=False, adelay=max(_base_delay, 0.3), limit=15)
-        with ThreadPoolExecutor(max_workers=_late_pool) as pool:
-            _futs = [(pool.submit(_verify, *a, last=True), a) for a in _again]
-            for _f, _a in _futs:
-                try:
-                    _f.result()
-                except Exception:
-                    blocked.append((_a[0], _a[4] or _a[1] or "", _a[3] or ""))
+        _cb_skipped[0] = 0
+        _cb.clear()
+        _cb_start.update(adelay=max(_base_delay, 0.3), limit=15)
+        _go([(a, None) for a in _again], _late_pool, last=True)
+        _refused = [(x, a) for x, a in _refused if judge.limits(a[5] or _host_bases.get(x[1]) or f"https://{x[1]}")]
+        if _pause == RETRY_LATE or not _refused:
+            break
+        _pause = RETRY_LATE
+        _gone = {id(x) for x, _a in _refused}
+        blocked[:] = [x for x in blocked if id(x) not in _gone]
+        later = [a for _x, a in _refused]
+    for a in later + _not_asked:            # Ctrl+K
+        blocked.append((a[0], a[4] or a[1] or "", a[3] or ""))
 
     def _hidden_bases():
         """The base URL can be hidden (behind a function, in a class of another file). Short addresses in the JS of the
@@ -1677,7 +1823,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
         def _try(host, base, b):
             for x in samples[host][0 if base in full else 1][:2 if judge.slow(base) else None]:
-                if budget[0] <= 0 or _cb["tripped"] or skip_requested():
+                if budget[0] <= 0 or _breaker(host)["tripped"] or _no_time(safe_host(base), base) or skip_requested():
                     return None
                 if _live_at(base, b, x):
                     return base, b, x
@@ -1710,7 +1856,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             budget[0] = max(budget[0], len(more))
             list(pool.map(lambda a: _live_at(*a), more))
 
-    if lost and not skip_requested() and not _cb["tripped"]:
+    if lost and not skip_requested():
         try:
             _hidden_bases()
         except Exception:
@@ -1725,6 +1871,20 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     def _san(x):
         return str(x if x is not None else "").replace("|", "%7C").replace("\n", "").replace("\r", "")
+
+    # --resume verifies again: the refusals of the earlier run are replaced, and what it called live is removed
+    # if the site clearly says that it does not exist.
+    if earlier and not skip_requested():
+        now_live, refuted = {(_san(h), _san(ep)) for ep, h, *_x in live}, []
+
+        def _still(v):
+            h, _st, ep = v.split("=", 1)[1].split("|")[:3]
+            base, ep = _host_bases.get(h) or f"https://{h}", ep.replace("%7C", "|")
+            if judge.refutes(base, ep, careful=options_only(ep) or hands_off(ep)):
+                refuted.append(v)
+        _spread([(v.split("=", 1)[1].split("|")[0], v) for v in earlier if v.startswith("js_live=")
+                 and tuple(v.split("=", 1)[1].split("|")[:3:2]) not in now_live], workers, _still)
+        datastore.discard("meta", refuted + [v for v in earlier if v.startswith("js_blocked_endpoint=")])
     for ep, h, st, interesting, su in live:
 
         datastore.add("meta", f"js_live={_san(h)}|{st}|{_san(ep)}|{_san(su)}", "js_verify")
@@ -1735,18 +1895,24 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         try:
             with open(_os.path.join(raw_dir, "_js_endpoints_dead.txt"), "w", encoding="utf-8") as f:
                 f.write("\n".join(sorted(dead)) + "\n")
+            for _name, _rows in (("unverified", unverified), ("blocked", blocked), ("similar", similar_left)):      # --resume: a list of the earlier run
+                if not _rows and _os.path.exists(_os.path.join(raw_dir, f"_js_endpoints_{_name}.txt")):
+                    _os.remove(_os.path.join(raw_dir, f"_js_endpoints_{_name}.txt"))
             if unverified:
                 with open(_os.path.join(raw_dir, "_js_endpoints_unverified.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(sorted({f"{_san(_e)}  <= {_san(_u)}" for _e, _u in unverified})) + "\n")
             if blocked:
                 with open(_os.path.join(raw_dir, "_js_endpoints_blocked.txt"), "w", encoding="utf-8") as f:
                     f.write("\n".join(sorted(f"{_e}  <= {_h}" for _e, _h, _ in blocked)) + "\n")
+            if similar_left:
+                with open(_os.path.join(raw_dir, "_js_endpoints_similar.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(sorted({f"{_e}  <= {_h}" for _e, _h, _ in similar_left})) + "\n")
         except Exception:
             log_exception("js_verify: the endpoint lists could not be written")
 
     return {"live": len(live), "dead": len(dead), "blocked": len(blocked),
             "rate_limited": rl_count[0], "circuit_broken": _cb_skipped[0],
-            "unverified": len(set(unverified)), "over_limit": len(_over), "same_answer": len(same_answer)}
+            "unverified": len(set(unverified)), "over_limit": len(_over), "same_answer": len(same_answer), "similar": len(similar_left)}
 
 def _host_of(url):
     return (safe_host(url) if "//" in (url or "") else "") or "?"

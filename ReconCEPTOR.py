@@ -368,6 +368,13 @@ def build_parser():
                              "Rate-limit yememek için 0.2-1.0 dene (--threads ile hızı ayarlar)",
                              "Per-request delay in JS endpoint verification (seconds). Default: 0. "
                              "Try 0.2-1.0 to avoid rate-limits (tune speed with --threads)"))
+    g_js.add_argument("--js-verify-limited", type=float, default=10.0, metavar=t("DK", "MIN"),
+                      help=t("Hız sınırı (429) koyan hostta önce JS'in açıkça verdiği endpoint'ler doğrulanır; benzer sayfalara "
+                             "(/en/skin/a, /de/skin/b …) ve tahminlere (başka host, başka base URL) en çok bu kadar dakika ayrılır. "
+                             "Kalan sayfalar raw/_js_endpoints_similar.txt'e yazılır. Vars: 10. 0 = SINIRSIZ. Sınır koymayan hostta hepsi denenir",
+                             "On a host that limits requests (429) the endpoints stated in the JS are verified first; similar pages "
+                             "(/en/skin/a, /de/skin/b ...) and guesses (other hosts, other base URLs) get this many minutes at most. "
+                             "Pages left over go to raw/_js_endpoints_similar.txt. Default: 10. 0 = NO LIMIT. Hosts without a limit are tried completely"))
     g_js.add_argument("--js-verify-max-delay", type=float, default=2.0, metavar=t("SN", "SEC"),
                       help=t("Adaptif slow-down TAVANI (saniye). Vars: 2.0. Throttle sezilince (ardışık WAF/429) "
                              "verify delay'i KADEMELİ artar bu tavana kadar, canlı gelince DÜŞER — body'le durmaz, "
@@ -1866,7 +1873,7 @@ def main():
                            verify_secrets_flag=args.verify_secrets,
                            js_verify_max=args.js_verify_max, max_hosts=args.check_hosts,
                            js_verify_delay=args.js_verify_delay,
-                           js_verify_max_delay=args.js_verify_max_delay,
+                           js_verify_max_delay=args.js_verify_max_delay, js_verify_limited=args.js_verify_limited,
                            run_takeover=not args.no_takeover,
                            run_exposure=not args.no_expose,
                            run_cors=not args.no_cors,

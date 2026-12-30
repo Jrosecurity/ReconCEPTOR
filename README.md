@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy) · [Tests](#readme-tests)
 
-<p align="center"><strong>v1.4.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.4.1</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -218,6 +218,7 @@ python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachet
 | `--js` · `--js-scope apex\|all` | Analyse JS files / of the main domain only (default) or of all subdomains |
 | `--js-max N` · `--js-html-max N` · `--js-max-mb MB` | Most JS files (500) / pages searched for JS (100) / size of one file (16); `0` = no limit, for the size the default |
 | `--js-verify-max N` · `--js-verify-max-delay SEC` | Most endpoints to verify (800, `0` = all) / ceiling of the automatic slow-down when a WAF refuses (2.0, `0` = off) |
+| `--js-verify-limited MIN` | On hosts that limit requests (429): minutes for similar pages (`/en/skin/a`, `/de/skin/b`, …) and guesses after the endpoints themselves (10, `0` = no limit). Pages left over: `raw/_js_endpoints_similar.txt` |
 | `--js-fetch-throttle SEC` | Ceiling of the automatic delay per host while JS files are fetched (default: off) |
 | `--deep-js-max N` · `--deep-js-verify-max N` | Most candidates of `--deep-js` (0 = all) / most requests of its verification (2000) |
 | `--js-har-fetch` · `--js-har-verify` | With `--js-har`: also fetch the JS files that the HAR refers to / also verify the endpoints |

@@ -171,9 +171,26 @@ def _normalize_subdomain(value: str) -> str:
             raise NormalizeError(f"Geçersiz etiket: {lbl!r} ({value})")
     return value
 
+_CODE_ESC = re.compile(r"(?:\\|%5C)+(?:u00([0-9a-f]{2})|(/))", re.I)
+_CODE_ROOT = re.compile(r"^(https?://[^/?#]+)/(?:[^?#]*/)?(?=(?:\\|%5C)+(?:u002f|/)[^/\\%])", re.I)     # h/en/\/api\/x: joined to the page by mistake
+_CODE_END = re.compile(r"(?:\\|%5C)+$", re.I)
+
+def _unescape_code(url):
+    """Crawlers cut addresses out of JSON inside of scripts: "https:\\/\\/h\\/en?a=1\\u0026b=2\\" is https://h/en?a=1&b=2"""
+    if "\\" not in url and "%5c" not in url.lower():
+        return url
+    def char(m):
+        c = "/" if m.group(2) else chr(int(m.group(1), 16))
+        return c if c in "/&=?-_.:+%#" else m.group(0)
+    url = _CODE_ESC.sub(char, _CODE_ROOT.sub(r"\1", url))
+    rest = _CODE_END.sub("", url)
+    in_value = "?" in rest and re.search(r"\\|%5C|(?:=|%3A|:)$", rest.partition("?")[2], re.I)       # ?dir=C:\ is meant so
+    return url if in_value else rest
+
 def _normalize_url(value: str) -> str:
     import posixpath
 
+    value = _unescape_code(value)
     if value.startswith("//"):
         value = "https:" + value
     elif not value.lower().startswith(("http://", "https://")):

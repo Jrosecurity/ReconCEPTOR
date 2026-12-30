@@ -15,7 +15,7 @@ _POLL_INTERVAL = 0.15
 
 class RunResult:
     def __init__(self, stdout="", stderr="", returncode=0, error=None,
-                 partial=False, timed_out=False, raw_path=None, skipped=False):
+                 partial=False, timed_out=False, raw_path=None, skipped=False, killed=False):
         self.stdout     = stdout
         self.stderr     = stderr
         self.returncode = returncode
@@ -24,6 +24,7 @@ class RunResult:
         self.timed_out  = timed_out
         self.raw_path   = raw_path
         self.skipped    = skipped
+        self.killed     = killed            # by the operating system, not by us
 
     @property
     def ok(self) -> bool:
@@ -284,15 +285,18 @@ def run_tool(
             error = f"timeout ({timeout}s)"
         elif cap_hit:
             error = t(f"çıktı sınırı aşıldı ({max_output_bytes // (1024*1024)}MB) — kısmi korundu", f"output limit exceeded ({max_output_bytes // (1024*1024)}MB) — partial kept")
+        elif returncode == -9:              # not stopped by us
+            error = t("işletim sistemi kapattı (exit -9), büyük olasılıkla bellek yetmedi", "killed by the operating system (exit -9), most likely out of memory")
         elif returncode != 0 and not stdout:
             error = f"returncode={returncode}"
         else:
             error = None
-        partial = bool((timed_out or cap_hit or was_skipped) and stdout)
+        killed = returncode == -9 and not (timed_out or cap_hit or was_skipped)
+        partial = bool((timed_out or cap_hit or was_skipped or killed) and stdout)
 
         return RunResult(stdout=stdout, stderr=stderr, returncode=returncode,
                          error=error, partial=partial, timed_out=timed_out,
-                         raw_path=saved_raw, skipped=was_skipped)
+                         raw_path=saved_raw, skipped=was_skipped, killed=killed)
 
     except FileNotFoundError:
         return RunResult(error=t("bulunamadı (FileNotFoundError)", "not found (FileNotFoundError)"))

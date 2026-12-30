@@ -6,7 +6,7 @@ import threading
 import time as _time
 import os as _os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from core.http_client import auth_active, get_text, _JS_MAX_BYTES, last_fetch_link, last_fetch_status, last_fetch_url
 from core.js_eval import JsEval
@@ -18,7 +18,7 @@ from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
 from core.normalizer import safe_urlparse, safe_urljoin, safe_host, origin_of, source_file
-from core.js_refs import (FIREWALL_PATH, code_in_attributes, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
+from core.js_refs import (CHALLENGE_JS, FIREWALL_PATH, code_in_attributes, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
                           refs_in_manifest)
 from core.js_store import _CHALLENGE_PAGE_RE
 from core.url_constructor import changes_state, hands_off
@@ -533,6 +533,8 @@ def _wrapper_bases(js, request=True):
             out.append(b)
     return out[:5]
 
+_ERROR_TEXT = re.compile(r"^([^\s(]*\{\}): \S.*$", re.S)         # Error(`${url}: HTTP ${status}`)
+
 def _reconstruct_dynamic(blob, js=None, asked=None):
     """URLs built from variables, templates, concat/join, object tables and wrapper calls. asked: gets those a request uses."""
     out, seen = [], set()
@@ -550,6 +552,7 @@ def _reconstruct_dynamic(blob, js=None, asked=None):
                 continue
             ep = _mm.group(1)
         ep = ep.split("#")[0].strip()
+        ep = _ERROR_TEXT.sub(r"\1", ep)
 
         if " " in ep.split("?")[0]:
             continue
@@ -913,7 +916,6 @@ def _decode_inline_map(ref):
         if ";base64" in m.group(1).lower():
             txt = base64.b64decode(m.group(2) + "=" * (-len(m.group(2)) % 4)).decode("utf-8", "replace")
         else:
-            from urllib.parse import unquote
             txt = unquote(m.group(2))
     except Exception:
         return ""
@@ -1185,7 +1187,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     js_cap = js_max if (js_max and js_max > 0) else 10_000_000
     progress.section(t(f"JS Analizi (scope={scope})", f"JS Analysis (scope={scope})"))
 
-    js_urls, html_pages = set(), set()
+    js_urls, html_pages, known_challenge = set(), set(), set()
     for u in datastore.get_values("url"):
         if not u.startswith("http"):
             continue
@@ -1196,6 +1198,11 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         _stored_js = (js_store is not None and js_store.has(u))
 
         if is_chunk_dir_junk(u) and not _stored_js:
+            continue
+        if CHALLENGE_JS.match(u):
+            known_challenge.add(u)
+            continue
+        if ("*" in safe_urlparse(u).path or u.endswith("$")) and not _stored_js:        # a pattern of robots.txt is no page
             continue
 
         if _is_js(u) or _stored_js or safe_urlparse(u).path.lower().endswith(".js.map"):
@@ -1249,13 +1256,18 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     _outside = {}              # host out of scope -> scripts that scanned pages load from there (named, never fetched)
     _follow = set()            # frames and redirect targets
 
+    _challenge_js = known_challenge      # seen, never fetched: nothing of the application is in it
+
     def _js_scope(u):
+        if CHALLENGE_JS.match(u):
+            _challenge_js.add(u)
+            return False
         return _same_scope(u, domain, scope, datastore) or _host_of(u) in _script_hosts
 
     lock = threading.Lock()
     F = {"bases": set(), "base_hints": {}, "open_paths": {}, "base_refs": set(), "base_names": {}, "secret": [], "endpoint": [], "param_endpoint": [], "sink": [], "infra": [],
          "logic": [], "comment": [], "hidden": [], "dev": [], "library": [],
-         "sourcemap": [], "files": set(), "hashes": {}, "pages": {}, "moved": set(), "unreadable": {}, "given": {}, "needs": {}, "link_size": 0,
+         "sourcemap": [], "files": set(), "hashes": {}, "pages": {}, "moved": set(), "unreadable": {}, "given": {}, "needs": {}, "link_size": 0, "echoes": {},
          "ext_infra": set()}
 
     def _scan_html(page):
@@ -1348,6 +1360,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if _attrs:
             _analyze(_attrs, page + " (inline)", F, lock)
         with lock:
+            if _status in (404, 410):
+                F["echoes"][page] = _no_lang(safe_urlparse(_landed).path)
             if origin_of(_landed) != origin_of(page):
                 F["pages"].setdefault(_canon_js_url(page), set()).add(origin_of(_landed))
                 F["moved"].add(page)
@@ -1760,6 +1774,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             _wait_all([pool.submit(_load_config, u, f) for u, f in sorted(_confs.items())[:30]])
 
     try:
+        _drop_echoes(F)
         _n_linked, _n_new = _link_files(F, lock)
         if _n_new:
             progress.info(t(f"{_n_linked} JS dosyası, değerlerini aldığı diğer dosyalarla birlikte okundu → {_n_new} adres tamamlandı",
@@ -1819,8 +1834,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     _n_waf = sum(1 for _u in _failed_urls if _fail_cls(_fs.get(_u)) == "waf")
     _n_empty = max(0, len(_failed_urls) - _n_dead - _n_waf)
 
-    _cf_challenge = any("cdn-cgi/challenge" in f for f in F["files"])
-    _all_cdncgi = bool(F["files"]) and all("/cdn-cgi/" in f for f in F["files"])
+    _cf_challenge = bool(_challenge_js)
+    _all_cdncgi = bool(F["files"] or _challenge_js) and all("/cdn-cgi/" in f for f in F["files"])
     _mostly_blocked = (_att >= 10 and _ok <= max(3, int(_att * 0.15))
                        and (_n_waf + _n_empty) >= _n_dead)
     _waf = (_cf_challenge or _all_cdncgi or _mostly_blocked) and _failed > 0 and not _ja_offline
@@ -2380,6 +2395,24 @@ def _remember_links(js, blob, source, F, lock):
         if needs and len(blob) <= LINK_FILE and F["link_size"] + len(blob) <= LINK_TOTAL:
             F["link_size"] += len(blob)
             F["needs"][source] = needs, blob
+
+_LANG_PART = re.compile(r"^/[a-z]{2}(?:[-_][A-Za-z]{2,4})?(?=/|$)")
+
+def _no_lang(path):
+    return _LANG_PART.sub("", unquote(path or "")).rstrip("/")
+
+def _drop_echoes(F):
+    """The page "not found" repeats the address that was asked for, once for each language: /de/text/css, /fr/text/css.
+    That the page names it proves nothing. The same address from any other place stays."""
+    def echo(ep, src):
+        page = _PAGE_LABEL.sub("", src)
+        asked = F["echoes"].get(page)
+        return bool(asked) and _no_lang(safe_urlparse(ep).path) == asked and ("//" not in ep.split("?")[0] or safe_host(ep) == safe_host(page))
+    if F["echoes"]:
+        for k in ("endpoint", "param_endpoint"):
+            F[k] = [x for x in F[k] if not echo(x[0], x[2])]
+
+_PAGE_LABEL = re.compile(r"^\[dyn\] | \((?:inline|json)\)$")
 
 def _link_files(F, lock):
     """Second look at the files that take their base address, HTTP client or address table from another file. -> files, addresses"""

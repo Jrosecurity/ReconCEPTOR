@@ -5,6 +5,37 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-30
+
+Found in the first long scan of a real site behind Cloudflare.
+
+### Added
+- `--js-verify-limited MINUTES` (default 10): on a host that limits requests, similar pages and guesses get this much time at
+  most. What is left over is listed in `raw/_js_endpoints_similar.txt`. Hosts without a limit are tried completely, as before.
+
+### Fixed
+- Verification asked for thousands of pages of one kind (`/en/skin/a`, `/de/skin/b`, …) before many API addresses, and the rate
+  limit of the site was used up. Endpoints written in the code and API addresses come first now, then guesses at other hosts and
+  base addresses, then a few samples for each kind of page and the rest. This also decides what `--js-verify-max` leaves out.
+- One host that refused everything stopped the verification of all hosts ("skipped by circuit-breaker"). Each host is counted
+  for itself now, and what was skipped is asked again after a pause.
+- A rate limit was not recognised when the page used for comparison came from the store of the CDN, or when it counted only one
+  directory such as `/api/`. The pace is now lowered until the site no longer refuses.
+- False "live": an error (503, 403) that a CDN had stored for one address, and a single odd answer to OPTIONS. Both are asked
+  again, past the store, before they count.
+- The script of Cloudflare's own check (`/cdn-cgi/challenge-platform/`, a new address on every page) was downloaded and
+  analysed thousands of times and gave addresses that do not exist.
+- Addresses that are none: error texts (`/api/x: HTTP 500`), patterns of robots.txt fetched as pages, the remains of JSON
+  escapes that crawlers leave (`/en\`, `\u0026`), and "not found" pages that repeat the requested address in every language.
+- `--resume` kept "live" and "blocked" endpoints of the earlier run even if the new check refuted them. They are asked again;
+  a live one is removed only when the site clearly answers that it does not exist.
+- nuclei could use up the memory of the computer and was then reported as `returncode=-9` with no results. It runs in groups of
+  hosts (larger ones with more free memory) with a memory target now; a group that is killed is tried again in smaller parts,
+  and hosts that could not be finished are named (`raw/_nuclei_unfinished.txt`). Any tool that the system kills is reported.
+
+### Removed
+- A test database (`localhost`) that was published with 1.4.0 by mistake.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added

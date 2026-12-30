@@ -8,6 +8,7 @@ import glob
 import hashlib
 import tempfile
 import threading
+import time
 from urllib.parse import urlparse as urlparse_module
 from core.runner import run_tool, RunResult, tool_exists
 from core import cf_gate
@@ -182,6 +183,19 @@ DNS_WORDLISTS = [_OWN_DNS_WL] + [
 PUBLIC_RESOLVERS = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9",
                     "149.112.112.112", "208.67.222.222", "208.67.220.220",
                     "64.6.64.6", "76.76.2.0"]
+
+def _free_memory():
+    """MB that programs can still get, 0 if unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            return next(int(x.split()[1]) for x in f if x.startswith("MemAvailable:")) // 1024
+    except (OSError, StopIteration, ValueError):
+        return 0
+
+def _go_memory_limit(share=0.6):
+    """Environment that makes a Go program clean up its memory before the computer runs out of it."""
+    free = _free_memory()
+    return {"GOMEMLIMIT": f"{max(512, int(free * share))}MiB"} if free and not os.environ.get("GOMEMLIMIT") else {}
 
 def _read_capped(path, cap=50 * 1024 * 1024):
 
@@ -659,7 +673,7 @@ class XToolRunner:
             err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
             if err and result.error:
                 reason = f"{result.error} → {err[:90]}"
-            status = "error" if "returncode" in str(result.error or "") else "empty"
+            status = "error" if result.killed or "returncode" in str(result.error or "") else "empty"
             if tool == "httpx" and "returncode" in str(result.error or ""):
                 reason += "  (PATH'te PD httpx yerine python httpx olabilir: 'which httpx')"
             self.progress.finish(name, status, reason); return
@@ -816,32 +830,75 @@ class XToolRunner:
                          error=t(f"XSS bulunamadı ({len(targets)} URL test edildi)",
                                  f"no XSS found ({len(targets)} URLs tested)"))
 
+    NUCLEI_GROUP = 15           # hosts for one run, more with much memory: 47 hosts have taken 6.5 GB
+
     def _run_nuclei(self, name):
         target = self._live_file
         if not target or not os.path.exists(target):
             self.progress.finish(name, "skipped", t("canlı host listesi yok (httpx çalıştır)","no live host list (run httpx)")); return
         out = os.path.join(self.raw_dir, "nuclei_raw.json")
         sev = self.config.get("nuclei_severity", "medium,high,critical")
-        cmd = ["nuclei", "-l", target, "-jsonl", "-o", out, "-silent",
-               "-severity", sev, "-rl", "200", "-c", "30",
-               "-timeout", "8", "-retries", "1"]
-        result = run_tool(cmd, timeout=self._to("nuclei"), max_output_bytes=self._max_out)
+        with open(target, encoding="utf-8", errors="ignore") as f:
+            hosts = list(dict.fromkeys(x.strip() for x in f if x.strip()))
+        open(out, "w").close()
+        size = max(self.NUCLEI_GROUP, int(_free_memory() / 1024 * 3.5))
+        n = min(10, -(-len(hosts) // size))            # ten groups at most: each one loads the templates again
+        todo = [(hosts[i::n], False) for i in range(n)]
+        limit, started = self._to("nuclei"), time.time()
+        unfinished, note, err, n = [], "", "", 0
+        while todo:
+            group, careful = todo.pop(0)
+            left = None if limit is None else limit - (time.time() - started)
+            if left is not None and left < 5:
+                note = t("süre aşıldı", "timed out")
+                unfinished += group + [h for g, _c in todo for h in g]
+                break
+            n += 1
+            lst, part = (os.path.join(self.raw_dir, f"_nuclei_b{n}{x}") for x in (".txt", ".json"))
+            with open(lst, "w", encoding="utf-8") as f:
+                f.write("\n".join(group) + "\n")
+            cmd = ["nuclei", "-l", lst, "-jsonl", "-o", part, "-silent",
+                   "-severity", sev, "-rl", "200", "-c", "10" if careful else "30",
+                   *(["-bs", "5", "-interactions-cache-size", "1000"] if careful else []),
+                   "-timeout", "8", "-retries", "1"]
+            result = run_tool(cmd, timeout=left and int(left), max_output_bytes=self._max_out, env=_go_memory_limit())
+            err = err or (result.stderr or "").strip().replace("\n", " ")
+            found = ""
+            if os.path.exists(part):
+                found = _read_capped(part)
+                with open(out, "a", encoding="utf-8") as f:            # findings made before a crash count
+                    f.write(found if not found or found.endswith("\n") else found + "\n")
+            for x in (lst, part):
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
+            if result.skipped:
+                note = t("atlandı (manuel Ctrl+K)", "skipped (manual Ctrl+K)")
+                unfinished += group + [h for g, _c in todo for h in g]
+                break
+            if result.killed and (len(group) > 1 or not careful):       # out of memory: again with fewer hosts at a time
+                self.progress.warn(t(f"nuclei bellek yüzünden kapandı ({len(group)} host) → daha küçük parçalarla tekrar deneniyor",
+                                     f"nuclei ran out of memory ({len(group)} hosts) → trying again in smaller parts"))
+                half = -(-len(group) // 2)
+                todo[:0] = [(g, True) for g in (group[:half], group[half:]) if g]
+            elif result.error:
+                note = str(result.error)
+                unfinished += group
+        rest = f" · {len(unfinished)}/{len(hosts)} " + t("host TAMAMLANMADI", "hosts NOT FINISHED") + (f" ({note})" if note else "") if unfinished else ""
+        if unfinished:
+            with open(os.path.join(self.raw_dir, "_nuclei_unfinished.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(dict.fromkeys(unfinished)) + "\n")
+            rest += " → raw/_nuclei_unfinished.txt"
 
-        content = ""
-        if os.path.exists(out):
-            try:
-                content = _read_capped(out)
-            except Exception:
-                pass
+        content = _read_capped(out)
         if not content:
-            reason = result.error or t("bulgu yok", "no findings")
-            err = (getattr(result, "stderr", "") or "").strip().replace("\n", " ")
+            reason = t("bulgu yok", "no findings") + rest
             if err:
                 reason = f"{reason} → {err[:90]}"
-            self.progress.finish(name, "empty", reason); return
-        total = self._store("nuclei", parse_output("nuclei", content).values)
-        note = t(" (süre aşıldı, kısmi)", " (timed out, partial)") if result.error and "timeout" in str(result.error) else ""
-        self.progress.finish(name, "ok", f"{total} " + t("bulgu", "findings") + note)
+            self.progress.finish(name, "error" if unfinished else "empty", reason); return
+        total = self._store("nuclei", list(dict.fromkeys(parse_output("nuclei", content).values)))
+        self.progress.finish(name, "ok", f"{total} " + t("bulgu", "findings") + rest)
 
     def _apex_in_scope(self):
         try:

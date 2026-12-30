@@ -20,6 +20,7 @@ _NAMED_MANIFEST = re.compile(r"""["'`]((?:https?://)?[\w\-./:]*(?:manifest|remot
 _ENCODED_JSON = re.compile(r"""\bcontent\s*=\s*["'](%7B[^"'\s]{10,200000})["']""", re.I)       # Ember engines: <meta content="%7B...">
 _FRAME = re.compile(r"<(i?frame|object|embed)\b([^>]{0,4000})>", re.I)
 FIREWALL_PATH = re.compile(r"/cdn-cgi/|/_Incapsula_Resource|/_sec/|/akam/")      # added by the firewall, not by the application
+CHALLENGE_JS = re.compile(r"^https?://[^/]+/cdn-cgi/challenge-platform/", re.I)     # Cloudflare's own check, a new address (?ray=) on every page
 _DATA_SCRIPT = re.compile(r"""\bsrc\s*=\s*["']?data:(?:text|application)/(?:javascript|ecmascript|x-javascript)([^,"'\s]{0,60}),([^"'\s>]+)""", re.I)
 _UI5_ROOTS = re.compile(r"""\bdata-sap-ui-resource-?roots\s*=\s*(?:'([^']{2,4000})'|"([^"]{2,4000})")""", re.I)
 _UI5_MODULE = re.compile(r"""\bdata-sap-ui-on-?init\s*=\s*["']module:([\w\-./]+)["']""", re.I)
