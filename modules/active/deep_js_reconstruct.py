@@ -3,6 +3,7 @@ import re
 from core.url_constructor import FILL_ID, changes_state, fill_placeholders, hands_off, options_only
 from core.i18n import t
 from core.js_eval import JsEval
+from core.js_flow import ROUTE_TABLE, WORD_ADDRESS
 from core.js_readable import readable
 from core.normalizer import origin_of, page_origins, safe_host, source_file, source_target
 import threading
@@ -336,7 +337,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
         if uop.startswith(("[const-ref] ", "[dotted-ref] ")):
             name = uop.split("] ", 1)[1].strip() if "] " in uop else ""
             if name:
-                ref_cands.append((src_js, name.split(".")[-1], name, pattern))
+                sure = pattern == "http_dotted" and re.match(r"(?:\$?fetch|axios|\.post)", hint) or ROUTE_TABLE.search(name.rpartition(".")[0])
+                ref_cands.append((src_js, name.split(".")[-1], name, pattern, bool(sure)))
             continue
         path = uop[len("[relative] "):].strip() if uop.startswith("[relative] ") else uop
         if not _looks_junk_route(path):
@@ -347,8 +349,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
     if resolve_refs and ref_cands:
         from core.http_client import get_text
         by_src = {}
-        for src_js, last, full, pattern in ref_cands:
-            by_src.setdefault(src_js, []).append((last, full, pattern))
+        for src_js, last, full, pattern, sure in ref_cands:
+            by_src.setdefault(src_js, []).append((last, full, pattern, sure))
         srcs = list(by_src.keys())
         try:
             progress.info(t("const-ref çözümü: %d kaynak-JS çekiliyor (%d ref) — son-segment ara",
@@ -372,10 +374,12 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
             loc = []
             content = readable(content)
             js = JsEval(content) if content else None
-            for last, full, pattern in by_src.get(src_js, []):
+            for last, full, pattern, sure in by_src.get(src_js, []):
                 lits = []
                 # The object the reference really points at, not any "list:" in the file.
-                exact = [v for v in (js.path_values(full) if js else ()) if "/" in v and "{}" not in v]
+                exact = [v for v in (js.path_values(full) if js else ()) if "{}" not in v]
+                # axios.post(PAY.CLAIM) with CLAIM: "claim": the value itself, not a guess from the names. headers.get(H.TYPE) is none.
+                exact = [v for v in exact if "/" in v] or [v for v in exact if sure and WORD_ADDRESS.match(v)]
                 if exact:
                     for v in exact[:8]:
                         if re.match(r"^https?://", v, re.I):

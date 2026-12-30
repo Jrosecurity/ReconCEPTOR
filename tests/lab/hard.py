@@ -80,6 +80,30 @@ EXPECT[f"mix.{APEX}"] = {
     ("GET", "/m/next/team-stats"): "chunk named only in the build manifest", ("GET", "/m/next/shared"): "chunk named only in the build manifest",
     ("GET", "/m/nextdata/feed"): "__NEXT_DATA__", ("POST", "/m/form/submit"): "form action", ("GET", "/m/htmx/rows"): "hx-get", ("GET", "/m/attr/data"): "data-url",
 }
+
+# ------------------------------------------------------------------ addresses without a slash: one word, or a base that ends with one
+WORD = {
+    "/js/opt.js": ('const w=e=>request({url:"withdraw",method:"POST",data:e});$.ajax({url:"search",data:q});var n=r(1);const c=e=>(0,n.A)({url:"refund",method:"post",data:e});'
+                   'track({url:"home",type:"pageview"});err({path:"email",type:"required"});', {"/search": "$.ajax({url})"}, {"/withdraw": "request({url, method})", "/refund": "(0,n.A)({url, method})"}),
+    "/js/min.js": ('var n=r(2);function a(e){return n.Z.post("claim",e)}function b(){return n.Z.get("wallets")}'
+                   'const l=t("checkout"),m=new Map;m.get("title");db.put("targeting",{a:1});window.open(u,"popup");Promise.reject(new E1("canceled",{url:u,method:v}));',
+                   {"/wallets": "n.Z.get, n.Z also posts"}, {"/claim": "n.Z.post"}),
+    "/js/val.js": ('const R={PAY:"pay-now",TOP:"ranking"};axios.post(R.PAY,e);function g(){let u="giveaway";return fetch(u)}fetch(R.TOP);const s=new EventSource("stream");axios.get("me");',
+                   {"/ranking": "table of words", "/giveaway": "variable", "/stream": "new EventSource", "/me": "two letters"}, {"/pay-now": "table of words"}),
+    "/js/a.js": ("(self.webpackChunkx=self.webpackChunkx||[]).push([[1],{10:(e,t,r)=>{r.d(t,{A:()=>n});const n={BONUS:'bonus',HDR:'x-total'}}}])", {}, {}),
+    "/js/b.js": ("(self.webpackChunkx=self.webpackChunkx||[]).push([[2],{20:(e,t,r)=>{var n=r(10);function o(e){return fetch(n.A.BONUS)}function i(e){return e.headers.get(n.A.HDR)}}}])",
+                 {"/bonus": "table of words in another file"}, {}),
+    "/js/base.js": ('const q=(e,i)=>fetch(e.apiUrl+"v2/me/"+i,{headers:h});q(window.CFG,"token");const o=(e,i)=>fetch(`${e.apiUrl}orders/${i}/pay`);', {"/core/v2/me/token": "unknown base that ends with a slash",
+                    "/core/orders/{}/pay": "unknown base that ends with a slash"}, {}),
+    "/js/tick.js": ("class B{getApiUrl({url:T,isV2Api:j,server:P}){let F=(j?this.serverApiV2:this.server)||P||``,R=`${F}/${T}`;return j&&F.endsWith(`/api`)&&(R=`${F}v2/${T}`),R}"
+                    "async request(t,u,p=null,o={}){let c=this.getApiUrl({url:u,isV2Api:o.isV2Api,server:o.server});return raw(c,{method:t,body:p})}}"
+                    "class A extends B{sub(){return this.request(`post`,`push/subscribe`,null,{isV2Api:!0})}gift(e){return axios.post(`gift`,e)}}",
+                    {}, {"/apiv2/push/subscribe": "base.endsWith('/api'), all text in backticks", "/gift": "one word in backticks"}),
+}
+EXPECT[f"wd.{APEX}"] = {**{("GET", p): why for _js, get, _post in WORD.values() for p, why in get.items()},
+                        **{("POST", p): why for _js, _get, post in WORD.values() for p, why in post.items()}}
+SETS = {"mix": (MIX_FILES, MIX_PAGE), "wd": ({k: v[0] for k, v in WORD.items()}, "<!doctype html><html><head><title>Words</title><script>window.CFG={apiUrl:'/core/'}</script>" + "".join(
+    f'<script src="{k}"></script>' for k in WORD) + "</head><body>" + "words " * 40 + "</body></html>")}
 HOSTS = {h: ("127.0.0.%d" % (40 + i), True, True) for i, h in enumerate(EXPECT)}
 _ROUTES = {h: [(m, re.compile(re.escape(p).replace(r"\{\}", "[^/]+") + "/?")) for m, p in e] for h, e in EXPECT.items()}
 JSON = {"Content-Type": "application/json"}
@@ -97,11 +121,11 @@ def site(host):
     b = host.split(".")[0]
     pages = {"wp": [n for n in FILES if n.startswith("wp/main")], "vi": [n for n in FILES if n.startswith("vi/main")],
              "ev": [n for n in FILES if n.startswith("ev/main")], "ob": ["ob/light.js", "ob/default.js"]}.get(b, [])
-    page = MIX_PAGE if b == "mix" else ("<!doctype html><html><head><title>" + b + "</title>" + "".join(
+    page = SETS[b][1] if b in SETS else ("<!doctype html><html><head><title>" + b + "</title>" + "".join(
         f'<script {"type=module " if b == "vi" else ""}src="/assets/{n}"></script>' for n in pages) + "</head><body><div id=app></div>" + "app " * 40 + "</body></html>")
 
     def answer(m, path, q, h, body):
-        js = MIX_FILES.get(path) if b == "mix" else FILES.get(path[len("/assets/"):]) if path.startswith("/assets/") else None
+        js = SETS[b][0].get(path) if b in SETS else FILES.get(path[len("/assets/"):]) if path.startswith("/assets/") else None
         if js is not None:
             return 200, {"Content-Type": "application/javascript"}, js
         if path == "/":

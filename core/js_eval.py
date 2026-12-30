@@ -42,7 +42,7 @@ _BASE_NAME = re.compile(r"(?i)(?:\w*_)?(?:api|base|backend|server|service|gatewa
 _BASE_VALUE = re.compile(r"(?:https?://[\w.\-]+(?::\d+)?)?(?:/[\w.\-~]+){0,5}/?$")
 _OPEN_PART = re.compile(r"\{\}(?:\.\w{1,5})?$")
 _VERSION_PART = re.compile(r"v?\d+(?:\.\d+)+$|v\d+$", re.I)
-_SIMPLE_REGEX = re.compile(r"/(\^?(?:\\/|\[\\?/\])[+*]?\$?)/(g?)$")       # /^\//, /\/+$/, /\//g
+_SIMPLE_REGEX = re.compile(r"/(\^?(?:(?:\\/|\[\\?/\])[+*?]?|[\w\-]|\\\.)+\$?)/(g?)$")       # /^\//, /\/+$/, /\//g, /\/api\/?$/
 _HINT = re.compile(r"/[A-Za-z][\w\-]{1,30}(?:/[A-Za-z][\w\-]{1,30})?/?$")
 # where a short address is a page, a pattern or the request itself, not a base URL
 _NOT_BASE_KEY = frozenset(("path", "to", "href", "pathname", "redirect", "redirectTo", "route", "as", "from", "src", "action"))
@@ -51,6 +51,7 @@ _HINT_KEY = frozenset(("root", "mount", "base", "prefix", "host", "server", "ser
 _NOT_BASE_CALL = _REQ_VERB | _REQ_FN | frozenset(("push", "navigate", "startsWith", "endsWith", "includes", "indexOf", "test", "match",
                                                   "require", "replace", "split", "assign", "pushState", "replaceState", "open"))
 # bundlers write imported JSON as JSON.parse('{"apiBase":"/svc"}')
+_PLAIN_TICK = re.compile(r"`(?:[^`\\$\n]|\\.|\$(?!\{))*`")
 _JSON_TEXT = re.compile(r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.)*`)\s*\)""", re.S)
 _JSON_TOK = re.compile(r'''"((?:[^"\\]|\\.)*)"|([{}\[\],:])|(-?\d[\d.eE+\-]*)|(true|false|null)''')
 UNKNOWN = "{}"
@@ -110,6 +111,11 @@ class JsEval:
                     pos = m.end()
                     continue
             if c == "`":
+                m = _PLAIN_TICK.match(b, pos)
+                if m and (not V or K[-1] == "o" and V[-1] not in _CLOSE or K[-1] == "i" and V[-1] in _KW_BEFORE_EXPR):
+                    push("s", m.group()[1:-1], pos)         # new bundlers write every "text" as `text`
+                    pos = m.end()
+                    continue
                 st.append(len(V))
                 push("o", "`(", pos)
                 pos = self._chunk(push, st, M, V, pos + 1)

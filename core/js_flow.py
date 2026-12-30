@@ -10,7 +10,14 @@ from core.js_parse import num_key
 from core.js_eval import (JsEval, UNKNOWN, MAX_LEN, MAX_VALUES, _BASE_KEYS, _BASE_VALUE, _CLOSE, _KEEP_CALLS, _KW_BEFORE_EXPR, _OPEN,
                           _REGEX, _REQ_FN, _REQ_VERB, _SIMPLE_REGEX, _Stop, _PASS_FN)
 
-_WORD_ADDRESS = re.compile(r"[A-Za-z][\w\-]{1,40}(?:\.(?:php|json|aspx?|jsp|do|action|cgi|xml))?(?:\?[^\s'\"]*)?$")
+_RELATIVE = re.compile(r"[A-Za-z][\w\-]*(?:/[\w\-.~]+)*/?(?:\?[^\s'\"]*)?$")
+WORD_ADDRESS = re.compile(r"[A-Za-z][\w\-]{1,40}(?:\.(?:php|json|aspx?|jsp|do|action|cgi|xml))?(?:\?[^\s'\"]*)?$")
+ROUTE_TABLE = re.compile(r"(?:^|[_.]|(?<=[a-z]))(?i:apis?|routes?|endpoints?|urls?|uris?|paths?)(?=$|[_.]|[A-Z])")       # ENDPOINTS.CLAIM, apiRoutes.claim
+_BASE_LIKE = re.compile(r"(?i)[\w$]*(?:url|uri|endpoint|host|api|base|root|prefix|server|gateway|backend|origin)_?$")
+_LABELS = frozenset(("type", "kind", "tagName", "nodeName", "displayName", "code", "message", "event", "status", "state", "mode", "method", "role",
+                     "label", "title", "className", "locale", "lang"))
+_GLOBAL = frozenset(("window", "self", "globalThis", "global", "top", "parent", "this", "$", "jQuery"))
+_ANSWER = frozenset(("then", "catch", "finally", "subscribe", "pipe", "json", "text", "done", "fail", "toPromise", "success", "unwrap"))
 _HTTP_NAMES = frozenset(("axios", "$", "jQuery", "http", "$http", "httpClient", "ky", "superagent", "ajax", "request", "$axios"))
 STEPS_FILE, MAX_SITES, DEPTH = 400_000, 1500, 9
 # x.get(...) calls every method named get, so most callers of a method in a big file are none. (callers by name, go on where the work
@@ -56,6 +63,9 @@ class Flow(JsEval):
         self.anys = set()                                   # functions taken with the arguments of all their callers
         self.most = int(STEPS_FILE * max(1, self.n / 250_000))      # work for the file: grows with its size
         self.out, self.far, self.unfinished = [], False, False
+        self.single, self.both, self._talks = {}, set(), None        # one-word addresses: {word: offset}, see words()
+        self._written = self._ends = None
+        self.asks_by_name = False                           # fetch(n.A.CLAIM), and n.A is not in this file
         self.near, self.patient = ROUNDS[0]
         self.needs, self.home, self.steps, self._limit = set(), frozenset(), 0, self.most
         self._ents, self._site_memo, self._cut, self._recv, self._fields_of = {}, {}, {}, None, {}
@@ -637,6 +647,59 @@ class Flow(JsEval):
 
     # ------------------------------------------------------------------ names
     def _name(self, name, j):
+        vals = self._name_of(name, j)
+        for lo, hi, text in self._endings().get(name, ()):          # base.endsWith("/api") && (url = `${base}v2/${path}`)
+            s = self._find(name, self.sc[j]) if lo <= j < hi else None
+            if s is not None and s == self._find(name, self.sc[lo - 1]) and not any(         # not changed since: b = b.slice(0, -4)
+                    lo <= w[0] < j and not (isinstance(w[1], int) and w[1] <= j < self._expr_end(w[1])) for w in self.names[s][name][0]):
+                fit = [x for x in vals if isinstance(x, str) and x.endswith(text)]
+                return self._merge(fit, [UNKNOWN + text]) if UNKNOWN in vals or "" in vals else fit or vals
+        return vals
+
+    def _endings(self):
+        """{name: [(from, to, text)]}: between these tokens the text ends with this, the code has just checked it."""
+        if self._ends is None:
+            self._ends, V, K, i = {}, self.V, self.K, 0
+            while True:
+                try:
+                    i = V.index("endsWith", i + 1)
+                except ValueError:
+                    break
+                if i + 5 >= self.n or V[i - 1] not in (".", "?.") or K[i - 2] != "i" or V[i - 3] in (".", "?.", "!") or V[i + 1] != "(":
+                    continue
+                text, e = self._text(i + 2)
+                if not text or V[e] != ")" or not re.search(r"\w", text):
+                    continue
+                at, e, asks = e + 1, e + 1, 0
+                if V[at] == ")" and V[i - 4] == "if" and V[i - 3] == "(":
+                    at = e = at + 1
+                    e = self.M.get(at, at) if V[at] == "{" else self._expr_end(at)
+                elif V[at] in ("&&", "?"):
+                    while e < self.n:
+                        if K[e] == "o":
+                            if V[e] in _OPEN:
+                                e = self.M.get(e, self.n)
+                            elif V[e] == "?":
+                                asks += 1
+                            elif V[e] == ":" and asks > 1:
+                                asks -= 1
+                            elif V[e] in _CLOSE or V[e] in ("||", "??", ",", ";", ":"):
+                                break
+                        e += 1
+                    e = min(e, self._expr_end(at + 1))
+                if e > at:
+                    self._ends.setdefault(V[i - 2], []).append((at, e, text))
+        return self._ends
+
+    def _text(self, i):
+        """(text, token after it) of "text" or `text`, (None, i) for anything else"""
+        if self.K[i] == "s":
+            return self.V[i], i + 1
+        if self.V[i] == "`(" and self.K[i + 1] == "c" and self.V[i + 2] == "`)":
+            return self.V[i + 1], i + 3
+        return None, i
+
+    def _name_of(self, name, j):
         s = self._find(name, self.sc[j])
         if name == "arguments" and s is None:
             return self._param(self._plain(self.sc[j]), (0, (), True, None))
@@ -2524,7 +2587,7 @@ class Flow(JsEval):
             if c["ext"] is not None and among(c["ext"], asks):                  # class R extends Request
                 asks |= {(V[x], self._find(V[x], self.sc[x])) for x in (c["at"] + 1, c["at"] - 2) if K[x] == "i" and V[x] != "extends"}
         for j in range(2, self.n):
-            if V[j] == "(" and V[j - 2] == "new" and V[j + 1] != ")" and among(j - 1, asks):
+            if V[j] == "(" and V[j - 2] == "new" and V[j + 1] != ")" and (V[j - 1] == "EventSource" or among(j - 1, asks)):
                 yield j, 0, None
 
         def asking(o):
@@ -2552,7 +2615,7 @@ class Flow(JsEval):
                     yield j + 1, 1, None
                 elif v in _REQ_FN and V[j - 1] not in ("function", "new", "get"):
                     yield j + 1, 0, None
-                elif V[j + 2] == "{" and v not in _REQ_VERB:          # anything({url: ..., method: ...})
+                elif V[j + 2] == "{" and (v not in _REQ_VERB or not member):          # anything({url: ..., method: ...})
                     if asking(j + 2):
                         yield j + 1, 0, None
                 elif (v in _REQ_VERB or v == "load") and member and j + 1 not in done:
@@ -2562,8 +2625,8 @@ class Flow(JsEval):
                     yield j + 1, 0, None
                 elif self._like_fetch(j + 1):
                     yield j + 1, 0, ("shape", j)
-            elif K[j] == "o" and V[j] in (")", "]") and V[j + 1] == "(" and self._like_fetch(j + 1):
-                yield j + 1, 0, None
+            elif K[j] == "o" and V[j] in (")", "]") and V[j + 1] == "(" and (self._like_fetch(j + 1) or V[j] == ")" and V[j + 2] == "{" and asking(j + 2)):
+                yield j + 1, 0, None                                        # (0, n.A)({url: ..., method: ...})
             elif ready and K[j] == "o" and V[j] == ")" and V[j + 1] == "(" and V[j + 3] in (")", ",") and among(j + 2, ready):
                 yield j + 1, 0, None                                        # (0, m.default)(y)
             elif K[j] == "o" and V[j] == ")" and V[j + 1] == "(" and V[j - 1] in _REQ_FN and V[j + 2] != ")":
@@ -2715,14 +2778,125 @@ class Flow(JsEval):
 
     def words(self):
         """[(offset, "users")] of requests for one bare word whose base is not known: fetch("health"), client.get("users")."""
-        out = []
+        out = {}
         for o, k, dot in self._sinks():
             toks = self._arg_tokens(o)
-            if len(toks) <= k or self.K[toks[k]] != "s" or self.V[toks[k] + 1] not in (",", ")") or not _WORD_ADDRESS.match(self.V[toks[k]]):
+            if len(toks) <= k:
                 continue
-            if dot is None or not isinstance(dot, int) or self.V[dot - 1] in _HTTP_NAMES or self._made_by_create(dot - 1):
-                out.append((self.P[toks[k]], self.V[toks[k]]))
-        return out
+            at = toks[k]
+            if self.V[at] == "{" and self.K[at] == "o":
+                e = next((e for e in map(self._entries(at)[0].get, _URL_KEYS) if e), None)
+                if not e or e[0] != "v" or not self._sure_object(o, dot, at):
+                    continue
+                at = e[1]
+            elif not self._sure_call(o, k, dot, False):
+                continue
+            text, end = self._text(at)
+            if text and self.V[end] in (",", ")", "}") and WORD_ADDRESS.match(text):
+                out.setdefault(text, self.P[at])
+        for x, p in self.single.items():
+            out.setdefault(x, p)
+        return [(p, x) for x, p in out.items()]
+
+    # "claim" may be an address, an event, a key, a label. It counts only where the code itself shows that it is requested.
+    def _sure_call(self, o, k, dot, any_client=True):
+        """Is the argument k of the call at o an address, whatever it looks like? any_client: also n.Z.post("claim")."""
+        K, V = self.K, self.V
+        if k and V[o - 1] == "open":                        # xhr.open("POST", x), not window.open(x, "name")
+            a = self._arg_tokens(o)[0]
+            e = self._expr_end(a) - 1
+            how = self._text(a)[0]
+            return how.upper() in _METHODS if how is not None else K[e] == "i" and bool(re.search(r"(?i)(?:method|type|verb)$", V[e]))
+        if isinstance(dot, tuple) and dot[0] == "shape" or dot is None and V[o - 1] not in _REQ_FN and V[self._arg_tokens(o)[-1]] == "{":
+            return self._sure_shape(o)
+        if V[o - 1] == "fetch" and V[o - 2] in (".", "?.") and V[o - 3] not in _GLOBAL:       # boxes.fetch("moov") of a library
+            return self._answered(o) or V[self._head(o - 1) - 1] == "="
+        if not isinstance(dot, int):
+            return True
+        if V[dot - 1] in _HTTP_NAMES or self._made_by_create(dot - 1):
+            return True
+        if not any_client or V[dot] not in (".", "?."):
+            return False
+        i, names = o + 1, ""
+        while V[o - 1] in _REQ_VERB and K[i] == "i" and V[i + 1] == "." and K[i + 2] == "i":
+            i, names = i + 2, names + V[i] + "."
+        if names and ROUTE_TABLE.search(names[:-1]):        # x.get(ENDPOINTS.CLAIM)
+            return True
+        talks = self._clients_by_use().get(self._receiver(dot), ())
+        if V[o - 1] in ("post", "patch"):                   # no Map has these, but an event bus can
+            return "address" in talks or self._answered(o)
+        return V[o - 1] in _REQ_VERB and "post" in talks
+
+    def _is_label(self, x):
+        """Everywhere in this file the word is the type, the status, the title of something: {type: "DOMElement"}"""
+        if self._written is None:
+            self._written = {}
+            for i in range(self.n):
+                text = self._text(i)[0]
+                if text and WORD_ADDRESS.match(text):
+                    self._written.setdefault(text, []).append(self.V[i - 1] in (":", "=") and self.K[i - 2] in "is" and self.V[i - 2] in _LABELS)
+        return all(self._written.get(x, (False,)))
+
+    def _sure_shape(self, o):
+        """send("claim", {method: "POST"}), not new ApiError("canceled", {url: u, method: m})"""
+        if self.V[self._head(o - 1) - 1] == "new" or re.search(r"(?:^super|Error|Exception)$", self.V[o - 1]):
+            return False
+        for at in self._arg_tokens(o)[1:]:
+            have = self._entries(at)[0] if self.V[at] == "{" and self.K[at] == "o" else {}
+            if "method" in have:
+                return not any(x in have for x in ("url", "uri", "status", "code"))
+        return False
+
+    def _sure_object(self, o, dot, at):
+        """{url: "claim", method: "POST"}, not {path: "email", type: "required"}"""
+        K, V = self.K, self.V
+        have = self._entries(at)[0]
+        key = next((x for x in _URL_KEYS if x in have), None)
+        how = next((have[x] for x in ("method", "httpMethod", "verb", "type") if x in have), None)
+        if how and how[0] == "v" and K[how[1]] == "s":
+            return V[how[1]].upper() in _METHODS
+        if key not in ("url", "uri"):
+            return False
+        return V[o - 1] in _REQ_FN or isinstance(dot, int) and V[dot - 1] in _HTTP_NAMES \
+            or bool(how) and any(x in have for x in ("method", "httpMethod"))
+
+    def _unknown_name(self, i):
+        """n.A.CLAIM of which nothing is known here"""
+        return self.K[i] == "i" and self.V[i + 1] == "." and self.K[i + 2] == "i" and self.V[self._expr_end(i)] in (",", ")", "}") \
+            and all(x == UNKNOWN for x in self._values_of(i))
+
+    def _receiver(self, dot):
+        """What the method behind `dot` is called on, the same for every place where it is the same: n.Z"""
+        h = self._head(dot - 1)
+        return tuple(self.V[h:dot]), self._find(self.V[h], self.sc[h]) if self.K[h] == "i" and self.V[h] != "this" else None
+
+    def _answered(self, o):
+        """Does somebody wait for the answer of this call, or hand it on?"""
+        V = self.V
+        e, h = self.M.get(o, self.n), self._head(o - 1)
+        if V[e + 1] in (".", "?.") and V[e + 2] in _ANSWER or V[h - 1] in ("await", "yield", "return", "=>"):
+            return True
+        return V[h - 1] == "," and V[h - 2] == "4" and V[h - 3] == "["          # await in the code that TypeScript writes: [4, x.post()]
+
+    def _clients_by_use(self):
+        """{receiver: {"address", "post"}}: it is asked for something with a slash; it posts, and that is no event."""
+        if self._talks is None:
+            self._talks = {}
+            for v in ("post", "patch", "get", "put", "delete", "request"):
+                for c, o in self.mcalls.get(v, ()):
+                    a, end = o + 1, min(self._expr_end(o + 1), o + 12)
+                    slash = any(self.K[i] in "sc" and self.V[i][:1] == "/" or self.K[i] == "s" and self.V[i][:4] == "http" for i in range(a, end))
+                    if slash or v in ("post", "patch") and self.K[a] in "sco" and self._answered(o):
+                        self._talks.setdefault(self._receiver(c - 1), set()).update((["address"] if slash else []) + (["post"] if v in ("post", "patch") else []))
+        return self._talks
+
+    def _behind_base(self, tok):
+        """apiUrl + "claim", `${env.API_URL}claim`: an unknown base in front of a path"""
+        K, V = self.K, self.V
+        i, sep = (tok + 3, "}") if V[tok] == "`(" and V[tok + 1] == "" and V[tok + 2] == "${" else (tok, "+")
+        while K[i] == "i" and V[i + 1] in (".", "?.") and K[i + 2] == "i":
+            i += 2
+        return K[i] == "i" and V[i + 1] == sep and bool(_BASE_LIKE.match(V[i]))
 
     def _follow(self, left, out, seen, second, plain, single, optional):
         """Adds the addresses of the requests in `left`, as far as the callers up to self.near tell them."""
@@ -2731,6 +2905,7 @@ class Flow(JsEval):
                 break
             home = frozenset(self._chain(self.sc[o]))
             self._limit = min(self.most, self.steps + STEPS[kind][turn])
+            word = []
 
             def address():
                 bases, res, path_only = [""], [], False
@@ -2753,28 +2928,48 @@ class Flow(JsEval):
                 if guess:
                     bases = [b for b in self._at(single, 0) if isinstance(b, str)] or [""]
                 asked = self._values_of(tok)
+                sure = self._sure_call(o, _k, dot)
+                if sure and self._unknown_name(tok):
+                    self.asks_by_name = True
                 if bases != [""] and any(isinstance(x, tuple) and x[0] == "fn" for x in asked):      # client.request(() => ({path}))
                     asked = [y for x in asked for y in (self._call(x, ()) if isinstance(x, tuple) and x[0] == "fn" else [x])]
                 for x in asked:
                     if isinstance(x, tuple) and x[0] in ("obj", "mix", "any", "rec"):
                         own = next((r for r in ([y for y in self._get(x, key) or () if isinstance(y, str) and y != UNKNOWN]
                                                 for key in _BASE_KEYS) if r), None)
+                        if x[0] == "obj" and self._sure_object(o, dot, x[1]):
+                            e = next((e for e in map(self._entries(x[1])[0].get, ("url", "uri")) if e), None)
+                            self.asks_by_name = self.asks_by_name or bool(e) and e[0] == "v" and self._unknown_name(e[1])
                         for key in _URL_KEYS:
                             u = [y for y in self._get(x, key) or () if isinstance(y, str)]
                             if u:
                                 res += [(b, y) for b in own or bases for y in u]
+                                if (guess or bases == [""]) and not own and x[0] == "obj" and self._sure_object(o, dot, x[1]):
+                                    word.extend(y for y in u if WORD_ADDRESS.match(y))
                                 break
                     elif isinstance(x, str) and not _HEADER.match(x):
                         known = x.startswith(("/", "http", UNKNOWN + "/"))
                         if path_only and not known:
                             continue
-                        if known or bases != [""] and not guess or ("/" in x or "?" in x) and guess or dot is None:
+                        if x[:2] == UNKNOWN and x[2:3].isalpha() and _RELATIVE.match(x[2:].replace(UNKNOWN, "0")) and self._behind_base(tok):
+                            x = UNKNOWN + "/" + x[2:]                       # the base ends with a slash: API_URL + "orders/" + id
+                        if (bases == [""] or guess) and sure and WORD_ADDRESS.match(x):
+                            word.append(x)
+                        if known or bases != [""] and not guess or ("/" in x or "?" in x or sure) and guess or dot is None or sure and "/" in x:
                             res += [(b, x) for b in bases]
                 return res
             try:
                 for env in self._close(address, 0, home, DEPTH, set()):
                     self.env, self.home = env, home
-                    for b, x in address():
+                    del word[:]
+                    found = address()
+                    for x in word if not plain[0] else ():           # of an own function the request inside of it is followed
+                        if self._is_label(x):
+                            continue
+                        self.single.setdefault(x, self.P[o])
+                        if any(b for b, _x in found):
+                            self.both.add(x)                        # the base is only a guess
+                    for b, x in found:
                         x = self._finished(b, x)
                         if tok in optional and re.search(r"/:\w+$", x):       # Task.query(): the address without :id
                             left_out = re.sub(r"(?:/:\w+)+$", "", x)

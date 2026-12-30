@@ -153,6 +153,172 @@ def test_requests_for_one_word(code, want):
     assert sorted(x for _pos, x in Flow(JsEval(code)).words()) == sorted(want)
 
 
+@pytest.mark.parametrize("code,want,never", [
+    ("export const w=e=>request({url:'withdraw',method:'POST',data:e})",
+     {"/withdraw"}, set()),
+    ("$.ajax({url:'search',type:'POST',data:d})",
+     {"/search"}, set()),
+    ("$.ajax({url:'search.php'})",
+     {"/search.php"}, set()),
+    ("axios({url:'refund',method:'post'})",
+     {"/refund"}, set()),
+    ("axios.request({url:'refund'})",
+     {"/refund"}, set()),
+    ("var n=r(1);a.d=e=>(0,n.A)({url:'refund',method:'post',data:e})",
+     {"/refund"}, set()),
+    ("var n=r(1);function a(e){return Object(n.a)({url:'refund',method:'get',params:e})}",
+     {"/refund"}, set()),
+    ("var n=r(1);function a(e){return n.Z({url:'refund',method:e.m})}",
+     {"/refund"}, set()),
+    ("const q={url:'refund',method:'GET'};send(q)",
+     {"/refund"}, set()),
+    ("track({url:'home',type:'pageview'});load({url:'sprite',type:'image'})",
+     set(), {"/home", "/sprite"}),
+    ("err({path:'email',type:'required',message:'x'});new Schema({path:'name',method:'unique'})",
+     set(), {"/email", "/name"}),
+    ("var n=r(1);function a(e){return n.Z.post('claim',e)}",
+     {"/claim"}, set()),
+    ("var n=r(1);const a=async e=>{const t=await n.Z.post('claim',e);return t.data}",
+     {"/claim"}, set()),
+    ("var n=r(1);n.Z.post('claim',e).then(t=>x(t.data))",
+     {"/claim"}, set()),
+    ("var n=r(1);n.Z.get('/users/list').then(x);n.Z.post('claim',e);",
+     {"/claim", "/users/list"}, set()),
+    ("var n=r(1);function a(){return n.Z.post('claim',{})}function b(){return n.Z.get('wallets')}function c(){return n.Z.delete('session')}",
+     {"/claim", "/session", "/wallets"}, set()),
+    ("var n=r(1);n.Z.put('wallet',{a:1}).then(x);n.Z.post('claim',e).then(x)",
+     {"/claim", "/wallet"}, set()),
+    ("class A{claim(e){return this.api.post('claim',e)}list(){return this.api.get('ranking')}}",
+     {"/claim", "/ranking"}, set()),
+    ("const R={PAY:'pay-now',OUT:'cash-out'};fetch(R.PAY,{method:'POST'});axios.post(R.OUT)",
+     {"/cash-out", "/pay-now"}, set()),
+    ("function a(){let u='giveaway';return fetch(u)}",
+     {"/giveaway"}, set()),
+    ("const PAY='jackpot';axios.post(PAY,e)",
+     {"/jackpot"}, set()),
+    ("function a(t){let u='win';t&&(u='lose');return fetch(u)}",
+     {"/lose", "/win"}, set()),
+    ("function api(p,o){return fetch(p,o)}api('withdraw',{method:'POST'});api('deposit')",
+     {"/deposit", "/withdraw"}, set()),
+    ("class H{get(p){return fetch(p)}}const h=new H;h.get('wallets');const m=new Map;m.get('title');t.headers.get('accept')",
+     {"/wallets"}, {"/accept", "/title"}),
+    ("function a(e){return fetch(e.API_URL+'withdraw')}",
+     {"/withdraw"}, set()),
+    ("function a(e){return fetch(`${e.apiUrl}withdraw`)}",
+     {"/withdraw"}, set()),
+    ("function a(e,i){return fetch(e.apiUrl+'orders/'+i)}",
+     {"/orders/{}"}, {"/{}orders/{}"}),
+    ("function a(e,i){return axios.get(`${e.baseUrl}orders/${i}/pay`)}",
+     {"/orders/{}/pay"}, {"/{}orders/{}/pay"}),
+    ("function a(e){return fetch(e.name+'Suffix')}",
+     set(), {"/Suffix"}),
+    ("const s=new EventSource('stream')",
+     {"/stream"}, set()),
+    ("const s=new EventSource('feed/stream',{withCredentials:!0})",
+     {"/feed/stream"}, set()),
+    ("const s=new EventSource(e.base+'/live/'+i)",
+     {"/live/{}"}, set()),
+    ("axios.get('me');fetch('me')",
+     {"/me"}, set()),
+    ("var x=new XMLHttpRequest;x.open('POST','session')",
+     {"/session"}, set()),
+    ("const c=axios.create({baseURL:'/shop'});c.post('pay',e);const P={A:'cart'};c.get(P.A)",
+     {"/shop/cart", "/shop/pay"}, {"/cart", "/pay"}),
+    ("axios.defaults.baseURL='/svc';axios.post('login',e)",
+     {"/svc/login"}, set()),
+    ("const ENDPOINTS={A:'ranking',B:'claim'};this.svc.get(ENDPOINTS.A);t.put(ENDPOINTS.B,e)",
+     {"/claim", "/ranking"}, set()),
+    ("const H={TYPE:'content-type',ID:'x-request'};r.headers.get(H.TYPE);e.get(H.ID);cache.put(H.ID,1)",
+     set(), {"/content-type", "/x-request"}),
+    ("const l=t('checkout');i18n.get('title');z('jackpot');const E={A:'jackpot'}",
+     set(), {"/checkout", "/jackpot", "/title"}),
+    ("window.open(u,'popup');win.open('/help','helpwin');dialog.open(Cmp,'wide')",
+     set(), {"/helpwin", "/popup", "/wide"}),
+    ("db.put('sessionStore',{a:1});async()=>{await T.put('targetStore',{a:1})};lru.put('key1',v)",
+     set(), {"/key1", "/sessionStore", "/targetStore"}),
+    ("fd.delete('avatar');params.delete('page');const s=new Set;s.delete('abc');localStorage.getItem('session')",
+     set(), {"/abc", "/avatar", "/page", "/session"}),
+    ("class Bus{post(n,d){(this.l[n]||[]).forEach(f=>f(d))}}const b=new Bus;export const go=()=>b.post('opened',1)",
+     set(), {"/opened"}),
+    ("port.post('ready');worker.post('init',1);",
+     set(), {"/init", "/ready"}),
+    ("const k=e.get('WEBGL_lose_context');r.headers.get('content-type');q.get('utm_source')",
+     set(), {"/WEBGL_lose_context", "/content-type", "/utm_source"}),
+    ("function f(e){return e.get('name')}f(new FormData(x));f(new Map)",
+     set(), {"/name"}),
+    ("importScripts('worker.js');new Worker('worker.js')",
+     set(), {"/worker.js"}),
+    ("const a=_.get(o,'user');(0,l.get)(o,'user.name');yield (0,u.put)({type:'LOAD',url:'x'})",
+     set(), {"/user"}),
+    ("""class E1 extends Error{}const f=(e,u,m)=>Promise.reject(new E1("canceled",{status:e.status,url:u,method:m}))""", set(), {"/canceled"}),
+    ("""function b(t){return{box:function(e){return t&&"function"==typeof t.fetch?n(t.fetch(e)):null}}}b(q).box("moov")""", set(), {"/moov"}),
+    ("""class N{constructor(){this.type="DOMElement"}src(){return this.type}}async function du(e){return await fetch(e)}du(new N().src())""", set(), {"/DOMElement"}),
+    ("""const r=[{path:"/auth/login",component:L}];axios.post("login",e)""", {"/login", "/auth/login"}, set()),
+    ("""async function g(m){const r=api.fetch("users");await r;send("refund",{method:m});throw createError("failed",{method:m,url:u})}""", {"/users", "/refund"}, {"/failed"}),
+    ("""class B{getApiUrl({url:T,isV2Api:j,server:P}){let F=(j?this.serverApiV2:this.server)||P||``,R=`${F}/${T}`;return j&&F.endsWith(`/api`)&&(R=`${F}v2/${T}`),R}
+        async request(t,u,p=null,o={}){let c=this.getApiUrl({url:u,isV2Api:o.isV2Api,server:o.server});return raw(c,{method:t,body:p})}}
+        class A extends B{sub(){return this.request(`post`,`push/subscribe`,null,{isV2Api:!0})}}""", {"/push/subscribe", "/apiv2/push/subscribe"}, {"/v2/push/subscribe"}),
+    ("""function u(b,p){return b.endsWith("/api")?`${b}/${p}`:`${b}/api/${p}`}fetch(u(cfg.url,"users"))""", {"/api/users"}, set()),
+    ("""function u(b,p){if(b.endsWith("/v1")){return fetch(b+"/"+p)}return fetch(b+"/v1/"+p)}u(c.url,"cats/list")""", {"/v1/cats/list"}, set()),
+    ("""function u(b,p){b=b.endsWith("/api")?b.replace(/\\/api$/,""):b;return fetch(b+"/"+p)}u(c.url,"orders/x")""", {"/orders/x"}, {"/api/orders/x"}),
+    ("""function u(b,p){return !b.endsWith("/api")&&(b+="/api"),fetch(b+"/"+p)}u(c.url,"orders/x")""", {"/api/orders/x"}, set()),
+    ("""var x=new XMLHttpRequest;x.open(`POST`,`session`);axios.post(`claim`,e);request({url:`refund`,method:`POST`});t(`checkout`);m.get(`title`)""",
+     {"/session", "/claim", "/refund"}, {"/checkout", "/title"}),
+    ("""function u(b,p){if(b.endsWith("/api")){b=b.slice(0,-4);return fetch(b+"/"+p)}}u(c.url,"orders/x")""", {"/orders/x"}, {"/api/orders/x"}),
+    ("""function u(b,p){
+        b.endsWith("/api") && log(b)
+        fetch(b + "/" + p)
+    }u(c.url,"orders/x")""", {"/orders/x"}, {"/api/orders/x"}),
+    ("""window.fetch("claim");this.$fetch("ranking",{method:"POST"});send("refund",{method:"POST",body:b})""", {"/claim", "/ranking", "/refund"}, set()),
+    ("""const h=e=>r(e.API_BASE+"v2/me/token",{headers:t});function r(u,o){return fetch(u,o)}""", {"/v2/me/token"}, {"/{}v2/me/token"}),
+])
+def test_one_word_is_an_address_where_it_is_requested(code, want, never):
+    """A word without a slash: an address in post("claim"), but not in t("claim"), map.get("claim"), window.open(u, "claim")."""
+    found, _F = analyse({"a.js": "const D=1;" + code})
+    assert want <= found and not never & found
+    assert not [x for x in found if x.startswith("/{}")]
+
+
+def test_a_word_from_another_file():
+    a = "(self.webpackChunkx=self.webpackChunkx||[]).push([[1],{10:(e,t,r)=>{r.d(t,{A:()=>n});const n={PAY:'jackpot',HDR:'x-total'}}}])"
+    b = "(self.webpackChunkx=self.webpackChunkx||[]).push([[2],{20:(e,t,r)=>{var n=r(10);function o(e){return fetch(n.A.PAY,{method:'POST'})}function i(e){return e.headers.get(n.A.HDR)}}}])"
+    found, _F = analyse({"1.js": a, "2.js": b})
+    assert "/jackpot" in found and "/x-total" not in found
+
+
+def test_reconstruct_uses_the_value_of_a_constant(monkeypatch):
+    from modules.active import deep_js_reconstruct as R
+
+    class Store:
+        def __init__(self, ref, code):
+            self.rows, self.code = ["js_apibase=https://www.x.test/svc|" + SRC, f"js_candidate=low|http_dotted|{SRC}|[dotted-ref] {ref[1]}|{ref[0]}({ref[1]}) manual"], code
+
+        def get_values(self, kind):
+            return list(self.rows) if kind == "meta" else ["www.x.test"]
+
+        def _host_in_scope(self, host):
+            return host.endswith("x.test")
+
+        def add(self, _kind, value, _src):
+            self.rows.append(value)
+            return True
+
+        def get(self, _url):
+            return self.code
+    SRC = "https://www.x.test/a.js"
+
+    class Quiet:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+    for ref, code, want in ((("axios.post", "PAYMENTS.PAY"), "const PAYMENTS={PAY:'jackpot'};axios.post(PAYMENTS.PAY,e)", "/svc/jackpot"),
+                            ((".get", "ROUTES.RANK"), "const ROUTES={RANK:'ranking'};n.get(ROUTES.RANK)", "/svc/ranking"),
+                            ((".get", "HDR.TYPE"), "const HDR={TYPE:'content-type'};r.headers.get(HDR.TYPE)", None)):
+        ds = Store(ref, code)
+        R.reconstruct_endpoints(ds, Quiet(), "x.test", threads=2, cross_verify=False, js_store=ds)
+        got = [v.split("|")[1] for v in ds.rows if v.startswith("js_reconstructed=")]
+        assert ("https://www.x.test" + want in got) if want else not any("content-type" in x for x in got)
+
+
 def test_cache_hit_words():
     from modules.active.cachedeceptor import _HIT_PATTERNS
     rx = _HIT_PATTERNS["x-cache"]

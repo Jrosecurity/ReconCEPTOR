@@ -5,6 +5,24 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-30
+
+JavaScript addresses without a slash in front of them.
+
+### Fixed
+- A base address that is not known and ends with a slash: `fetch(cfg.apiUrl + "v2/me/" + id)` was reported as `/{}v2/me/{}`.
+  It is `/v2/me/{}` now, and is tried with the base addresses of the site as before.
+- One word as address, where the code shows that it is requested: `$.ajax({url: "search"})`, `request({url: "refund", method:
+  "POST"})`, `(0, n.A)({...})`, `n.Z.post("claim")` in minified code, `new EventSource("stream")`, two letters (`axios.get("me")`),
+  and words that come from a variable or a table (`fetch(ROUTES.PAY)`), also from a table in another file of the bundle.
+  Words that may be anything (`t("checkout")`, `map.get("title")`, `db.put("store", x)`) are still left out.
+- Newer bundlers write every text with backticks (`` `post` `` instead of `"post"`). Such texts are read as ordinary text now, also in
+  conditions and tables.
+- A condition on the end of a base address: in `base.endsWith("/api") && (url = base + "v2/" + path)` the address is
+  `/apiv2/...`; it was missing. `base.replace(/\/api$/, "")` is followed as well.
+- `window.open(url, "name")`: the name of the window was taken for an address.
+- `deep_js_reconstruct`: for `axios.post(PAY.CLAIM)` it guessed `/PAY/CLAIM` from the names although the value was known.
+
 ## [1.4.1] - 2026-12-30
 
 Found in the first long scan of a real site behind Cloudflare.

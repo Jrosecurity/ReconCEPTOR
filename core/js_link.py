@@ -8,7 +8,7 @@ import json
 import re
 
 from core.js_eval import UNKNOWN
-from core.js_flow import Flow
+from core.js_flow import WORD_ADDRESS, Flow
 from core.js_parse import num_key
 from core.normalizer import safe_urljoin
 
@@ -17,9 +17,11 @@ _TEXT = re.compile(r"[\x20-\x7e]{1,300}$")
 _NO_ADDRESS = re.compile(r"[\s<>\\]|^(?:application|text|multipart|image|audio|video|font|\*)/|^@|://localhost\b|www\.w3\.org")
 
 
-def _code(flow, x, depth=0):
-    """A value as JavaScript, or None if it says nothing about addresses."""
+def _code(flow, x, depth=0, words=False):
+    """A value as JavaScript, or None if it says nothing about addresses. words: "claim" could be one."""
     if isinstance(x, str):
+        if words and WORD_ADDRESS.match(x):
+            return json.dumps(x)
         return json.dumps(x) if x != UNKNOWN and "/" in x and _TEXT.match(x) and not _NO_ADDRESS.search(x) else None
     if x[0] == "inst":
         base = next((b for b in x[1] if isinstance(b, str) and b != UNKNOWN), None)
@@ -27,7 +29,7 @@ def _code(flow, x, depth=0):
     if x[0] == "obj" and depth < 3:
         out = []
         for k in list(flow._entries(x[1])[0])[:200]:
-            v = _one(flow, flow._get(x, k) or (), depth + 1)
+            v = _one(flow, flow._get(x, k) or (), depth + 1, words)
             if v:
                 out.append(f"{json.dumps(str(k))}:{v}")
         return "{" + ",".join(out) + "}" if out else None
@@ -38,9 +40,9 @@ def _code(flow, x, depth=0):
     return None
 
 
-def _one(flow, vals, depth=0):
+def _one(flow, vals, depth=0, words=False):
     vals = [v for v in vals if v != UNKNOWN]
-    return _code(flow, vals[0], depth) if len(vals) == 1 else None
+    return _code(flow, vals[0], depth, words) if len(vals) == 1 else None
 
 
 def _es_exports(js):
@@ -66,8 +68,9 @@ def _es_exports(js):
 
 
 def given(js, source):
-    """{module: {export: code}} that other files can use. A module is a webpack id or the address of an ES module."""
-    flow, out, count = Flow(js), {}, 0
+    """({module: {export: code}}, the same with single words) that other files can use. A module is a webpack id or the
+    address of an ES module. The words are for files that ask for an address by a name they do not know."""
+    flow, out, wide, count, size = Flow(js), {}, {}, 0, 0
     es = _es_exports(js)
     todo = [(k, name, None, name) for k, m in js.modules.items() if m in js.exports for name in js.exports[m]]
     todo += [(source, name, at, None) for name, at in es.items()]
@@ -76,15 +79,20 @@ def given(js, source):
         flow.most = flow.steps + STEPS // 20
         flow._limit = flow.most
         try:
-            code = _one(flow, flow._get(("mod", js.modules[key]), member) if member else flow._at(at, 0))
+            vals = flow._get(("mod", js.modules[key]), member) if member else flow._at(at, 0)
+            code = _one(flow, vals)
+            more = _one(flow, vals, words=True) if size < 400_000 else None
         except Exception:               # too much work for one value, or a form the evaluator does not know
             continue
+        if more and more != code and len(more) <= MAX_CODE:
+            wide.setdefault(str(key), {})[name] = more
+            size += len(more)
         if code and len(code) <= MAX_CODE:
             out.setdefault(str(key), {})[name] = code
             count += len(code)
             if count > 400_000:
                 break
-    return out
+    return out, wide
 
 
 def asked(js, source):

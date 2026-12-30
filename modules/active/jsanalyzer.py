@@ -505,11 +505,12 @@ def _built_strings(js):
         old = {x for _pos, x, is_request in js.found if is_request}
         js.found = js.found + [(pos, x, True) for pos, x in asked if x not in old]
         try:
-            _ends = {x.split("?")[0].rsplit("/", 1)[-1] for _pos, x, _r in js.found}
-            js.found += [(pos, "/" + x, True) for pos, x in flow.words() if x.split("?")[0] not in _ends] if flow else []
+            _ends = {x.split("?")[0].rsplit("/", 1)[-1] for _pos, x, _r in js.found if _r}      # "/svc/users" is this request with its base
+            js.found += [(pos, "/" + x, True) for pos, x in flow.words() if x.split("?")[0] not in _ends or x in flow.both] if flow else []
         except Exception:
             log_exception("js_flow: requests for single words could not be read")
         js.found += _general_forms(js)
+        js.asks_by_name = bool(flow and flow.asks_by_name)
     return js.found
 
 def _wait_all(futures):
@@ -540,6 +541,8 @@ def _reconstruct_dynamic(blob, js=None, asked=None):
     out, seen = [], set()
     for _pos, ep, is_request in _built_strings(js or _js_model(blob)):
         ep = re.sub(r"^(?:https?|wss?)://\{\}(?=/[^/{])", "", ep)      # unknown host: keep the path
+        if is_request:
+            ep = re.sub(r"^\{\}(?=[A-Za-z][\w\-]*/)", "/", ep)            # base + "orders/list": the base ends with a slash
         if is_request and not ep.startswith("{}/") and _RELATIVE_EP.match(ep.replace("{}", "0")):       # fetch("users/list") through a wrapper
             ep = "/" + ep
         ep = re.sub(r"(?:\{\})+", "{}", ep)
@@ -567,7 +570,7 @@ def _reconstruct_dynamic(blob, js=None, asked=None):
             continue
         if not re.search(r"[A-Za-z0-9]", core.replace("{}", "")):
             continue
-        if len(ep) < 4 or len(ep) > 400:
+        if len(ep) < (3 if is_request else 4) or len(ep) > 400:         # axios.get("me")
             continue
         # npm registry keys, port-only hosts, glued schemes, "/{}-Regular": not addresses
         if re.match(r"[a-z]+://(?:[^/]*\{\}|\[)[^/]*/?$|[a-z]+://[a-z]+://|/{1,2}\{\}[^/]*$", ep) or ep.endswith(":") or "\\" in ep:
@@ -2384,7 +2387,7 @@ LINK_FILE, LINK_TOTAL = 1_500_000, 80_000_000       # characters: a file that as
 def _remember_links(js, blob, source, F, lock):
     """What this file gives to the other files of the bundle and what it needs from them, see core/js_link.py."""
     try:
-        gives, needs = js_link.given(js, source), js_link.asked(js, source)
+        (gives, words), needs = js_link.given(js, source), js_link.asked(js, source)
     except Exception:
         log_exception("js_link: the modules of a file could not be read")
         return
@@ -2392,9 +2395,11 @@ def _remember_links(js, blob, source, F, lock):
     with lock:
         for mod, names in gives.items():
             F["given"].setdefault(mod if "://" in mod else (host, mod), []).append(names)
+        for mod, names in words.items():
+            F.setdefault("given_words", {}).setdefault(mod if "://" in mod else (host, mod), []).append(names)
         if needs and len(blob) <= LINK_FILE and F["link_size"] + len(blob) <= LINK_TOTAL:
             F["link_size"] += len(blob)
-            F["needs"][source] = needs, blob
+            F["needs"][source] = needs, blob, getattr(js, "asks_by_name", False)
 
 _LANG_PART = re.compile(r"^/[a-z]{2}(?:[-_][A-Za-z]{2,4})?(?=/|$)")
 
@@ -2417,12 +2422,16 @@ _PAGE_LABEL = re.compile(r"^\[dyn\] | \((?:inline|json)\)$")
 def _link_files(F, lock):
     """Second look at the files that take their base address, HTTP client or address table from another file. -> files, addresses"""
     done = added = 0
-    for source, (needs, blob) in sorted(F["needs"].items()):
+    given_words = F.get("given_words") or {}
+    for source, (needs, blob, by_name) in sorted(F["needs"].items()):
         known, host = {}, _host_of(source)
         for mod in needs:
             have = F["given"].get(mod if "://" in mod else (host, mod)) or []
             if have and all(x == have[0] for x in have):        # the same number in two bundles: which one is meant?
                 known[mod] = have[0]
+            have = by_name and given_words.get(mod if "://" in mod else (host, mod)) or []
+            if have and all(x == have[0] for x in have):
+                known[mod] = {**known.get(mod, {}), **have[0]}
         more = js_link.link_code(needs, known)
         if not more or skip_requested():
             continue
@@ -2445,7 +2454,7 @@ def _link_files(F, lock):
                     F.setdefault("joined", set()).add((ep, src))
             F["bases"].update((b, source) for b in [*_wrapper_bases(js), *js.bases] if classify_base_role("api", b) == "api")
         done, added = done + 1, added + len(new)
-    F["needs"], F["given"] = {}, {}
+    F["needs"], F["given"], F["given_words"] = {}, {}, {}
     return done, added
 
 def _jwt_analyze(token):
