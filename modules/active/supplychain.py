@@ -95,7 +95,8 @@ def extract_dependencies(content, source, is_html=False):
             return False
         if not _src_host:
             return True
-        return h != _src_host
+        from modules.active.takeover import _registrable_apex
+        return h != _src_host and _registrable_apex(h) != _registrable_apex(_src_host)
 
     if is_html:
 
@@ -124,7 +125,7 @@ def extract_dependencies(content, source, is_html=False):
             has_sri = bool(_INTEGRITY_RE.search(tag))
 
             cross = _is_cross(url)
-            out["scripts"].append({"url": url, "sri": has_sri, "cross_origin": cross})
+            out["scripts"].append({"url": url, "sri": has_sri, "cross_origin": cross, "page_http": source.startswith("http://")})
             if _cdn_host_match(url, _CDN_HOSTS):
                 out["cdn_refs"].add(url)
 
@@ -179,18 +180,18 @@ _KNOWN_SAFE = {
 }
 
 def _npm_exists(pkg, timeout=8):
+    """exists / unclaimed (anybody can publish it) / private (404, but its scope has an owner) / unknown"""
     if pkg in _KNOWN_SAFE:
         return "exists"
     try:
-        enc = pkg.replace("/", "%2F") if pkg.startswith("@") else pkg
-        code = _get_status(f"https://registry.npmjs.org/{enc}", timeout=timeout, retries=1)
-        if code is None:
-            return "unknown"
+        code = _get_status(f"https://registry.npmjs.org/{pkg.replace('/', '%2F')}", timeout=timeout, retries=2)
+        if code == 404 and pkg.startswith("@"):
+            # A private package of the company looks the same. Only a scope without an owner can be taken.
+            owner = _get_status(f"https://registry.npmjs.org/-/org/{pkg[1:].split('/')[0]}/package", timeout=timeout, retries=2)
+            return "unclaimed" if owner == 404 else "private" if owner == 200 else "unknown"
         if code == 404:
             return "unclaimed"
-        if 200 <= code < 400:
-            return "exists"
-        return "unknown"
+        return "exists" if code is not None and 200 <= code < 400 else "unknown"
     except Exception:
         return "unknown"
 
@@ -217,44 +218,45 @@ def _cdn_host_match(u, rx):
     md = m.group(0).lower()
     return host == md or host.endswith("." + md)
 
+_NOT_FROM_REGISTRY = re.compile(r"^\s*(?:file|link|portal|workspace|git(?:\+\w+)?|github|gitlab|bitbucket|https?|patch):|^[\w.-]+/[\w.-]+(?:#|$)", re.I)
+
 def _extract_from_manifest(content, filename=""):
+    """Names that npm would download from the registry; local and git dependencies cannot be replaced there."""
     pkgs = set()
+    content = (content or "").lstrip("\ufeff\r\n\t ")
     if not content:
         return pkgs
-    content = content.lstrip("\ufeff\r\n\t ")
-    fn = filename.lower()
-    try:
+
+    def add(name):
+        p = _pkg_name(name, allow_alias_scopes=True)
+        if p:
+            pkgs.add(p)
+
+    if content.startswith("{"):
         import json as _json
-        if fn.endswith(".json") or content.lstrip().startswith("{"):
+        try:
             data = _json.loads(content)
-            if isinstance(data, dict):
-
-                for key in ("dependencies", "devDependencies", "peerDependencies",
-                            "optionalDependencies", "bundledDependencies"):
-                    dep = data.get(key)
-                    if isinstance(dep, dict):
-                        for name in dep:
-                            p = _pkg_name(name, allow_alias_scopes=True)
-                            if p:
-                                pkgs.add(p)
-
-                for key in ("packages", "dependencies"):
-                    node = data.get(key)
-                    if isinstance(node, dict):
-                        for name in node:
-
-                            clean = name.split("node_modules/")[-1] if "node_modules/" in name else name
-                            p = _pkg_name(clean, allow_alias_scopes=True)
-                            if p:
-                                pkgs.add(p)
-        elif "yarn.lock" in fn or content.lstrip().startswith("#"):
-
-            for m in re.finditer(r'^"?((?:@[^@/\s"]+/)?[^@/\s"]+)@', content, re.M):
-                p = _pkg_name(m.group(1), allow_alias_scopes=True)
-                if p:
-                    pkgs.add(p)
-    except Exception:
-        pass
+        except ValueError:
+            return pkgs
+        for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+            for name, spec in (data.get(key) if isinstance(data.get(key), dict) else {}).items():
+                if isinstance(spec, dict):                      # package-lock.json, version 1
+                    spec = spec.get("version") or ""
+                alias = re.match(r"npm:((?:@[^/@]+/)?[^@]+)", str(spec))
+                if alias:
+                    add(alias.group(1))
+                elif not _NOT_FROM_REGISTRY.search(str(spec)):
+                    add(name)
+        for path, info in (data.get("packages") if isinstance(data.get("packages"), dict) else {}).items():
+            # package-lock.json, versions 2 and 3: other keys are folders of the project itself
+            info = info if isinstance(info, dict) else {}
+            origin = str(info.get("resolved") or "")            # ".../-/name-1.0.0.tgz" is the form of every registry
+            if "node_modules/" in path and not info.get("link") and ("/-/" in origin or not _NOT_FROM_REGISTRY.search(origin)):
+                add(info.get("name") or path.split("node_modules/")[-1])
+    elif "# yarn lockfile" in content[:400] or "__metadata:" in content[:600]:
+        for m in re.finditer(r'^"?((?:@[^@/\s"]+/)?[^@/\s"]+)@(?:npm:)?([^\s",]*)', content, re.M):
+            if not _NOT_FROM_REGISTRY.search(m.group(2)):
+                add(m.group(1))
     return pkgs
 
 def check_dependency_confusion(packages, timeout=8, threads=8):
@@ -279,7 +281,7 @@ def check_dependency_confusion(packages, timeout=8, threads=8):
 def check_sri(scripts):
     out = []
     for s in scripts:
-        if s.get("cross_origin") and not s.get("sri"):
+        if s.get("cross_origin") and not s.get("sri") and not _is_non_sc_host(_cdn_url_host(s["url"])):
             out.append({"url": s["url"], "reason": t("harici script, integrity (SRI) hash'i yok", "external script, no integrity (SRI) hash")})
     return out
 
@@ -287,35 +289,51 @@ _NPM_CDN_PKG_RE = re.compile(
     r"(?:unpkg\.com|cdn\.jsdelivr\.net/npm|cdn\.skypack\.dev|esm\.sh)/"
     r"((?:@[^/@]+/)?[^/@]+)(?:@[^/]+)?", re.I)
 
+def _absolute(url):
+    return url if url.startswith("http") else "https:" + url if url.startswith("//") else "https://" + url
+
+def _cdn_state(url, timeout=8):
+    """alive / unknown / missing (404, nobody can take the place) / free:<what an attacker would register>"""
+    from core.http_client import get_response
+    from modules.active.takeover import _cname_is_nxdomain, _registrable_apex
+    full = _absolute(url)
+    host = safe_host(full)
+    code = _get_status(full, timeout=timeout, retries=1)
+    if code is None:
+        apex = _registrable_apex(host)
+        if not host or not _cname_is_nxdomain(host):
+            return "unknown"
+        if _cname_is_nxdomain(apex) and _get_status(f"https://rdap.org/domain/{apex}", timeout=timeout, retries=1) == 404:
+            return f"free:{apex}"
+        return "missing"
+    if code not in (404, 410):
+        return "alive" if 200 <= code < 400 else "unknown"
+    pkg = cdn_pkg_name(url)
+    if pkg:
+        return f"free:npm {pkg}" if _npm_exists(pkg, timeout) == "unclaimed" else "missing"
+    if re.search(r"(?:amazonaws\.com|storage\.googleapis\.com)$", host):
+        body = (get_response(full, timeout=timeout, follow_redirects=True) or {}).get("body") or ""
+        if "NoSuchBucket" in body:
+            m = re.match(r"(?:s3[.-][a-z0-9.-]*amazonaws\.com|storage\.googleapis\.com)/([^/]+)", full.split("//", 1)[1])
+            return f"free:bucket {m.group(1) if m else re.sub(r'[.]s3[.-].*|[.]storage[.]googleapis.*', '', host)}"
+    user = re.match(r"https?://raw\.githubusercontent\.com/([\w-]+)/", full) or re.match(r"https?://([\w-]+)\.github\.io(?:/|$)", full)
+    if user and _get_status(f"https://github.com/{user.group(1)}", timeout=timeout, retries=1) == 404:
+        return f"free:github {user.group(1)}"
+    return "missing"
+
 def check_dangling_cdn(cdn_refs, timeout=8, threads=6):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    result = {}
+    from concurrent.futures import ThreadPoolExecutor
     refs = [u for u in cdn_refs if u]
     if not refs:
-        return result
+        return {}
 
     def _one(url):
-        full = url if url.startswith("http") else ("https:" + url if url.startswith("//") else "https://" + url)
         try:
-            code = _get_status(full, timeout=timeout, retries=1)
+            return url, _cdn_state(url, timeout)
         except Exception:
-            code = None
-        if code is None:
             return url, "unknown"
-        if code in (404, 410):
-            return url, "dead"
-        if 200 <= code < 400:
-            return url, "alive"
-        return url, "unknown"
-
     with ThreadPoolExecutor(max_workers=max(2, min(threads, len(refs)))) as pool:
-        for fut in as_completed([pool.submit(_one, u) for u in refs]):
-            try:
-                url, status = fut.result()
-                result[url] = status
-            except Exception:
-                pass
-    return result
+        return dict(pool.map(_one, refs))
 
 def cdn_pkg_name(url):
     m = _NPM_CDN_PKG_RE.search(url or "")
@@ -444,12 +462,17 @@ def _supply_chain_ref(url):
 
     return None
 
-from core.normalizer import safe_urlparse, safe_host
+from core.normalizer import safe_host
 from core.runner import skip_requested, reset_skip
 
 _MAX_JS = 300
 _MAX_PKGS = 500
 _MAX_CDN = 100
+
+def _free_reason(state):
+    what = state[len("free:"):]
+    return t(f"script'in yeri SAHİPSİZ ({what}) → saldırgan kaydedip kod enjekte edebilir (sahipsizliği doğrulandı)",
+             f"the place of this script is UNCLAIMED ({what}) → an attacker can register it and inject code (checked: it is free)")
 
 def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                          do_network=True, timeout=8, threads=8):
@@ -541,8 +564,6 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                     if ext_url.startswith("http://"):
                         all_scripts.append({"url": ext_url, "sri": False, "cross_origin": True})
 
-    all_pkgs = set(list(all_pkgs)[:_MAX_PKGS])
-
     if do_network:
         manifest_urls = set()
 
@@ -577,7 +598,10 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
                     manifest_pkgs |= mp
         if found_manifest:
             _info(t(f"supply chain: dependency manifest bulundu → {found_manifest} paket (en güvenilir kaynak)", f"supply chain: dependency manifest found → {found_manifest} packages (most reliable source)"))
-        all_pkgs = set(list(all_pkgs)[:_MAX_PKGS])
+    if len(all_pkgs) > _MAX_PKGS:
+        _info(t(f"supply chain: {len(all_pkgs)} paketten {_MAX_PKGS} tanesi kontrol edilecek (önce manifest'tekiler)",
+                f"supply chain: {_MAX_PKGS} of {len(all_pkgs)} packages are checked (those of a manifest first)"))
+        all_pkgs = set(sorted(all_pkgs, key=lambda x: (x not in manifest_pkgs, x))[:_MAX_PKGS])
 
     _info(t(f"supply chain: {len(all_pkgs)} paket, {len(all_scripts)} harici script, {len(all_cdn)} CDN ref bulundu", f"supply chain: {len(all_pkgs)} packages, {len(all_scripts)} external scripts, {len(all_cdn)} CDN refs found"))
 
@@ -598,6 +622,9 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
             else:
                 risk, reason = "yellow", t("npm'de YOK (404), manifest'te değil, bundle'dan çıkarıldı → build-alias ya da gerçek internal paket olabilir (DOĞRULA)",
                                            "not on npm (404), not in a manifest, scraped from bundle → may be a build-alias or a real internal package (VERIFY)")
+        elif status == "private":
+            risk, reason = "green", t("npm'de görünmüyor ama scope'un sahibi var → başkası bu adı alamaz (özel paket)",
+                                      "not visible on npm, but its scope has an owner → nobody else can take the name (private package)")
         elif pkg in typo_map:
             _tp = typo_map[pkg]
             risk, reason = "yellow", t(f"'{_tp['target']}' paketine çok benzer (typosquat? doğru paketi kullandığından emin ol)", f"very similar to package '{_tp['target']}' (typosquat? make sure you use the right package)")
@@ -629,10 +656,15 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
         _full = url if url.startswith("http") else ("https:" + url if url.startswith("//") else url)
         if _cdn_host_match(_full, _COMPROMISED_CDN):
             risk, reason = "red", t("BİLİNEN ele geçirilmiş/riskli CDN (geçmiş supply-chain olayı) → derhal kaldır", "KNOWN compromised/risky CDN (past supply-chain incident) → remove immediately")
-        elif cdn_st == "dead":
-            risk, reason = "red", t("CDN referansı ÖLÜ (404) → saldırgan kapıp kod enjekte edebilir", "CDN reference DEAD (404) → an attacker can claim it and inject code")
-        elif _full.startswith("http://"):
+        elif cdn_st.startswith("free:"):
+            risk, reason = "red", _free_reason(cdn_st)
+        elif _full.startswith("http://") and s.get("page_http"):
             risk, reason = "red", t("script HTTP (şifresiz) yükleniyor → MITM ile kod enjeksiyonu riski", "script loaded over HTTP (unencrypted) → code-injection risk via MITM")
+        elif _full.startswith("http://"):
+            risk, reason = "yellow", t("HTTP (şifresiz) script adresi; HTTPS sayfada tarayıcı engeller → HTTP sayfada kullanılıyor mu DOĞRULA",
+                                       "script address over HTTP; browsers block it on HTTPS pages → VERIFY whether an HTTP page uses it")
+        elif cdn_st == "missing":
+            risk, reason = "yellow", t("harici script artık yok (404 / host yok), ama yeri başkası tarafından alınamıyor", "external script is gone (404 / no such host), but nobody else can take its place")
         elif url in sri_urls:
             risk, reason = "yellow", t("harici script, SRI (integrity) hash'i yok → CDN ele geçirilirse risk", "external script, no SRI (integrity) hash → risk if the CDN is compromised")
         elif s.get("cross_origin"):
@@ -646,13 +678,9 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
         result["cdn_refs"][url] = st
 
     for url, st in cdn_status.items():
-        if st == "dead" and url not in seen_scripts:
+        if st.startswith("free:") and url not in seen_scripts:
             seen_scripts.add(url)
-            result["scripts"].append({
-                "url": url, "risk": "red",
-                "reason": t("dangling CDN referansı (<link>/preload/harici) ÖLÜ (404) → saldırgan domain'i kapıp kod/stil enjekte edebilir",
-                            "dangling CDN reference (<link>/preload/external) DEAD (404) → an attacker can claim the domain and inject code/styles"),
-                "sri": None, "cross_origin": True})
+            result["scripts"].append({"url": url, "risk": "red", "reason": _free_reason(st), "sri": None, "cross_origin": True})
 
     for url in all_cdn:
         if url in seen_scripts:

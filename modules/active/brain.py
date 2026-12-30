@@ -82,7 +82,7 @@ SIGNALS = [
      ["Invite akışında rol yükseltme", "E-posta/parametre enjeksiyonu", "Referral/affiliate iş mantığı abuse"]),
     ("upload", re.compile(r"/upload|/files?\b|/attachment|/media/|/import\b|/avatar\b|/document", re.I), 11, "Dosya / Upload",
      ["Uzantı/MIME bypass + içerik", "Path traversal", "SSRF (URL'den fetch eden upload)", "XXE/zip parsing"]),
-    ("internal", re.compile(r"/internal\b|/debug\b|/actuator\b|/private\b|/admin-api\b|/sysadmin\b|/_debug", re.I), 14, "İç / Debug Endpoint",
+    ("internal", re.compile(r"/internal\b(?!-(?:server-)?error)|/debug\b|/actuator\b|/private\b|/admin-api\b|/sysadmin\b|/_debug", re.I), 14, "İç / Debug Endpoint",
      ["Yetkisiz erişim dene", "Hata/stack trace bilgi sızıntısı", "Debug fonksiyonu kötüye kullanımı (örn. create-deposit)"]),
     ("user", re.compile(r"/users?\b|/accounts?\b|/profile\b|/me\b|/me/|/customers?\b|/members?\b", re.I), 9, "Kullanıcı Yönetimi",
      ["IDOR (başka kullanıcının kaynağı)", "Mass assignment (role/isAdmin alanı ekle)", "Hesap bilgisi sızıntısı"]),
@@ -174,7 +174,7 @@ def build_attack_surface(domain, analysis, datastore):
         elif v.startswith("js_secret="):
             p = v.split("=", 1)[1].split("|", 2)
 
-            if len(p) == 3 and not p[0].startswith("PUBLIC["):
+            if len(p) == 3 and not p[0].startswith(("PUBLIC[", "JWT[info]")):
                 H(_host(p[1]))["secrets"] += 1
         elif v.startswith("fuzz="):
             p = v.split("=", 1)[1].split("|", 2)
@@ -270,6 +270,7 @@ def build_attack_surface(domain, analysis, datastore):
             score += pts
             reasons.append((pts, "nuclei [" + sev + "] " + name))
 
+        raw_score = score           # two hosts at 100 are not equal
         score = min(100, score)
         if score < 18 and not d["nuclei"] and not d["secrets"]:
             continue
@@ -292,7 +293,7 @@ def build_attack_surface(domain, analysis, datastore):
                            "low-privilege account (Broken Access Control candidate).")
 
         results.append({
-            "host": host, "score": score,
+            "host": host, "score": score, "score_raw": raw_score,
             "priority": "critical" if score >= 70 else "high" if score >= 45
                         else "medium" if score >= 28 else "low",
             "reasons": [r[1] for r in reasons], "tests": [_bt(x) for x in tests[:8]],
@@ -302,5 +303,5 @@ def build_attack_surface(domain, analysis, datastore):
             "live_endpoints": live_n, "est_minutes": _est_minutes(tests, score),
         })
 
-    results.sort(key=lambda x: -x["score"])
+    results.sort(key=lambda x: (-x["score_raw"], x["host"]))
     return {"hosts": results, "features": sorted({f for r in results for f in r["features"]})}

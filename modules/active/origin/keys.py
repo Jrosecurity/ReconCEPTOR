@@ -50,6 +50,7 @@ def get(name, default=None):
         "SECURITYTRAILS_API_KEY": "securitytrails",
         "CHAOS_API_KEY": "chaos",
         "CHAOS": "chaos",
+        "OTX_API_KEY": "otx",
     }
     main_name = _MAIN_MAP.get(name.upper())
     if main_name:

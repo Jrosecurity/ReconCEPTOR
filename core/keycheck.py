@@ -16,8 +16,8 @@ def _none_reason():
     if st in (401, 403):
         return ("invalid", t(f"geçersiz/süresi dolmuş (HTTP {st})", f"invalid/expired (HTTP {st})"))
     if st == 429:
-        return ("quota", f"kota doldu (HTTP {st})")
-    return ("error", "yanıt yok (ağ?)" if st is None else f"beklenmeyen yanıt (HTTP {st})")
+        return ("quota", t(f"kota doldu (HTTP {st})", f"quota used up (HTTP {st})"))
+    return ("error", t("yanıt yok (ağ?)", "no answer (network?)") if st is None else t(f"beklenmeyen yanıt (HTTP {st})", f"unexpected answer (HTTP {st})"))
 
 def _check_shodan(key, timeout=10):
     try:
@@ -32,7 +32,7 @@ def _check_shodan(key, timeout=10):
         plan = data.get("plan", "?")
         credits = data.get("query_credits", "?")
         scan = data.get("scan_credits", "?")
-        return ("valid", f"plan={plan}, sorgu kredisi={credits}, tarama kredisi={scan}")
+        return ("valid", t(f"plan={plan}, sorgu kredisi={credits}, tarama kredisi={scan}", f"plan={plan}, query credits={credits}, scan credits={scan}"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -45,7 +45,7 @@ def _check_securitytrails(key, timeout=10):
             return _none_reason()
         data = _json.loads(raw)
         if data.get("success") is True:
-            return ("valid", "aktif")
+            return ("valid", t("aktif", "active"))
         msg = data.get("message", "")
         if "quota" in msg.lower() or "limit" in msg.lower():
             return ("quota", msg[:50])
@@ -66,8 +66,8 @@ def _check_github(key, timeout=10):
             return ("invalid", t("geçersiz token", "invalid token"))
         core = (data.get("resources", {}) or {}).get("core", {})
         if core:
-            return ("valid", f"kalan istek={core.get('remaining','?')}/{core.get('limit','?')}")
-        return ("valid", "aktif")
+            return ("valid", t("kalan istek", "requests left") + f"={core.get('remaining','?')}/{core.get('limit','?')}")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -86,7 +86,7 @@ def _check_chaos(key, timeout=10):
                 return ("invalid", t("geçersiz", "invalid"))
         except Exception:
             pass
-        return ("valid", "aktif")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -104,7 +104,7 @@ def _check_censys(key, timeout=10):
         data = _json.loads(raw)
         if data.get("login") or data.get("email"):
             qu = data.get("quota", {})
-            return ("valid", f"kota={qu.get('used','?')}/{qu.get('allowance','?')}")
+            return ("valid", t("kota", "quota") + f"={qu.get('used','?')}/{qu.get('allowance','?')}")
         return ("invalid", t("geçersiz", "invalid"))
     except Exception as e:
         return ("error", str(e)[:40])
@@ -121,9 +121,9 @@ def _check_virustotal(key, timeout=10):
             if "wrongcredentials" in code or "authentication" in code:
                 return ("invalid", t("geçersiz", "invalid"))
             if "quota" in code:
-                return ("quota", "kota doldu")
+                return ("quota", t("kota doldu", "quota used up"))
             return ("error", code[:40])
-        return ("valid", "aktif")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -136,7 +136,7 @@ def _check_leakix(key, timeout=10):
             return _none_reason()
         if "unauthorized" in raw.lower() or "invalid api" in raw.lower():
             return ("invalid", t("geçersiz", "invalid"))
-        return ("valid", "aktif")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -148,10 +148,10 @@ def _check_netlas(key, timeout=10):
             return _none_reason()
         data = _json.loads(raw)
         if isinstance(data, dict) and (data.get("email") or data.get("id") or data.get("username")):
-            return ("valid", "aktif")
+            return ("valid", t("aktif", "active"))
         if "forbidden" in str(data).lower() or "unauthorized" in str(data).lower():
             return ("invalid", t("geçersiz", "invalid"))
-        return ("valid", "aktif")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
@@ -165,11 +165,48 @@ def _check_whoisxml(key, timeout=10):
         low = raw.lower()
         if "apikey not found" in low or "access restricted" in low or "invalid" in low:
             return ("invalid", t("geçersiz", "invalid"))
-        return ("valid", "aktif")
+        return ("valid", t("aktif", "active"))
     except Exception as e:
         return ("error", str(e)[:40])
 
+def _check_answer(url, headers=None, post=False, refused=None):
+    """For services that only have to be asked who we are: refused key, limit, or working."""
+    import urllib.error
+    import urllib.request
+    from core.ssl_context import make_ssl_context
+    req = urllib.request.Request(url, data=b"{}" if post else None, method="POST" if post else "GET",
+                                 headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=make_ssl_context()) as r:
+            text = r.read(200000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return ("invalid", t(f"geçersiz/süresi dolmuş (HTTP {e.code})", f"invalid/expired (HTTP {e.code})"))
+        return ("quota", t("kota doldu", "quota used up")) if e.code in (402, 429) else ("error", f"HTTP {e.code}")
+    except (OSError, ValueError) as e:
+        return ("error", type(e).__name__)
+    return ("invalid", t("geçersiz", "invalid")) if refused and refused in text.replace(" ", "") else ("valid", t("aktif", "active"))
+
+def _check_fofa(key, timeout=10):
+    from urllib.parse import quote
+    return _check_answer(f"https://fofa.info/api/v1/info/my?key={quote(key)}", refused='"error":true')
+
+def _check_zoomeye(key, timeout=10):
+    return _check_answer("https://api.zoomeye.ai/v2/userinfo", {"API-KEY": key}, post=True)
+
+def _check_censys_platform(key, timeout=10):
+    return _check_answer("https://api.platform.censys.io/v3/accounts/users/credits", {"Authorization": f"Bearer {key}"})
+
+def _check_otx(key, timeout=10):
+    return _check_answer("https://otx.alienvault.com/api/v1/users/me", {"X-OTX-API-KEY": key})
+
 _CHECKERS = {
+    "otx": _check_otx,
+    "OTX_API_KEY": _check_otx,
+    "FOFA_KEY": _check_fofa,
+    "FOFA_API_KEY": _check_fofa,
+    "ZOOMEYE_API_KEY": _check_zoomeye,
+    "CENSYS_PLATFORM_TOKEN": _check_censys_platform,
     "shodan": _check_shodan,
     "securitytrails": _check_securitytrails,
     "github": _check_github,
@@ -212,7 +249,8 @@ def check_all_keys(config=None, origin_keys=None, timeout=10):
         if ok.get("CENSYS_API_ID") and ok.get("CENSYS_API_SECRET"):
             _run("censys (origin)", f"{ok['CENSYS_API_ID']}:{ok['CENSYS_API_SECRET']}", _check_censys)
         for name in ("SHODAN_API_KEY", "SECURITYTRAILS_API_KEY", "VIRUSTOTAL_API_KEY",
-                     "LEAKIX_API_KEY", "NETLAS_API_KEY", "WHOISXML_API_KEY"):
+                     "LEAKIX_API_KEY", "NETLAS_API_KEY", "WHOISXML_API_KEY", "OTX_API_KEY", "FOFA_KEY", "FOFA_API_KEY",
+                     "ZOOMEYE_API_KEY", "CENSYS_PLATFORM_TOKEN"):
             if ok.get(name):
                 _run(f"{name} (origin)", ok[name], _CHECKERS[name])
 

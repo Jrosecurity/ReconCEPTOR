@@ -1,4 +1,6 @@
 
+import atexit
+import itertools
 import os
 import re
 import json
@@ -8,9 +10,11 @@ import tempfile
 import threading
 from urllib.parse import urlparse as urlparse_module
 from core.runner import run_tool, RunResult, tool_exists
+from core import cf_gate
 from core.i18n import t
 from core.i18n import t as _t
 from core.normalizer import safe_host
+from core.version import VERSION
 from core.parser import parse_output, split_typed
 
 _JSLUICE_STATIC_ASSET = re.compile(
@@ -130,7 +134,7 @@ TOOL_PHASE = {
     "gowitness": 2, "gau": 2, "urlfinder": 2, "katana": 2, "gospider": 2, "hakrawler": 2, "paramspider": 2,
     "naabu": 3, "nmap": 3, "masscan": 3,
     "wafw00f": 4, "whatweb": 4, "testssl": 4,
-    "arjun": 5, "ffuf": 5, "feroxbuster": 5, "trufflehog": 5, "gitleaks": 5, "dalfox": 5,
+    "arjun": 5, "ffuf": 5, "feroxbuster": 5, "trufflehog": 5, "gitleaks": 5,
     "nuclei": 6, "dalfox": 6,
     "jsluice": 5,
 }
@@ -197,6 +201,7 @@ class XToolRunner:
         self._random_agent = bool(config.get("random_agent", False))
         self._brute_done = False
         self._headless = bool(config.get("headless", False))
+        self._katana_xhr = None         # does the installed katana know -xhr?
 
         self._js_browser_dl = bool(config.get("js_browser_dl", False))
         self._js_resp_dir = config.get("js_resp_dir", None)
@@ -451,18 +456,16 @@ class XToolRunner:
         path = getattr(result, "raw_path", None)
         if not path or not os.path.exists(path):
             return self._store(tool, parse_output(tool, result.stdout or "").values)
-        total, buf, CHUNK = 0, [], 20000
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    buf.append(line)
-                    if len(buf) >= CHUNK:
-                        total += self._store(tool, parse_output(tool, "".join(buf)).values)
-                        buf.clear()
-            if buf:
-                total += self._store(tool, parse_output(tool, "".join(buf)).values)
-        except Exception:
-            return self._store(tool, parse_output(tool, result.stdout or "").values)
+        total, lost, CHUNK = 0, 0, 20000
+        with open(path, encoding="utf-8", errors="replace") as f:
+            while buf := list(itertools.islice(f, CHUNK)):
+                try:
+                    total += self._store(tool, parse_output(tool, "".join(buf)).values)
+                except Exception:           # one odd part must not cost the others
+                    lost += len(buf)
+        if lost:
+            self.progress.warn(_t(f"{tool}: {lost} satır işlenemedi (raw/ dosyasında duruyor)",
+                                  f"{tool}: {lost} lines could not be processed (they are in the raw/ file)"))
         return total
 
     def _finish_streaming(self, name, tool, result):
@@ -525,18 +528,41 @@ class XToolRunner:
         for i in range(0, len(items), b):
             yield items[i:i + b]
 
+    def _browser_flags(self):
+        """--headless --js-browser-dl: katana itself crawls with Chrome (for sites whose firewall blocks the plain crawl).
+
+        With --headless alone browser_pages.py runs the pages. katana with many tabs reports most of them as failed
+        (42 of 55 in a test with 8 sites) and then its links are lost too, so it makes the plain crawl, which is complete.
+        """
+        if not (self._headless and self._js_browser_dl):
+            return []
+        flags = ["-headless", "-no-sandbox", "-c", "4", "-p", "2", "-timeout", "20"]
+        if any(tool_exists(b) for b in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable")):
+            flags.append("-system-chrome")          # else katana downloads a browser of its own
+        if self._katana_xhr is None:
+            r = run_tool(["katana", "-h"], timeout=20)
+            self._katana_xhr = "-xhr-extraction" in (r.stdout or "") + (r.stderr or "")
+            if not self._katana_xhr:
+                self.progress.warn(_t("Bu katana sürümü tarayıcının gönderdiği istekleri yazamıyor (-xhr yok) → katana'yı güncelle",
+                                      "This katana version cannot write down the requests of the browser (no -xhr) → update katana"))
+        if self._katana_xhr:
+            flags += ["-xhr", "-jsonl", "-omit-raw", "-omit-body"]
+        if self._js_resp_dir:
+            flags += ["-sr", "-srd", self._js_resp_dir]
+        return flags
+
+    def _login_flags(self):
+        """With the login of the user katana must not follow "log out" or "delete": it would end the session."""
+        from core.http_client import auth_active
+        from core.url_constructor import crawler_stop
+        return ["-cos", crawler_stop()] if auth_active() else []
+
     def _crawler_cmd(self, tool, list_file, depth):
         if tool == "katana":
 
             cmd = ["katana", "-list", list_file, "-silent", "-nc", "-d", depth,
                    "-jc", "-kf", "all", "-fs", "rdn",
-                   "-c", "10", "-p", "5", "-rl", str(self._katana_rl)]
-            if self._headless:
-
-                cmd += ["-headless", "-no-sandbox"]
-
-            if self._js_browser_dl and self._headless and self._js_resp_dir:
-                cmd += ["-sr", "-srd", self._js_resp_dir]
+                   "-rl", str(self._katana_rl)] + (self._browser_flags() or ["-c", "10", "-p", "5"]) + self._login_flags()
             _extra = self._xtool_extra_headers(authscan=True)
             if _extra:
                 cmd += _extra
@@ -570,7 +596,7 @@ class XToolRunner:
             fdepth = str(self._crawl_depth) if self._crawl_depth > 0 else "3"
             if tool == "katana":
                 cmd = ["katana", "-u", f"https://{d}", "-silent", "-nc",
-                       "-d", fdepth, "-jc", "-kf", "all", "-fs", "rdn", "-rl", str(self._katana_rl)]
+                       "-d", fdepth, "-jc", "-kf", "all", "-fs", "rdn", "-rl", str(self._katana_rl)] + self._browser_flags() + self._login_flags()
                 _extra = self._xtool_extra_headers(authscan=True)
                 if _extra:
                     cmd += _extra
@@ -658,6 +684,8 @@ class XToolRunner:
                 continue
             for v in vals:
                 if tool in ("ffuf", "feroxbuster") and dtype == "subdomain":
+                    continue
+                if v.startswith("browser_request=") and not self.ds._host_in_scope(safe_host(v.split("|")[1])):
                     continue
 
                 if self.ds.add(dtype, v, tool) is not None:
@@ -1020,7 +1048,11 @@ class XToolRunner:
 
     def _run_gau(self, name):
         cfg = os.path.join(self.raw_dir, ".gau.toml")
+        if os.path.exists(os.path.expanduser("~/.gau.toml")):       # may hold the user's keys
+            cfg = None
         try:
+            if cfg is None:
+                raise FileExistsError
             with open(cfg, "w", encoding="utf-8") as f:
                 f.write('threads = 5\n'
                         'verbose = false\n'
@@ -1038,10 +1070,9 @@ class XToolRunner:
             cfg = None
         raw = os.path.join(self.raw_dir, "gau_raw.txt")
 
-        env = {"GAU_CONFIG": cfg} if cfg else None
-        result = run_tool(["gau", "--subs", self.domain],
+        result = run_tool(["gau", "--subs"] + (["--config", cfg] if cfg else []) + [self.domain],
                           timeout=self._to("gau"), max_output_bytes=self._max_out,
-                          raw_path=raw, env=env, cwd=self.raw_dir)
+                          raw_path=raw, cwd=self.raw_dir)
         self._finish_streaming(name, "gau", result)
 
     def _run_subfinder(self, name):
@@ -1275,13 +1306,11 @@ class XToolRunner:
             if not lines:
                 self._subfinder_pc = ""
                 return None
-            path = os.path.join(self.raw_dir, ".subfinder_pc.yaml")
-            with open(path, "w", encoding="utf-8") as f:
+            # Not in raw/: that folder is kept and searched for secrets, so the user's own keys became findings.
+            fd, path = tempfile.mkstemp(prefix="recon_subfinder_", suffix=".yaml")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            atexit.register(lambda: os.path.exists(path) and os.remove(path))
             self._subfinder_pc = path
             return path
         except Exception:
@@ -1337,9 +1366,10 @@ class XToolRunner:
         except Exception:
             return []
 
-        if authscan:
+        if authscan or cf_gate.on():        # with --cf-browser: its cookie, for all tools
             try:
-                for name, value in get_authscan_header_pairs():
+                cf_gate.fresh(self.domain)
+                for name, value in cf_gate.merge(dict(get_authscan_header_pairs() if authscan else ()), self.domain).items():
                     ln = (name or "").lower()
                     if ln and ln not in seen:
                         seen.add(ln)
@@ -1355,7 +1385,7 @@ class XToolRunner:
         if ck and "cookie" not in seen:
             seen.add("cookie")
             out += ["-H", f"Cookie: {ck}"]
-        _BOT_UA = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.2"
+        _BOT_UA = f"Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/{VERSION}"
         ua = dh.get("User-Agent")
         if ua and ua != _BOT_UA and "user-agent" not in seen:
             out += ["-H", f"User-Agent: {ua}"]
@@ -1374,7 +1404,7 @@ class XToolRunner:
             "amass":       ["amass", "enum", "-passive", "-d", d],
             "assetfinder": ["assetfinder", "--subs-only", d],
             "findomain":   ["findomain", "-t", d, "--quiet"],
-            "bbot":        ["bbot", "-t", d, "-f", "subdomain-enum", "--silent", "-o", "json"],
+            "bbot":        ["bbot", "-t", d, "-f", "subdomain-enum", "--json", "--silent", "--yes"],
             "puredns":     ["puredns", "bruteforce", dns_wl or "", d, "-r", res or "", "-q"],
             "shuffledns":  ["shuffledns", "-d", d, "-w", dns_wl or "", "-r", res or "",
                             "-silent", "-mode", "bruteforce"],
@@ -1630,7 +1660,7 @@ def _run_jsluice_from_meta(ds, progress, domain, timeout_sec, progress_name, js_
             skipped_fp += 1
             continue
 
-        is_abs = url.startswith(("http://", "https://", "//"))
+        is_abs = url.startswith(("http://", "https://", "//", "ws://", "wss://"))
 
         if is_abs:
             try:
@@ -1645,11 +1675,11 @@ def _run_jsluice_from_meta(ds, progress, domain, timeout_sec, progress_name, js_
                         in_scope = False
                 if not in_scope:
 
-                    safe_ext_url = url_check.replace("|", "%7C")[:250]
+                    safe_ext_url = url_check.replace("|", "%7C")
                     if safe_ext_url in seen_ext:
                         continue
                     seen_ext.add(safe_ext_url)
-                    safe_src_ext = (src_js or "-").replace("|", "%7C")[:200]
+                    safe_src_ext = (src_js or "-").replace("|", "%7C")
 
                     ext_val = f"jsluice|{safe_src_ext}|{safe_ext_url}"
                     try:
@@ -1675,8 +1705,8 @@ def _run_jsluice_from_meta(ds, progress, domain, timeout_sec, progress_name, js_
             hint_parts.append(f"b={','.join(bparams[:3])}")
         hint = " ".join(hint_parts)[:100] if hint_parts else js_type
 
-        safe_src = (src_js or "-").replace("|", "%7C")[:200]
-        safe_url = url_check.replace("|", "%7C")[:250]
+        safe_src = (src_js or "-").replace("|", "%7C")
+        safe_url = url_check.replace("|", "%7C")
         safe_hint = hint.replace("|", "%7C")[:100]
         safe_type = "jsluice_" + re.sub(r"[^a-zA-Z0-9_]", "_", js_type)[:30]
 

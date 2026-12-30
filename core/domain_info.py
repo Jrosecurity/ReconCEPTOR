@@ -46,24 +46,12 @@ def _get_domain_info_inner(domain, timeout, info):
         return info
 
     d = domain.strip().lower().lstrip("*.").split("/")[0]
-    parts = d.split(".")
-
-    _TWO_LEVEL_TLD = {
-        "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr", "co.uk", "org.uk", "gov.uk", "ac.uk",
-        "me.uk", "com.br", "net.br", "org.br", "gov.br", "com.au", "net.au", "org.au", "co.jp",
-        "ne.jp", "or.jp", "co.nz", "com.cn", "net.cn", "org.cn", "gov.cn", "com.mx", "co.za",
-        "org.za", "com.sg", "com.hk", "com.tw", "co.in", "co.kr", "com.ua", "com.ar", "com.co",
-    }
-    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_LEVEL_TLD:
-        apex = ".".join(parts[-3:])
-    elif len(parts) >= 2:
-        apex = ".".join(parts[-2:])
-    else:
-        apex = d
+    from modules.active.takeover import _registrable_apex
+    apex = _registrable_apex(d) or d
 
     raw = None
-    for url in (f"https://rdap.org/domain/{apex}",
-                f"https://rdap.verisign.com/com/v1/domain/{apex}"):
+    tld = apex.rsplit(".", 1)[-1]
+    for url in [f"https://rdap.org/domain/{apex}"] + ([f"https://rdap.verisign.com/{tld}/v1/domain/{apex}"] if tld in ("com", "net") else []):
         try:
             raw = get_text(url, timeout=timeout, retries=1, expect_json=True)
             if raw:

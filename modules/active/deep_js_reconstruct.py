@@ -1,9 +1,10 @@
 
 import re
-from core.url_constructor import FILL_ID, changes_state, fill_placeholders, options_only
+from core.url_constructor import FILL_ID, changes_state, fill_placeholders, hands_off, options_only
 from core.i18n import t
 from core.js_eval import JsEval
-from core.normalizer import origin_of, source_target
+from core.js_readable import readable
+from core.normalizer import origin_of, page_origins, safe_host, source_file, source_target
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse as _rawparse
@@ -78,11 +79,7 @@ _JUNK_SEG = {
 _WORD_SEG = {"width", "height", "top", "left", "right", "bottom", "length", "style", "class"}
 
 def _host_of(url):
-    try:
-        u = url[6:] if url.startswith("[dyn] ") else url
-        return (_urlparse(u).hostname or "").lower()
-    except Exception:
-        return ""
+    return safe_host(url) if "//" in (url or "") else ""
 
 def _split_base(base):
     b = (base or "").strip()
@@ -238,6 +235,7 @@ class _Reconstructor:
             if self._in_scope(g):
                 pool.append(g)
 
+        self.pages = page_origins(vals)
         self.api_pool = sorted(dict.fromkeys(pool), key=lambda h: (h.count("."), len(h)))[:6]
 
     def _placements(self, path, src_js):
@@ -272,12 +270,13 @@ class _Reconstructor:
             seen.add(key)
             out.append((conf, full, basis))
 
-        _src_hp = _origin(source_target(src_js)) if src_host else ""
-        for b in self.base_by_src.get(src_js, []):
-            _add("high", b, _src_hp, "same-js-baseURL")
-        for b in self.base_by_host.get(src_host, []):
-            if b not in self.base_by_src.get(src_js, []):
-                _add("high", b, _src_hp, "same-host-baseURL")
+        homes = self.pages.get(source_file(src_js)) or ([_origin(source_target(src_js))] if src_host else [""])
+        for home in homes:
+            for b in self.base_by_src.get(src_js, []):
+                _add("high", b, home, "same-js-baseURL")
+            for b in dict.fromkeys(b for h in (src_host, _host_of(home)) for b in self.base_by_host.get(h, [])):
+                if b not in self.base_by_src.get(src_js, []):
+                    _add("high", b, home, "same-host-baseURL")
 
         for host in self.api_pool:
             if not self._in_scope(host):
@@ -286,10 +285,10 @@ class _Reconstructor:
             for pref in _API_PREFIXES:
                 _add("medium", pref, hp, "api-host:" + host.split(".")[0] + (pref or "/direct"), speculative=True)
 
-        if self._in_scope(src_host) and src_host not in self.api_pool:
-            hp = _src_hp
-            for pref in _API_PREFIXES:
-                _add("low", pref, hp, "src-host" + (pref or "/direct"), speculative=True)
+        for home in homes:
+            if self._in_scope(_host_of(home)) and _host_of(home) not in self.api_pool:
+                for pref in _API_PREFIXES:
+                    _add("low", pref, home, "src-host" + (pref or "/direct"), speculative=True)
         return out
 
 def _origin(h):
@@ -371,6 +370,7 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
                 except Exception:
                     content = None
             loc = []
+            content = readable(content)
             js = JsEval(content) if content else None
             for last, full, pattern in by_src.get(src_js, []):
                 lits = []
@@ -529,7 +529,8 @@ def reconstruct_endpoints(datastore, progress, domain, threads=8, resolve_refs=T
             if not base:
                 continue
             path = (_pr.path or "/") + (("?" + _pr.query) if _pr.query else "")
-            if options_only(url) or pattern == JOINED and changes_state(url):     # its name says it changes something: OPTIONS only, never GET
+            # its name says it changes something: OPTIONS only, never GET
+            if options_only(url) or hands_off(url) or pattern == JOINED and changes_state(url):
                 _ost = judge.options(base, path)
                 if _ost:
                     _confirmed(url, "OPTIONS-%s" % _ost, basis)

@@ -57,6 +57,8 @@ def plain_escapes(s):
 def num_key(s):
     """JS property name of a numeric literal: 4e3 -> '4000', 007-safe, 1.0 -> '1'."""
     f = float(s)
+    if f in (float("inf"), float("-inf")):      # 1e999
+        return "Infinity"
     return str(int(f)) if f == int(f) else repr(f)
 
 

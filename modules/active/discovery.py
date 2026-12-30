@@ -6,11 +6,15 @@ import threading
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from core import cf_gate
 from core.i18n import t
-from core.normalizer import safe_urlparse
+from core.logger import log_exception
+from core.normalizer import safe_host, safe_urlparse
+from core.url_constructor import destructive
 from core.http_client import get_text
 
 from modules.active.analyzer import _probe_sig, _is_live_ep
+from modules.active.live_judge import host_state
 from core.runner import skip_requested, reset_skip
 from core.ssl_context import make_ssl_context
 
@@ -93,11 +97,12 @@ _MAX_CANDS = 160
 _MAX_PREFIX_CANDS = 45
 _PROBE_UA = "Mozilla/5.0 (compatible; ReconCEPTOR-discovery/1.0)"
 
-def _fingerprint(host, timeout=8):
+def _fingerprint(host, timeout=8, scheme="https"):
     cookies, powered, server = [], "", ""
-    conn = None
+    conn, since = None, cf_gate.mark()
     try:
-        conn = http.client.HTTPSConnection(host, 443, timeout=timeout, context=make_ssl_context())
+        conn = http.client.HTTPConnection(host, 80, timeout=timeout) if scheme == "http" else \
+            http.client.HTTPSConnection(host, 443, timeout=timeout, context=make_ssl_context())
         try:
             from core.http_client import auth_headers_for as _ah4
             _fh = _ah4(host)
@@ -107,6 +112,8 @@ def _fingerprint(host, timeout=8):
         conn.request("GET", "/", headers=_fh)
         resp = conn.getresponse()
         resp.read(256)
+        if cf_gate.on() and cf_gate.is_challenge(resp.status, resp.headers) and cf_gate.passed(f"{scheme}://{host}/", since):
+            return _fingerprint(host, timeout, scheme)
         for k, v in resp.getheaders():
             kl = k.lower()
             if kl == "set-cookie":
@@ -147,9 +154,9 @@ def _global_tech_signals(datastore):
         techs.add("java")
     return techs
 
-def _effective_tech(datastore, host, global_techs=None):
+def _effective_tech(datastore, host, global_techs=None, scheme="https"):
     techs = set(global_techs) if global_techs else _global_tech_signals(datastore)
-    cookies, powered, server = _fingerprint(host)
+    cookies, powered, server = _fingerprint(host, scheme=scheme)
     blob = (" ".join(cookies) + " " + powered + " " + server).lower()
     if "phpsessid" in blob or "php" in powered.lower():
         techs.add("php")
@@ -174,10 +181,10 @@ def _effective_tech(datastore, host, global_techs=None):
 _ROBOTS_LINE = re.compile(r"(?im)^\s*(?:dis)?allow\s*:\s*(\S+)")
 _SITEMAP_LOC = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 
-def _robots_sitemap_paths(host, timeout=6, cap=40):
-    paths = set()
+def _robots_sitemap_paths(host, timeout=6, cap=40, scheme="https"):
+    paths = {}                  # in order: what robots.txt hides says more than the sitemap
     try:
-        rb = get_text(f"https://{host}/robots.txt", timeout=timeout, retries=1)
+        rb = get_text(f"{scheme}://{host}/robots.txt", timeout=timeout, retries=1)
         if rb and "<html" not in rb[:200].lower():
             for m in _ROBOTS_LINE.finditer(rb[:20000]):
                 p = m.group(1).strip()
@@ -185,26 +192,25 @@ def _robots_sitemap_paths(host, timeout=6, cap=40):
                     continue
                 p = p.split("?")[0].split("#")[0].strip("/")
                 if p and len(p) < 100 and not _is_degenerate_path(p):
-                    paths.add(p)
+                    paths[p] = 1
     except Exception:
         pass
     try:
-        sm = get_text(f"https://{host}/sitemap.xml", timeout=timeout, retries=1)
+        sm = get_text(f"{scheme}://{host}/sitemap.xml", timeout=timeout, retries=1) if len(paths) < cap else ""
         if sm:
             for m in _SITEMAP_LOC.finditer(sm[:100000]):
                 loc = m.group(1).strip()
-                try:
-                    pp = safe_urlparse(loc).path or ""
-                except Exception:
+                if safe_host(loc) not in ("", host):
                     continue
+                pp = safe_urlparse(loc).path or ""
                 pp = pp.split("?")[0].split("#")[0].strip("/")
                 if pp and len(pp) < 100 and not _is_degenerate_path(pp):
-                    paths.add(pp)
+                    paths[pp] = 1
                 if len(paths) >= cap:
                     break
     except Exception:
         pass
-    return sorted(paths)[:cap]
+    return [p for p in paths if not destructive(p)][:cap]
 
 def _crawl_prefix_paths(datastore, cap=40):
     dirs = set()
@@ -268,8 +274,8 @@ def _is_degenerate_path(pp):
         return True
     return False
 
-def _candidates(datastore, host, global_techs=None, js_prefixes=None):
-    techs = _effective_tech(datastore, host, global_techs)
+def _candidates(datastore, host, global_techs=None, js_prefixes=None, scheme="https"):
+    techs = _effective_tech(datastore, host, global_techs, scheme)
 
     base = []
     for tch in sorted(techs):
@@ -278,7 +284,8 @@ def _candidates(datastore, host, global_techs=None, js_prefixes=None):
 
     prefixes = list(js_prefixes if js_prefixes is not None else _js_prefix_paths(datastore))
     prefixes += _crawl_prefix_paths(datastore)
-    seen, out = set(), []
+    out = _robots_sitemap_paths(host, scheme=scheme)        # named by the host itself: on top of the limits below
+    seen, named = set(out), len(out)
 
     for p in base:
         pp = p.lstrip("/").split("?")[0].split("#")[0]
@@ -287,7 +294,7 @@ def _candidates(datastore, host, global_techs=None, js_prefixes=None):
         if pp and pp not in seen:
             seen.add(pp)
             out.append(pp)
-            if len(out) >= _MAX_CANDS:
+            if len(out) - named >= _MAX_CANDS:
                 break
 
     pref_added = 0
@@ -299,20 +306,15 @@ def _candidates(datastore, host, global_techs=None, js_prefixes=None):
             seen.add(pp)
             out.append(pp)
             pref_added += 1
-            if pref_added >= _MAX_PREFIX_CANDS or len(out) >= _MAX_CANDS + _MAX_PREFIX_CANDS:
+            if pref_added >= _MAX_PREFIX_CANDS or len(out) - named >= _MAX_CANDS + _MAX_PREFIX_CANDS:
                 break
     return out, techs
 
 def _live_hosts(datastore, cap=_MAX_HOSTS):
-    seen, allh = set(), []
-    for u in datastore.get_values("url"):
-        if not u.startswith("http"):
-            continue
-
-        h = (safe_urlparse(u).hostname or "")
-        if h and h not in seen:
-            seen.add(h)
-            allh.append(h)
+    """Hosts that answered in the analysis; if there was none (module used alone), those of the known URLs."""
+    allh = list(getattr(datastore, "host_bases", {}))
+    if not allh:
+        allh = list(dict.fromkeys(filter(None, (safe_host(u) for u in datastore.get_values("url") if u.startswith("http")))))
     if len(allh) <= cap:
         return allh
 
@@ -323,18 +325,17 @@ def _live_hosts(datastore, cap=_MAX_HOSTS):
         return (0 if any(k in hl for k in _HI) else 1, h)
     return sorted(allh, key=_rank)[:cap]
 
-def _calibrate(host, allow_host=None):
+def _calibrate(host, allow_host=None, scheme="https"):
     p1 = os.urandom(6).hex()
     p2 = os.urandom(7).hex()
     pd = os.urandom(6).hex()
     pd2 = os.urandom(4).hex()
 
-    b1 = _probe_sig(f"https://{host}/zz9{p1}-notfound")
-    b2 = _probe_sig(f"https://{host}/qq8{p2}-missing.aspx")
-    dot_base = _probe_sig(f"https://{host}/.zz9{pd}/{pd2}")
-    scheme = "https"
+    b1 = _probe_sig(f"{scheme}://{host}/zz9{p1}-notfound")
+    b2 = _probe_sig(f"{scheme}://{host}/qq8{p2}-missing.aspx")
+    dot_base = _probe_sig(f"{scheme}://{host}/.zz9{pd}/{pd2}")
 
-    if b1 is None and b2 is None:
+    if b1 is None and b2 is None and scheme == "https":
         b1 = _probe_sig(f"http://{host}/zz9{p1}-notfound")
         b2 = _probe_sig(f"http://{host}/qq8{p2}-missing.aspx")
         if dot_base is None:
@@ -456,20 +457,26 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
 
     found = 0
     skipped = 0
+    slow = [h for h in hosts if any(host_state(datastore, f"{s}://{h}").slow for s in ("https", "http"))]
+    hosts = [h for h in hosts if h not in slow]         # 250 requests of several seconds each
     lock = threading.Lock()
 
     def _scan_host(host):
         nonlocal found, skipped
         if skip_requested():
             return
-        base, catchall, dot_base, scheme, base2, rl_base, rl_dot, home_base = _calibrate(host, allow_host=datastore._host_in_scope)
-        if base is None:
+        base, catchall, dot_base, scheme, base2, rl_base, rl_dot, home_base = _calibrate(
+            host, allow_host=datastore._host_in_scope,
+            scheme="http" if getattr(datastore, "host_bases", {}).get(host, "").startswith("http:") else "https")
+        # A firewall that refuses made-up names and the start page alike shows nothing.
+        if base is None or all(x and x.get("blocked") for x in (base, base2 or base, home_base)):
             with lock:
                 skipped += 1
             return
         try:
-            cands, techs = _candidates(datastore, host, global_techs, js_prefixes)
+            cands, techs = _candidates(datastore, host, global_techs, js_prefixes, scheme)
         except Exception:
+            log_exception(f"discovery: {host}")
             return
 
         for p in cands:
@@ -489,8 +496,14 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
         list(as_completed([pool.submit(_scan_host, h) for h in hosts]))
 
     try:
+        _all = len(getattr(datastore, "host_bases", {})) or len(hosts)
+        if _all > len(hosts):
+            progress.info(t(f"discovery: {_all} canlı hosttan en öncelikli {len(hosts)} tanesi tarandı",
+                            f"discovery: the {len(hosts)} most promising of {_all} live hosts were scanned"))
         msg = t(f"{len(hosts)-skipped}/{len(hosts)} host tarandi → {found} icerik bulundu",
                 f"{len(hosts)-skipped}/{len(hosts)} hosts scanned → {found} content found")
+        if slow:
+            msg += t(f" · {len(slow)} host çok yavaş → atlandı", f" · {len(slow)} hosts too slow → skipped")
         progress.finish("discover", "ok", msg)
     except Exception:
         pass

@@ -5,6 +5,8 @@ import re
 import xml.etree.ElementTree as ET
 from enum import Enum
 
+from core.normalizer import safe_host
+
 _WAF_JUNK_PARAM_NAMES = frozenset({
     "cwudnsai", "swudnsai", "__cf_chl_jschl_tk__", "__cf_chl_captcha_tk__",
     "__cf_chl_f_tk", "__cf_chl_rt_tk", "cf_chl_prog", "cf_chl_rt_tk",
@@ -254,10 +256,21 @@ def _parse_katana(raw: str) -> list:
                   or req.get("endpoint") or req.get("url"))
             if ep:
                 results.append(f"url:{ep}")
-        except json.JSONDecodeError:
+            page = req.get("endpoint") or ""
+            for x in (obj.get("response") or {}).get("xhr_requests") or []:         # --headless: what the page itself asked for
+                u, m = str(x.get("endpoint") or ""), str(x.get("method") or "GET").upper()
+                if not re.match(r"(?:https?|wss?)://", u, re.I) or not re.fullmatch(r"[A-Z]{3,10}", m) or m == "OPTIONS":
+                    continue
+                on = (x.get("headers") or {}).get("Referer") or page
+                if safe_host(on) == safe_host(u):       # import() names the script as referrer, not the page
+                    on = page or on
+                if m == "GET" and u[:4].lower() == "http":
+                    results.append(f"url:{u}")
+                results.append("meta:browser_request=" + "|".join(p.replace("|", "%7C") for p in (m, u.split("#")[0], str(on).split("#")[0])))
+        except (json.JSONDecodeError, AttributeError, TypeError):
             if line.startswith("http"):
                 results.append(f"url:{line}")
-    return results
+    return list(dict.fromkeys(results))
 
 def _parse_arjun(raw: str) -> list:
     results = []

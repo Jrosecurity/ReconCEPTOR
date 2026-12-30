@@ -1,9 +1,10 @@
 
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from utils.dns_utils import get_cname, dns_resolve, detect_wildcard
-from core.http_client import get_text, get_response
+from utils.dns_utils import get_cname_chain
+from core.http_client import get_response
 from core.i18n import t
 from core.runner import skip_requested, reset_skip
 
@@ -82,10 +83,14 @@ def _cname_is_nxdomain(host):
 
 def check_takeovers(datastore, progress, threads=20, limit=3000):
     try:
-        progress.section("Subdomain Takeover Kontrolu")
+        progress.section(t("Subdomain Takeover Kontrolü", "Subdomain Takeover Check"))
     except Exception:
         pass
-    subs = list(datastore.get_values("subdomain"))[:limit]
+    subs = list(datastore.get_values("subdomain"))
+    if len(subs) > limit:
+        progress.warn(t(f"takeover: {len(subs)} subdomainden ilk {limit} tanesi kontrol edilecek",
+                        f"takeover: only the first {limit} of {len(subs)} subdomains are checked"))
+        subs = subs[:limit]
     if not subs:
         try:
             progress.finish("takeover", "skipped", t("subdomain yok","no subdomains"))
@@ -93,37 +98,33 @@ def check_takeovers(datastore, progress, threads=20, limit=3000):
             pass
         return {"found": 0, "items": []}
 
-    apex = None
-    for s in subs:
-        apex = _registrable_apex(s)
-        if apex:
-            break
-    wildcard_active = False
-    if apex:
-        try:
-            is_wc, _wc_ips = detect_wildcard(apex, tests=6)
-            wildcard_active = bool(is_wc)
-        except Exception:
-            wildcard_active = False
-
     found = []
     dangling = []
     lock = threading.Lock()
+    wildcards, reported = {}, set()
+
+    def _is_wildcard(sub, chain):
+        """The record *.parent answers for this name: made-up names have the same chain."""
+        parent = sub.partition(".")[2]
+        with lock:
+            slot = wildcards.setdefault(parent, [threading.Lock(), None])
+        with slot[0]:
+            if slot[1] is None:
+                slot[1] = get_cname_chain(f"zz9{os.urandom(6).hex()}.{parent}")
+        return slot[1] == chain
 
     def _check(sub):
         if skip_requested():
             return
-        try:
-            cname = get_cname(sub)
-        except Exception:
-            cname = None
-        if not cname:
+        chain = get_cname_chain(sub)
+        if not chain:
             return
-        cl = cname.lower()
+        cname = " → ".join(chain)
+        apex = _registrable_apex(sub)
 
         matched_service = None
         for service, patterns, fp in FINGERPRINTS:
-            if any(p in cl for p in patterns):
+            if any(p in hop for p in patterns for hop in chain):
                 matched_service = service
                 body = None
                 for scheme in ("https", "http"):
@@ -144,10 +145,8 @@ def check_takeovers(datastore, progress, threads=20, limit=3000):
 
                 break
 
-        if wildcard_active:
-            return
-        cname_clean = cl.rstrip(".")
-        if not cname_clean or "." not in cname_clean:
+        cname_clean = chain[-1]
+        if "." not in cname_clean:
             return
 
         if apex and (cname_clean == apex or cname_clean.endswith("." + apex)):
@@ -156,15 +155,12 @@ def check_takeovers(datastore, progress, threads=20, limit=3000):
         if not _cname_is_nxdomain(cname_clean):
             return
 
-        import random, string
-        rand = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
-        rand_host = f"{rand}.{apex}" if apex else None
-        if rand_host:
-            try:
-                if dns_resolve(rand_host):
+        if _is_wildcard(sub, chain):            # one record, one finding
+            with lock:
+                key = (sub.partition(".")[2], cname_clean)
+                if key in reported:
                     return
-            except Exception:
-                pass
+                reported.add(key)
 
         label = f"Dangling CNAME ({matched_service})" if matched_service else "Dangling CNAME"
         with lock:
@@ -180,11 +176,10 @@ def check_takeovers(datastore, progress, threads=20, limit=3000):
 
     total = len(found) + len(dangling)
     try:
-        wildcard_msg = t(" (wildcard aktif → dangling atlandı)", " (wildcard active → dangling skipped)") if wildcard_active else ""
         msg = f"{len(found)} " + t("olasi takeover", "possible takeover") + \
-              (f" + {len(dangling)} " + t("dangling CNAME", "dangling CNAME") if dangling else "") + wildcard_msg
+              (f" + {len(dangling)} " + t("dangling CNAME", "dangling CNAME") if dangling else "")
         progress.finish("takeover", "ok" if total else "empty",
-                        msg if total else t("takeover adayi yok","no takeover candidates") + wildcard_msg)
+                        msg if total else t("takeover adayi yok","no takeover candidates"))
     except Exception:
         pass
     return {"found": len(found), "dangling": len(dangling), "items": found, "dangling_items": dangling}

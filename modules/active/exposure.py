@@ -1,4 +1,5 @@
 
+import os as _os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -177,9 +178,29 @@ def _is_html(body):
 
 _PUBLIC_ARTIFACT = {"asset-manif", "dist-manifest", "next-build-id"}
 
+# Asked at hosts that need seconds for every answer; all checks would take many minutes there.
+_ESSENTIAL = {"git-config", "git-head", "env", "env-prod", "env-local", "env-backup", "actuator-env", "actuator-heap", "sql-dump",
+              "wp-config", "appsettings", "swagger", "openapi", "server-stat"}
+
+def _made_up_sibling(path):
+    """/.env.backup -> /.zz9<random>.backup, /actuator/env -> /actuator/zz9<random>"""
+    head, _, name = path.rstrip("/").rpartition("/")
+    dot, name = ("." if name.startswith(".") else ""), name.lstrip(".")
+    ext = "." + name.rsplit(".", 1)[1] if "." in name else ""
+    return f"{head}/{dot}zz9{_os.urandom(5).hex()}{ext}"
+
+def _control(base, path, timeout):
+    """Answer to a made-up name at the place of `path`. No answer proves nothing, so it is asked for patiently."""
+    from modules.active.analyzer import SLOW_TIMEOUT, _probe_once
+    for wait in (timeout, SLOW_TIMEOUT, SLOW_TIMEOUT):
+        got = _probe_once(base + _made_up_sibling(path), want_body=True, timeout=wait)
+        if got and got.get("status") not in (429, 502, 503, 504):
+            return got
+    return None
+
 def check_exposures(live_urls, datastore, progress, threads=20, limit=500):
     try:
-        progress.section("Hassas Dosya Ifsasi")
+        progress.section(t("Hassas Dosya İfşası", "Sensitive File Exposure"))
     except Exception:
         pass
     hosts = list(live_urls)[:limit]
@@ -193,32 +214,67 @@ def check_exposures(live_urls, datastore, progress, threads=20, limit=500):
     found = []
     public_found = []
     lock = threading.Lock()
-    from modules.active.analyzer import _probe_once
+    from modules.active.analyzer import SLOW_TIMEOUT, _probe_once, answers
+    silent, slow = [], []
 
     def _check(base):
         if skip_requested():
             return
         base = base.rstrip("/")
+        how = answers(base, datastore)
+        if not how:
+            with lock:
+                silent.append(base)
+            return
+        if how == 2:
+            with lock:
+                slow.append(base)
+            with ThreadPoolExecutor(max_workers=len(_ESSENTIAL)) as few:
+                list(few.map(lambda c: _run(base, [c], {}, SLOW_TIMEOUT), [c for c in CHECKS if c[0] in _ESSENTIAL]))
+            return
+        _run(base, CHECKS, {}, 6.0)
 
-        try:
-            if _probe_once(base) is None:
-                return
-        except Exception:
-            pass
-        for typ, path, sig in CHECKS:
+    def _refused_anyway(base, path, status, seen, timeout):
+        """True if made-up names at the same place are refused, too (a rule for all dot files, a firewall) and one
+        path of this rule has been recorded already: that is enough for the 403 bypass stage."""
+        if seen.get("everything") == status:
+            return True
+        head, _, name = path.rstrip("/").rpartition("/")
+        rule = (head, name.startswith("."), name.rsplit(".", 1)[-1] if "." in name.lstrip(".") else "")
+        if rule in seen:
+            return seen[rule] == status
+        seen[rule] = (_control(base, path, timeout) or {}).get("status")
+        if seen[rule] == status:
+            seen["rules"] = seen.get("rules", 0) + 1
+            if seen["rules"] == 3:
+                seen["everything"] = status
+        return False
+
+    def _run(base, checks, seen, timeout):
+        failed = 0
+        for typ, path, sig in checks:
             if skip_requested():
                 break
+            if failed == 5:             # it stopped answering: do not wait for the other 90 timeouts
+                if not answers(base, datastore):
+                    with lock:
+                        silent.append(base)
+                    return
+                failed = 0
             url = base + path
 
             try:
-                s0 = _probe_once(url, want_body=True)
+                s0 = _probe_once(url, want_body=True, timeout=timeout)
             except Exception:
                 continue
             if s0 is None:
+                failed += 1
                 continue
+            failed = 0
             st = s0.get("status")
             if st in (403, 401):
-
+                if _refused_anyway(base, path, st, seen, timeout):
+                    continue
                 with lock:
                     try:
                         datastore.add("meta", f"blocked403={path}|{url}", "exposure")
@@ -243,7 +299,7 @@ def check_exposures(live_urls, datastore, progress, threads=20, limit=500):
 
                 _loc_abs = _urljoin(url, loc)
                 try:
-                    _lr = _probe_once(_loc_abs, want_body=True)
+                    _lr = _probe_once(_loc_abs, want_body=True, timeout=timeout)
                     body = (_lr.get("body") if _lr and _lr.get("status") == 200 else "") or ""
                 except Exception:
                     body = ""
@@ -261,6 +317,16 @@ def check_exposures(live_urls, datastore, progress, threads=20, limit=500):
                     _scan = _scan.replace(_echo, " ")
 
             if sig.search(_scan):
+                # Some servers answer every address with such a text (status=..., "paths": ...).
+                control = _control(base, path, timeout)
+                if control is None:             # only made-up names stay without an answer, or everything by now?
+                    again = _probe_once(url, want_body=True, timeout=SLOW_TIMEOUT) or {}
+                    if not sig.search((again.get("body") or "")[:8192]):
+                        progress.warn(t(f"doğrulanamadı (sunucu artık yanıt vermiyor), elle bak: {url}",
+                                        f"could not be verified (the server stopped answering), look yourself: {url}"))
+                        continue
+                elif control.get("status") == 200 and sig.search((control.get("body") or "")[:8192]):
+                    continue
                 with lock:
                     if typ in _PUBLIC_ARTIFACT:
                         public_found.append((typ, url))
@@ -284,6 +350,10 @@ def check_exposures(live_urls, datastore, progress, threads=20, limit=500):
             _msg = f"{len(public_found)} " + t("public build dosyası (recon, hassas değil)", "public build file (recon, not sensitive)")
         else:
             _msg = t("ifsa yok", "no exposure")
+        if slow:
+            _msg += t(f" · {len(slow)} yavaş hostta yalnızca temel kontroller", f" · only the basic checks on {len(slow)} slow hosts")
+        if silent:
+            _msg += t(f" · {len(silent)} host yanıt vermedi", f" · {len(silent)} hosts did not answer (any more)")
         progress.finish("exposure", "ok" if (found or public_found) else "empty", _msg)
     except Exception:
         pass

@@ -8,7 +8,7 @@ _PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 CONFIG_FILE = os.path.join(_PROJECT_ROOT, "config.yaml")
 
 EXAMPLE_CONFIG = """\
-# ReconCEPTOR v1.3.2 - Configuration
+# ReconCEPTOR - Configuration
 # If a key is missing the related module is skipped; the scan keeps running.
 #   Chaos         : https://cloud.projectdiscovery.io
 #   Shodan        : https://account.shodan.io/register
@@ -35,8 +35,8 @@ def load_config(cli_overrides=None):
             for k, v in api_keys.items():
                 if k in config and v and str(v).strip():
                     config[k] = str(v).strip()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"\033[93m[!] {t('config.yaml okunamadı, API key kullanılmıyor', 'config.yaml could not be read, no API keys are used')}: {e}\033[0m")
     else:
         _create_example_config()
 
@@ -56,7 +56,7 @@ def load_config(cli_overrides=None):
 
 def _parse_yaml_simple(filepath):
     result, section = {}, None
-    with open(filepath, encoding="utf-8") as f:
+    with open(filepath, encoding="utf-8-sig") as f:         # Windows editors put a mark in front of the first key
         for line in f:
             stripped = line.rstrip()
             if not stripped or stripped.lstrip().startswith("#"):

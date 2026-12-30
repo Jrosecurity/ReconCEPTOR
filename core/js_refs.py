@@ -119,6 +119,47 @@ def refs_in_html(text, page, domain, ds=None):
     return base, root, tags, named
 
 
+_NAMED_VALUE = re.compile(r"""(?<=[\s"'])([@:\w.\-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+# Without "<" outside of quotes: "a<b" in a text would be searched for its end through the whole page.
+_ANY_TAG = re.compile(r"""<([a-zA-Z][\w\-]*)((?:"[^"]*"|'[^']*'|[^"'<>])*)>""")
+_SENDS = re.compile(r"(?:data-)?hx-(get|post|put|patch|delete)$|(?:ic|up)-(get|post|put|patch|delete)(?:-(?:to|from))?$")
+_HOLDS = re.compile(r"data-(?:[\w-]+-)?(?:url|uri|href|action|endpoint|api|path|route|remote|ajax|source|src|fetch|load|link)(?:-value)?$|"
+                    r"(?:data-)?(?:sse-connect|ws-connect)$|formaction$|ng-include$|up-href$|ic-src$")
+_RUNS = re.compile(r"on[a-z]+$|[@:][\w.:\-]+$|x-[\w.:\-]+$|v-on:|ng-(?:click|init|submit|change)$|wire:")
+_API_LINK = re.compile(r"/(?:api|rest|rpc|graphql|ajax|v\d{1,2})(?:/|$|\?)", re.I)
+
+def code_in_attributes(html):
+    """JavaScript with the requests that a page makes from its attributes: <form action>, hx-get, data-url, onclick="fetch('/x')"."""
+    out = []
+
+    def ask(address, method="GET"):
+        address = _html.unescape(address).strip()
+        if re.match(r"(?:https?:)?//[\w.\-]+|/(?!/)|[\w\-]+(?:/[\w.\-]+)+(?:[?#]|$)|[\w\-]+\.(?:php|aspx?|jsp|do|cgi|json)\b", address) and "{{" not in address:
+            line = f"fetch({json.dumps(address.split('#')[0])},{{method:{json.dumps(method.upper())}}});"
+            if line not in out:
+                out.append(line)
+    for tag in _ANY_TAG.finditer(html):
+        name, attrs = tag.group(1).lower(), {}
+        if "=" not in tag.group(2) or name in ("script", "img", "source", "video", "svg", "path"):
+            continue
+        for m in _NAMED_VALUE.finditer(tag.group(2)):
+            attrs.setdefault(m.group(1).lower(), next((g for g in m.groups()[1:] if g is not None), ""))
+        if name == "form" and attrs.get("action"):
+            ask(attrs["action"], attrs.get("method") if (attrs.get("method") or "").lower() in ("get", "post") else "GET")
+        for k, v in attrs.items():
+            sends = _SENDS.match(k)
+            if sends:
+                ask(v, sends.group(1) or sends.group(2))
+            elif _HOLDS.match(k):
+                ask(v, "POST" if k == "formaction" else "GET")
+            elif k == "href" and _API_LINK.search(v):
+                ask(v)
+            elif _RUNS.match(k) and "/" in v and len(v) < 20_000:
+                out.append("(" + _html.unescape(v).strip().rstrip(";") + ");" if v.lstrip()[:1] in "{[" else "{" + _html.unescape(v) + "\n}")
+        if len(out) > 2000:
+            break
+    return "\n".join(out)
+
 def data_scripts(text):
     """Code of `<script src="data:text/javascript;base64,...">`: what cache plug-ins make of inline scripts."""
     out = []

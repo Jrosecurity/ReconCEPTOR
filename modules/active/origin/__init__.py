@@ -1,249 +1,183 @@
+"""--origin: find the servers behind the CDN of the target and prove that they are.
 
+Hosts behind a CDN -> what the CDN shows for them -> addresses from DNS history, certificates and records -> comparison.
+"""
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from core.runner import skip_requested, reset_skip
+
 from core.i18n import t
-from modules.active.origin import fingerprint as _fp
+from core.runner import reset_skip, skip_requested
+from modules.active.origin import asnscan as _asn
 from modules.active.origin import candidates as _cand
 from modules.active.origin import cdnfilter as _cdn
-from modules.active.origin import verify as _ver
-from modules.active.origin import asnscan as _asn
 from modules.active.origin import dorks as _dorks
+from modules.active.origin import fingerprint as _fp
+from modules.active.origin import verify as _ver
 
-_MAX_CANDIDATES = 200
+_MAX_CANDIDATES = 300
+_BUDGET = 240               # seconds for asking addresses
 
-def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=False,
-                 asn_scan=True):
-    result = {"confirmed": [], "likely": [], "cdn_filtered": 0, "tested": 0}
 
+def _by_host(refs, linked, limit, done):
+    """The order in which the hosts are tried on one address: those that had this address, those in its certificate, the rest.
+
+    `limit` keeps the number of requests low on servers that show no relation to the target; `done`: hosts already found."""
+    def pick(names):
+        if any(_ver._covers(r["host"], {"cn": "", "sans": names}) for r in refs):
+            return sorted(refs, key=lambda r: (r["host"] not in linked, _ver._covers(r["host"], {"cn": "", "sans": names}) != "exact", r["host"] in done))
+        first = [r for r in refs if r["host"] in linked]
+        rest = sorted((r for r in refs if r not in first), key=lambda r: r["host"] in done)
+        return (first + rest)[:max(limit, len(first))]
+    return pick
+
+
+def check_origin(domain, datastore, progress, threads=10, timeout=8, verbose=False, asn_scan=True, known=None, max_hosts=_fp.MAX_TARGETS):
+    result = {"confirmed": [], "likely": [], "cdn_filtered": 0, "tested": 0, "unverified": [], "hosts_behind_cdn": 0, "sources": {}}
     reset_skip()
 
-    def _warn(msg):
+    def say(fn, msg):
         try:
-            progress.warn(msg)
+            getattr(progress, fn)(msg)
         except Exception:
             pass
+    _v = lambda msg: say("info", f"[origin] {msg}") if verbose else None
 
-    def _v(msg):
-        if verbose:
-            try:
-                progress.info(f"[origin] {msg}")
-            except Exception:
-                pass
+    # 1. which hosts are behind a CDN
+    behind, direct = _fp.survey(domain, datastore, known=known, threads=threads)
+    result["hosts_behind_cdn"] = len(behind)
+    guess = not behind
+    if guess:
+        here = direct.get(domain) or direct.get("www." + domain) or []
+        say("info", t(f"Origin: bilinen bir CDN görülmedi; {domain} zaten doğrudan {', '.join(here[:3]) or '—'} adresinde. Tanınmayan bir WAF olabilir diye yine de aranıyor.",
+                      f"Origin: no known CDN seen; {domain} is directly at {', '.join(here[:3]) or '—'}. Searching anyway, in case an unknown WAF is in front."))
+        behind = {h: (direct[h], "") for h in (domain, "www." + domain) if h in direct}
+        if not behind:
+            say("warn", t("origin: hedef DNS'te yok", "origin: the target is not in DNS"))
+            return result
+    cdns = {_cdn._cdn_by_cidr(ip)[1] for ips, _ in behind.values() for ip in ips} | {name for _, name in behind.values()}
+    front = {ip for ips, _ in behind.values() for ip in ips}
+    _v(t(f"1/4 CDN arkasında {len(behind)} host, doğrudan erişilen {len(direct)} host", f"1/4 {len(behind)} hosts behind a CDN, {len(direct)} hosts without"))
 
-    _v(t(f"Origin IP keşfi başladı → hedef: {domain}", f"Origin IP discovery started → target: {domain}"))
+    # 2. what the CDN shows for them
+    refs = _fp.references(domain, datastore, behind, timeout=timeout, threads=threads, limit=max(1, max_hosts))
+    if len(behind) > len(refs):
+        left = [h for h in behind if h not in {r["host"] for r in refs}]
+        say("warn", t(f"origin: CDN arkasında {len(behind)} host var, {len(refs)} tanesi aranıyor; kalan {len(left)} için --origin-hosts {len(behind)} ({', '.join(left[:3])}…)",
+                      f"origin: {len(behind)} hosts are behind a CDN, {len(refs)} of them are searched; for the other {len(left)} use --origin-hosts {len(behind)} ({', '.join(left[:3])}…)"))
+    usable = [r for r in refs if r["sig"]]
+    _v(t(f"2/4 {len(usable)}/{len(refs)} host'un sayfası karşılaştırma için alındı", f"2/4 page of {len(usable)}/{len(refs)} hosts taken for comparison"))
+    for r in refs:
+        if not r["sig"]:
+            _v(f"      {r['host']}: " + t(f"karşılaştırılamıyor ({r['why']})", f"cannot be compared ({r['why']})"))
 
-    _v(t("1/4 Hedef fingerprint toplanıyor (title/body/favicon/cert/robots)...", "1/4 Collecting target fingerprint (title/body/favicon/cert/robots)..."))
-    try:
-        fp = _fp.build_fingerprint(domain, datastore, timeout=timeout)
-    except Exception as e:
-        _warn(f"origin: fingerprint toplanamadi: {e}")
-        return result
-    if verbose:
-        got = [k for k in ("title", "body_hash", "favicon_md5", "cert_cn", "robots_hash", "server")
-               if fp.get(k)]
-        _v(t(f"    fingerprint hazır → toplanan sinyaller: {', '.join(got) if got else 'YOK (site erişilemez?)'}", f"    fingerprint ready → collected signals: {', '.join(got) if got else 'NONE (site unreachable?)'}"))
-        if fp.get("title"):
-            _v(f"    title: \"{fp['title'][:60]}\"")
-        if fp.get("cert_cn"):
-            _v(f"    cert CN: {fp['cert_cn']}")
-    if not (fp.get("title") or fp.get("body_hash") or fp.get("favicon_md5") or fp.get("cert_cn")):
-        _warn(t("origin: hedef fingerprint'i bos (site erisilemez?) — dogrulama zayif olabilir",
-                "origin: target fingerprint is empty (site unreachable?) — verification may be weak"))
-
-    _v(t("2/4 Aday IP'ler toplanıyor (ücretsiz kaynaklar + key'li kaynaklar + ReconCEPTOR verisi)...", "2/4 Collecting candidate IPs (free sources + keyed sources + ReconCEPTOR data)..."))
-    cand_map = _cand.collect_candidates(domain, datastore, progress if verbose else None)
-
-    if asn_scan:
-        try:
-            asn_ips = _asn.asn_prefix_ips(datastore)
-            if asn_ips:
-                new = 0
-                for ip in asn_ips:
-                    if ip not in cand_map:
-                        new += 1
-                    cand_map.setdefault(ip, set()).add("asn-prefix")
-                _v(t(f"    ASN bloğu taraması: {len(asn_ips)} IP eklendi ({new} yeni) — org'un kendi IP bloğu", f"    ASN block scan: {len(asn_ips)} IPs added ({new} new) — org's own IP block"))
-        except Exception:
-            pass
-
-    if not cand_map:
-        _warn(t("origin: aday IP yok (once subdomain/favicon tarama gerekli)",
-                "origin: no candidate IPs (run subdomain/favicon scan first)"))
-        return result
-    if verbose:
-        _v(t(f"    toplam {len(cand_map)} benzersiz aday IP bulundu",
-             f"    {len(cand_map)} unique candidate IPs found in total"))
-
-        by_src = {}
-        for ip, srcs in cand_map.items():
-            for s in srcs:
-                by_src[s] = by_src.get(s, 0) + 1
-        for s, n in sorted(by_src.items(), key=lambda x: -x[1]):
-            _v(f"      • {s}: {n} IP")
-
-    _v(t("3/4 CDN/WAF IP'leri eleniyor (origin olamaz)...",
-         "3/4 Filtering out CDN/WAF IPs (cannot be origin)..."))
-    all_ips = list(cand_map.keys())
-    origin_ips, cdn_ips = _cdn.filter_cdn_ips(all_ips)
-    result["cdn_filtered"] = len(cdn_ips)
+    # 3. addresses
+    cand, report = _cand.collect(domain, datastore, [r["host"] for r in refs], direct)
+    result["sources"] = report
+    gave = [f"{n} {c}" for n, c in report.items() if isinstance(c, int) and c]
+    failed = [f"{n}: {c}" for n, c in report.items() if isinstance(c, str)]
+    say("info", t("Origin kaynakları → ", "Origin sources → ") + (" · ".join(gave) or t("adres yok", "no addresses")))
+    if failed:
+        say("info", t("Origin, cevap vermeyen kaynaklar → ", "Origin, sources without an answer → ") + " · ".join(failed))
+    others, cdn_ips = _cdn.filter_cdn_ips([ip for ip in cand if ip not in front], cdns)
+    result["cdn_filtered"] = len(cdn_ips) + len([ip for ip in cand if ip in front])
     for ip, prov in cdn_ips:
         datastore.add("meta", f"origin_cdn={ip}|{prov or 'CDN'}", "origin")
-        _v(t(f"    ✗ {ip} → CDN ({prov}) — elendi", f"    ✗ {ip} → CDN ({prov}) — filtered out"))
+        _v(f"      ✗ {ip} → CDN ({prov})")
+    targets = {r["host"] for r in refs}
+    spf_only = [ip for ip in others if cand[ip]["src"] == {"spf-ip4"}]
+    rank = lambda ip: (-len(cand[ip]["hosts"] & targets), -(cand[ip]["seen"][1] or 0), -len(cand[ip]["src"]), ip)
+    first = sorted((ip for ip in others if ip not in set(spf_only)), key=rank)
+    first, late = first[:_MAX_CANDIDATES], first[_MAX_CANDIDATES:]
+    late += spf_only
+    end = time.time() + _BUDGET
 
-    origin_ips.sort(key=lambda ip: -len(cand_map.get(ip, set())))
-    if len(origin_ips) > _MAX_CANDIDATES:
-        _v(t(f"    {len(origin_ips)} aday → en çok kaynaktan gelen ilk {_MAX_CANDIDATES} doğrulanacak", f"    {len(origin_ips)} candidates → top {_MAX_CANDIDATES} from most sources will be verified"))
-    origin_ips = origin_ips[:_MAX_CANDIDATES]
-    _v(t(f"    {len(cdn_ips)} CDN IP elendi, {len(origin_ips)} origin adayı doğrulanacak", f"    {len(cdn_ips)} CDN IPs filtered, {len(origin_ips)} origin candidates to verify"))
-
-    if not origin_ips:
-        _warn(t(f"origin: tum adaylar ({len(cdn_ips)}) CDN'e ait — dogrudan origin adayi yok",
-                f"origin: all candidates ({len(cdn_ips)}) belong to a CDN — no direct origin candidate"))
-
-        keyed = any(s in ("securitytrails", "shodan-ssl", "shodan-host", "censys",
-                          "zoomeye", "fofa", "virustotal", "netlas", "leakix", "whoisxml")
-                    for srcs in cand_map.values() for s in srcs)
-        if not keyed:
-            try:
-                progress.info(t("  ℹ Tüm adaylar CDN — API key eklersen (Shodan/SecurityTrails/Censys) "
-                              "CDN arkasındaki gerçek origin bulunabilir. config.yaml veya origin_keys.conf",
-                              "  ℹ All candidates are CDN — adding an API key (Shodan/SecurityTrails/Censys) "
-                              "can reveal the real origin behind the CDN. config.yaml or origin_keys.conf"))
-            except Exception:
-                pass
-
-        _dorks.print_dorks(domain, fp, progress, timeout=timeout)
-        return result
-
-    _v(t(f"4/4 {len(origin_ips)} aday, hedef Host header'ıyla probe edilip fingerprint'le karşılaştırılıyor...", f"4/4 probing {len(origin_ips)} candidates with target Host header, comparing fingerprints..."))
-
-    def _verify_batch(ips, cmap, wave="", show_misses=True):
-        found = []
-        if not ips:
-            return found
-
-        def _do(ip):
-            if skip_requested():
-                return None
-            sc = len(cmap.get(ip, set()))
-            try:
-                return _ver.verify_candidate(ip, fp, source_count=sc, timeout=timeout)
-            except Exception:
-                return None
-
-        with ThreadPoolExecutor(max_workers=max(2, min(threads, len(ips)))) as pool:
-            futs = {pool.submit(_do, ip): ip for ip in ips}
-            for fut in as_completed(futs):
-                if skip_requested():
-                    break
-                r = fut.result()
-                if not r:
+    def wave(ips, limit, label=""):
+        """Ask these addresses; returns the ones that are servers of the target."""
+        hits, ips = [], [ip for ip in ips if ip not in asked]
+        asked.update(ips)
+        if not ips or skip_requested():
+            return hits
+        ports = _ver.open_ports(ips) if not label else _ver.open_ports(ips, ports=(443, 80), batch=300)
+        done = {h[0] for k in ("confirmed", "likely") for r in result[k] for h in r["hosts"]}
+        for ip in ips:
+            if ip not in ports:
+                silent.append(ip)
+        stop = lambda: skip_requested() or time.time() > end
+        pool = ThreadPoolExecutor(max(2, min(max(threads, 10), 20)))
+        jobs = {pool.submit(_ver.examine, ip, _by_host(refs, (cand.get(ip) or {}).get("hosts", set()), limit, done), ports[ip], timeout, stop): ip for ip in ips if ip in ports}
+        try:
+            for job in as_completed(jobs):
+                try:
+                    r = job.result()
+                except Exception:
                     continue
                 result["tested"] += 1
-                if r["verdict"] == "confirmed":
-                    result["confirmed"].append(r)
-                    found.append(r["ip"])
-                    _v(f"    ✓✓ {r['ip']} → CONFIRMED (skor {r['score']}){wave}: {','.join(r['details'][:6])}")
-                elif r["verdict"] == "likely":
-                    result["likely"].append(r)
-                    found.append(r["ip"])
-                    _v(f"    ✓ {r['ip']} → LIKELY (skor {r['score']}){wave}: {','.join(r['details'][:6])}")
-                elif verbose and show_misses:
-                    _v(t(f"    · {r['ip']} → değil (skor {r['score']}){wave}", f"    · {r['ip']} → no (score {r['score']}){wave}"))
-        return found
+                if r["verdict"] in ("confirmed", "likely"):
+                    result[r["verdict"]].append(r)
+                    hits.append(r["ip"])
+                    _v(f"    {'✓✓' if r['verdict'] == 'confirmed' else '✓'} {r['ip']} → {r['verdict'].upper()} {', '.join(h[0] for h in r['hosts'][:4])}{label}: {','.join(r['details'])}")
+                elif r["verdict"] == "other-content":
+                    result["unverified"].append({"ip": r["ip"], "host": r["hosts"][0][0], "why": "other-content"})
+                elif verbose and not label:
+                    _v(f"    · {r['ip']} → " + (t("CDN'e ileten sunucu", "hands on to the CDN") if r["verdict"] == "edge" else t("hedefin sayfası değil", "not the page of the target")))
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return hits
 
-    seeds = _verify_batch(origin_ips, cand_map)
+    # 4. compare
+    asked, silent = set(), []
+    _v(t(f"4/4 {len(first)} adres soruluyor", f"4/4 asking {len(first)} addresses"))
+    seeds = wave(first, 12)
+    if asn_scan:
+        late += [ip for ip in _asn.asn_prefix_ips(datastore) if ip not in cand]
+    if late:
+        more, _ = _cdn.filter_cdn_ips(list(dict.fromkeys(late)), cdns)
+        _v(t(f"    ağ taraması: {len(more)} adres (SPF/ASN)", f"    networks: {len(more)} addresses (SPF/ASN)"))
+        seeds += wave(more, 6, t(" [ağ]", " [network]"))
+    if asn_scan and seeds and not skip_requested():
+        near, _ = _cdn.filter_cdn_ips([ip for ip in _asn.neighbor_ips(seeds) if ip not in asked], cdns)
+        _v(t(f"    komşu taraması: {len(near)} adres", f"    neighbours: {len(near)} addresses"))
+        wave(near, 6, t(" [komşu]", " [neighbour]"))
+    if time.time() > end:
+        say("warn", t(f"origin: süre sınırı ({_BUDGET} sn) doldu, kalan adresler sorulmadı", f"origin: time limit ({_BUDGET} s) reached, the remaining addresses were not asked"))
 
-    if asn_scan and not skip_requested() and seeds:
-        try:
+    # An address that only a CDN-fronted host had and that lets nobody in: it cannot be proven from here, but it is worth knowing.
+    shown = {}
+    found = {h[0] for r in result["confirmed"] for h in r["hosts"]}
+    for ip in sorted((ip for ip in silent if ip in cand), key=lambda ip: (-(cand[ip]["seen"][1] or 0), ip)):
+        for host in sorted(cand[ip]["hosts"] & targets - found)[:1]:
+            shown[host] = shown.get(host, 0) + 1
+            if shown[host] <= 2:                # the last two addresses of a name are enough
+                result["unverified"].append({"ip": ip, "host": host, "why": "no-connection", "seen": cand[ip]["seen"]})
+    result["unverified"] = result["unverified"][:15]
+    if guess:           # without a CDN the address of the site itself is no discovery
+        rest = [r for r in result["confirmed"] + result["likely"] if r["ip"] not in front]
+        for r in rest:
+            r.update(verdict="likely", score=min(r["score"], 60), details=r["details"] + ["NO-KNOWN-CDN"])
+        result["confirmed"], result["likely"] = [], rest
+    order = {r["host"]: i for i, r in enumerate(refs)}
+    for k in ("confirmed", "likely"):
+        result[k].sort(key=lambda r: (min(order.get(h[0], 99) for h in r["hosts"]), -r["score"]))       # the main site first
+        for r in result[k]:
+            c = cand.get(r["ip"]) or {"src": {"neighbor-scan"}, "seen": (None, None)}
+            det = ["HOST=" + ";".join(h[0] for h in r["hosts"][:6])] + r["details"] + ([f"SEEN={c['seen'][0] or '?'}-{c['seen'][1] or '?'}"] if any(c["seen"]) else [])
+            datastore.add("meta", f"origin_ip={r['score']}|{r['verdict']}|{r['ip']}|{','.join(det)}|{','.join(sorted(c['src']))}", "origin")
+    for u in result["unverified"]:
+        first_, last_ = u.get("seen") or (None, None)
+        datastore.add("meta", f"origin_unverified={u['ip']}|{u['host']}|{u['why']}|{first_ or ''}-{last_ or ''}", "origin")
 
-            org_prefixes = [v[len("asn_prefix="):].strip()
-                            for v in datastore.get_values("meta") if v.startswith("asn_prefix=")]
-            neigh = _asn.neighbor_ips(seeds, org_prefixes=org_prefixes)
-
-            already = set(origin_ips) | set(seeds)
-            neigh = [ip for ip in neigh if ip not in already]
-            if neigh:
-
-                neigh_origin, neigh_cdn = _cdn.filter_cdn_ips(neigh)
-                result["cdn_filtered"] += len(neigh_cdn)
-                for ip, prov in neigh_cdn:
-                    datastore.add("meta", f"origin_cdn={ip}|{prov or 'CDN'}", "origin")
-                _v(t(f"    KOMŞU TARAMASI: {len(seeds)} origin'in /24 komşuları → "
-                     f"{len(neigh_origin)} IP taranıyor ({len(neigh_cdn)} CDN elendi)",
-                     f"    NEIGHBOR SCAN: /24 neighbors of {len(seeds)} origins → "
-                     f"scanning {len(neigh_origin)} IPs ({len(neigh_cdn)} CDN filtered)"))
-                neigh_map = {ip: {"neighbor-scan"} for ip in neigh_origin}
-                cand_map.update(neigh_map)
-                before = len(result["confirmed"]) + len(result["likely"])
-                _verify_batch(neigh_origin, neigh_map, wave=t(" [komşu]", " [neighbor]"), show_misses=False)
-                hits = (len(result["confirmed"]) + len(result["likely"])) - before
-                _v(t(f"    komşu taraması bitti: {len(neigh_origin)} IP tarandı, {hits} yeni origin bulundu", f"    neighbor scan done: {len(neigh_origin)} IPs scanned, {hits} new origins found"))
-        except Exception:
-            pass
-
-    result["confirmed"].sort(key=lambda x: -x["score"])
-    result["likely"].sort(key=lambda x: -x["score"])
-    for r in result["confirmed"] + result["likely"]:
-        det = ",".join(r["details"])
-        srcs = ",".join(sorted(cand_map.get(r["ip"], set())))
-        datastore.add("meta",
-                      f"origin_ip={r['score']}|{r['verdict']}|{r['ip']}|{det}|{srcs}",
-                      "origin")
-
-    _conf_ips = [r["ip"] for r in result["confirmed"]]
-    if len(_conf_ips) >= 20:
-        from collections import Counter
-        _s16 = Counter(".".join(ip.split(".")[:2]) for ip in _conf_ips if ip.count(".") == 3)
-        _top16, _topn = (_s16.most_common(1)[0] if _s16 else ("", 0))
-        if _topn >= max(20, int(len(_conf_ips) * 0.6)):
-            result["shared_edge_warning"] = {"subnet": f"{_top16}.0.0/16", "count": _topn,
-                                             "total": len(_conf_ips)}
-            _v(t(f"    ⚠ {_topn}/{len(_conf_ips)} 'confirmed' IP {_top16}.0.0/16 aralığında toplanmış — "
-                 "bu ÇOĞUNLUKLA bilinmeyen bir CDN/PaaS/anycast sağlayıcısıdır (gerçek origin değil). "
-                 "Bu aralığı WHOIS/Shodan ile doğrula; cdnfilter'a eklemek gerekebilir.",
-                 f"    ⚠ {_topn}/{len(_conf_ips)} 'confirmed' IPs cluster in {_top16}.0.0/16 — "
-                 "this is MOSTLY an unknown CDN/PaaS/anycast provider (not the real origin). "
-                 "Verify this range via WHOIS/Shodan; may need adding to cdnfilter."))
-
-    if verbose:
-        _v(t(f"BİTTİ → {len(result['confirmed'])} CONFIRMED, {len(result['likely'])} LIKELY origin ({result['tested']} aday test edildi, {result['cdn_filtered']} CDN elendi)", f"DONE → {len(result['confirmed'])} CONFIRMED, {len(result['likely'])} LIKELY origin ({result['tested']} candidates tested, {result['cdn_filtered']} CDN filtered)"))
-
-    try:
-        n_conf = len(result["confirmed"])
-        n_like = len(result["likely"])
-        if n_conf or n_like:
-            progress.info(t(f"Origin: {n_conf} DOĞRULANMIŞ + {n_like} olası origin bulundu "
-                          f"({result['tested']} aday test edildi, {result['cdn_filtered']} CDN elendi)",
-                          f"Origin: {n_conf} VERIFIED + {n_like} likely origins found "
-                          f"({result['tested']} candidates tested, {result['cdn_filtered']} CDN filtered)"))
-        else:
-
-            keyed = any(s in ("securitytrails", "shodan-ssl", "shodan-host", "censys",
-                              "zoomeye", "fofa", "virustotal", "netlas", "leakix", "whoisxml")
-                        for srcs in cand_map.values() for s in srcs)
-            if result["tested"] == 0 and result["cdn_filtered"] > 0:
-                progress.info(t(f"Origin: {result['cdn_filtered']} aday IP'nin HEPSİ CDN çıktı, "
-                              f"origin adayı kalmadı (hedef tümüyle CDN arkasında)",
-                              f"Origin: ALL {result['cdn_filtered']} candidate IPs turned out to be CDN, "
-                              f"no origin candidates left (target fully behind CDN)"))
-            elif result["tested"] > 0:
-                progress.info(t(f"Origin: {result['tested']} aday test edildi ama hiçbiri hedefle "
-                              f"eşleşmedi (fingerprint uyuşmadı) · {result['cdn_filtered']} CDN elendi",
-                              f"Origin: {result['tested']} candidates tested but none matched the target "
-                              f"(fingerprint mismatch) · {result['cdn_filtered']} CDN filtered"))
-            else:
-                progress.info(t("Origin: doğrulanmış origin bulunamadı", "Origin: no verified origin found"))
-            if not keyed:
-                progress.info(t("  ℹ Daha fazla origin adayı için API key ekle "
-                              "(Shodan/SecurityTrails/Censys) → config.yaml veya origin_keys.conf. "
-                              "Şu an sadece ücretsiz kaynaklar kullanıldı.",
-                              "  ℹ Add an API key for more origin candidates "
-                              "(Shodan/SecurityTrails/Censys) → config.yaml or origin_keys.conf. "
-                              "Only free sources were used this time."))
-    except Exception:
-        pass
-
-    _dorks.print_dorks(domain, fp, progress, timeout=timeout)
-
+    n, m = len(result["confirmed"]), len(result["likely"])
+    say("info", t(f"Origin: {n} DOĞRULANMIŞ + {m} olası ({len(cand)} aday, {result['cdn_filtered']} CDN elendi, {result['tested']} sunucu cevap verdi)",
+                  f"Origin: {n} VERIFIED + {m} likely ({len(cand)} candidates, {result['cdn_filtered']} CDN filtered, {result['tested']} servers answered)"))
+    for r in [r for r in result["confirmed"] if not any(d.startswith("PORT-") for d in r["details"])][:3]:
+        say("info", t("  Origin üzerinden tara: ", "  Scan through the origin: ") + f"--resolve {r['hosts'][0][0]}:{r['ip']} --insecure")
+    for u in [u for u in result["unverified"] if u["why"] == "no-connection"][:5]:
+        seen = f" ({u['seen'][0] or '?'}–{u['seen'][1] or '?'})" if any(u["seen"]) else ""
+        say("info", t(f"  Doğrulanamadı: {u['host']} eskiden {u['ip']}{seen} adresindeydi; bize cevap vermiyor (kapalı ya da yalnız CDN'e açık)",
+                      f"  Not verifiable: {u['host']} used to be at {u['ip']}{seen}; it does not answer us (gone, or open to the CDN only)"))
+    if not n and not _cand._keyed.with_keys():
+        say("info", t("  ℹ En çok işe yarayan ek kaynaklar: SecurityTrails (DNS geçmişi) ve Shodan/FOFA (sertifika) anahtarı → origin_keys.conf",
+                      "  ℹ The most useful additional sources: a key for SecurityTrails (DNS history) and Shodan/FOFA (certificates) → origin_keys.conf"))
+    main = next((r for r in refs if r["title"]), {"title": ""})
+    _dorks.print_dorks(domain, {"domain": domain, "title": main["title"], "cert_cn": _fp.cert_cn(domain)}, progress, timeout=timeout)
     return result

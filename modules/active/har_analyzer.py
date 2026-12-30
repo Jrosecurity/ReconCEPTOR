@@ -10,21 +10,11 @@ except Exception:
         return tr
 
 from modules.active.analyzer import (
-    _STATIC_ASSET, _CF_CHALLENGE, _WAF_BLOCK, _is_soft_block,
+    _STATIC_ASSET, _WAF_BLOCK, _is_soft_block,
     _BODY_404_STRONG, _GENERIC_REDIRECT, _is_api_shape_path, _is_junk_endpoint,
 )
 
-try:
-    from core.js_store import _is_meta_ssrf_host, _decode_har_bytes, _CHALLENGE_PAGE_RE
-except Exception:
-    def _is_meta_ssrf_host(h):
-        return False
-    def _decode_har_bytes(raw):
-        try:
-            return raw.decode("utf-8", "replace")
-        except Exception:
-            return ""
-    _CHALLENGE_PAGE_RE = _CF_CHALLENGE
+from core.js_store import _CHALLENGE_PAGE_RE, _decode_har_bytes, _is_meta_ssrf_host, _iter_har_entries
 
 _PARAM_OK_RE = re.compile(r"^[a-z0-9_\-\[\]\.]{1,60}$")
 _CACHE_BUSTER_PARAMS = frozenset({
@@ -347,15 +337,36 @@ class HarTrafficAnalyzer:
         self._classify_endpoint(url, host, method, status, mime, req_hdrs,
                                 resp_hdrs, body, resource_type)
 
-    def flush(self):
+    def _answers_everything(self):
+        """Observed addresses whose host gives a made-up name the same answer: seeing 200 or 401 there proves nothing.
+        An answer that has changed since the recording (the browser was logged in, this scan is not) decides nothing."""
+        from concurrent.futures import ThreadPoolExecutor
+        from core.url_constructor import hands_off
+        from modules.active.analyzer import _judge_url, make_judge
+        judge = make_judge(self.ds)
+
+        def same(item):
+            (_host, method, _tpl), (_rank, status, _path, full) = item
+            if method != "GET" or not full.startswith("http") or hands_off(full):
+                return None
+            r = _judge_url(judge, full)
+            return item[0] if r["kind"] == "same" and r["status"] == status else None
+        with ThreadPoolExecutor(8) as pool:
+            return {k for k in pool.map(same, list(self._live_map.items())) if k}
+
+    def flush(self, verify=False):
+        for key in self._answers_everything() if verify else ():
+            full = self._live_map.pop(key)[3]
+            self.stats["same_answer"] = self.stats.get("same_answer", 0) + 1
+            self.ds.add("meta", f"browser_request=GET|{_san(full)}|{_san(full)}|", "har_verify")     # js_verify lists it with the reason
         for (host, method, _tpl), (_rank, status, path, full) in self._live_map.items():
             self.ds.add("meta",
                         f"js_live={_san(host)}|{status}|{_san(path)}|"
                         f"[har:{method}] {_san(full)}", "har_verify")
             self.stats["live_eps"] += 1
 
-    def finalize(self):
-        self.flush()
+    def finalize(self, verify=False):
+        self.flush(verify)
         return {
             "stats": dict(self.stats),
             "summary": t(
@@ -368,15 +379,8 @@ class HarTrafficAnalyzer:
         }
 
 
-def analyze_har_file(har_path, domain, datastore, scope_check, wildcard_scope=False):
-    try:
-        with open(har_path, "r", encoding="utf-8", errors="replace") as fh:
-            doc = json.load(fh)
-    except Exception:
-        return None
-    entries = (((doc or {}).get("log") or {}).get("entries")) or []
-    if not isinstance(entries, list):
-        return None
+def analyze_har_file(har_path, domain, datastore, scope_check, wildcard_scope=False, verify=False):
+    entries = _iter_har_entries(har_path)
     an = HarTrafficAnalyzer(domain, datastore, scope_check, wildcard_scope)
     for e in entries:
         if not isinstance(e, dict):
@@ -425,4 +429,4 @@ def analyze_har_file(har_path, domain, datastore, scope_check, wildcard_scope=Fa
         rtype = (e.get("_resourceType") or e.get("_resourcetype") or "").lower()
         host = _host_of(url)
         an.consume(url, host, method, status, mime, req, resp_hdrs, body, rtype)
-    return an.finalize()
+    return an.finalize(verify)

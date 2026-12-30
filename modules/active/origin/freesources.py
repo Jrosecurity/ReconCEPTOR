@@ -1,8 +1,25 @@
 
+"""Where a server of the target may be: public records and services that need no key.
+
+Every source returns [(address, host or None, first year, last year)] and raises SourceError when it could not answer,
+so that "nothing known" and "the service refused" are not the same for the user.
+"""
 import ipaddress
-from core.i18n import t
+import json
 import re
-from core.http_client import get_text
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from core.http_client import get_text, last_fetch_status
+from core.i18n import t
+
+
+class SourceError(Exception):
+    """The service did not answer; `rows` holds what it had said before that."""
+    rows = ()
+
+class NothingKnown(SourceError):
+    """The service works, but has no entry for this name."""
 
 try:
     import dns.resolver as _dnsresolver
@@ -117,8 +134,12 @@ def _harvest_spf(res, spf_domain, target_domain, out, depth=0):
                 m = raw.split(":", 1)[1]
 
                 if "/" in m:
-                    if m.endswith("/32") and _valid_pub(m[:-3]):
-                        out.append(m[:-3])
+                    try:
+                        net = ipaddress.ip_network(m, strict=False)
+                    except ValueError:
+                        continue
+                    if net.prefixlen >= 24:             # larger ones belong to a mail provider
+                        out.extend(str(ip) for ip in (net.hosts() if net.prefixlen < 31 else net) if _valid_pub(str(ip)))
                 elif _valid_pub(m):
                     out.append(m)
             elif tl == "a":
@@ -155,127 +176,145 @@ def spf_ips(domain, timeout=5):
         pass
     return list(dict.fromkeys(out))
 
-def hackertarget_ips(domain, timeout=15):
-    out = []
-    try:
-        raw = get_text(f"https://api.hackertarget.com/hostsearch/?q={domain}",
-                       timeout=timeout, retries=1)
-        if not raw or "error" in raw.lower() or "api count exceeded" in raw.lower():
-            return []
-        for line in raw.splitlines():
-            parts = line.split(",")
-            if len(parts) == 2 and _valid_pub(parts[1].strip()):
-                out.append(parts[1].strip())
-    except Exception:
-        pass
-    return list(dict.fromkeys(out))
+def _fetch(url, timeout=15, **kw):
+    raw = get_text(url, timeout=timeout, retries=1, auth=False, **kw)
+    if raw:
+        return raw
+    code = last_fetch_status()
+    raise (NothingKnown if code in (200, 404) else SourceError)({401: t("anahtar istiyor", "needs a key"), 403: t("engelledi (403)", "refused (403)"), 429: t("limit doldu (429)", "limit reached (429)")}
+                      .get(code) or (f"HTTP {code}" if code and code != 200 else t("yanıt yok", "no answer")))
 
-def rapiddns_ips(domain, timeout=15):
-    out = []
-    try:
-        import re as _re
-        raw = get_text(f"https://rapiddns.io/sameip/{domain}?full=1", timeout=timeout, retries=1)
-        if not raw:
+def _year(seconds):
+    return time.gmtime(seconds).tm_year if seconds else None
 
-            raw = get_text(f"https://rapiddns.io/subdomain/{domain}?full=1",
-                           timeout=timeout, retries=1)
-        if not raw:
-            return []
-
-        for m in _re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", raw):
-            if _valid_pub(m):
-                out.append(m)
-    except Exception:
-        pass
-    return list(dict.fromkeys(out))[:200]
-
-def otx_ips(domain, timeout=15):
-    import json as _json
-    out = []
-    try:
-        url = f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns"
-        raw = get_text(url, timeout=timeout, retries=1, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        for rec in (data.get("passive_dns", []) or []):
-            ip = rec.get("address", "")
-            if _valid_pub(ip):
-                out.append(ip)
-    except Exception:
-        pass
-    return list(dict.fromkeys(out))
-
-def common_subdomain_ips(domain, timeout=4, threads=8):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    from utils.dns_utils import dns_resolve_all
-    out = []
-
-    def _res(sub):
-        host = f"{sub}.{domain}"
+def _per_host(ask, hosts, budget=40):
+    """Ask for one host after the other: what was found stays when the service starts to refuse."""
+    out, end, unknown = [], time.time() + budget, []
+    for i, host in enumerate(hosts):
+        why = t("süre doldu", "out of time") if time.time() > end else ""
         try:
-            return [ip for ip in dns_resolve_all(host, timeout=timeout)
-                    if ipaddress.ip_address(ip).version == 4 and _valid_pub(ip)]
-        except Exception:
-            return []
+            if not why:
+                out += ask(host)
+        except NothingKnown as e:
+            unknown.append(e)
+        except SourceError as e:
+            why = str(e)
+        if why:
+            stop = SourceError(why + (t(f", {i}/{len(hosts)} host soruldu", f", {i} of {len(hosts)} hosts asked") if i else ""))
+            stop.rows = out
+            raise stop
+    if unknown and len(unknown) == len(hosts):      # or the service has moved
+        raise unknown[0]
+    return out
 
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        for fut in as_completed([pool.submit(_res, s) for s in _COMMON_ORIGIN_SUBS]):
-            try:
-                out.extend(fut.result())
-            except Exception:
-                pass
-    return list(dict.fromkeys(out))
+def _all_of(asks):
+    """The answers of several questions; when one is refused, the others count nevertheless."""
+    out, refused = [], None
+    for ask in asks:
+        try:
+            out += ask()
+        except SourceError as e:
+            refused = refused or e
+    if refused:
+        refused.rows = out
+        raise refused
+    return out
+
+def mnemonic(hosts, timeout=15):
+    """Passive DNS: every address that a name ever had."""
+    def ask(host):
+        data = json.loads(_fetch(f"https://api.mnemonic.no/pdns/v3/{host}?limit=300&rrType=a", timeout, expect_json=True))
+        return [(r["answer"], host, _year((r.get("firstSeenTimestamp") or 0) / 1000), _year((r.get("lastSeenTimestamp") or 0) / 1000))
+                for r in data.get("data") or [] if r.get("rrtype") in ("a", "aaaa")]
+    return _per_host(ask, hosts)
+
+def robtex(hosts, timeout=15):
+    def ask(host):
+        rows = [json.loads(line) for line in _fetch(f"https://freeapi.robtex.com/pdns/forward/{host}", timeout).splitlines() if line.strip().startswith("{")]
+        return [(r["rrdata"], host, _year(r.get("time_first")), _year(r.get("time_last"))) for r in rows if r.get("rrtype") in ("A", "AAAA") and r.get("rrdata")]
+    return _per_host(ask, hosts[:6])
+
+def netlas(hosts, timeout=20):
+    """Servers that show a certificate of the domain. A few requests per day work without a key."""
+    from modules.active.origin import keys
+    key, more = keys.get("NETLAS_API_KEY"), [True]
+
+    def page(start):
+        if not more[0]:
+            return []
+        more[0] = False             # also after a refusal
+        raw = _fetch(f"https://app.netlas.io/api/responses/?q=certificate.names:{hosts[0]}&start={start}", timeout, expect_json=True,
+                     headers={"X-API-Key": key} if key else None)
+        items = json.loads(raw).get("items") or []
+        more[0] = len(items) >= 20
+        return [((i.get("data") or {}).get("ip"), None, None, None) for i in items if isinstance(i, dict)]
+    return _all_of([lambda s=s: page(s) for s in ((0, 20, 40) if key else (0,))])
+
+def hackertarget(hosts, timeout=15):
+    raw = _fetch(f"https://api.hackertarget.com/hostsearch/?q={hosts[0]}", timeout)
+    if "api count exceeded" in raw.lower():
+        raise SourceError(t("günlük limit doldu", "daily limit reached"))
+    return [(p[1].strip(), None, None, None) for p in (line.split(",") for line in raw.splitlines()) if len(p) == 2]
+
+def rapiddns(hosts, timeout=15):
+    """Only the A records of names of the domain: the page also lists servers of strangers."""
+    raw = _fetch(f"https://rapiddns.io/subdomain/{hosts[0]}?full=1", timeout)
+    out = []
+    for row in re.findall(r"<tr>(.*?)</tr>", raw, re.S):
+        cell = [re.sub(r"<[^>]+>|\s+", "", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+        if len(cell) >= 3 and cell[2] in ("A", "AAAA") and _spf_scope(cell[0], hosts[0]):
+            out.append((cell[1], None, None, None))
+    return out
+
+def otx(hosts, timeout=15):
+    from modules.active.origin import keys
+    key = keys.get("OTX_API_KEY")
+    raw = _fetch(f"https://otx.alienvault.com/api/v1/indicators/domain/{hosts[0]}/passive_dns", timeout, expect_json=True,
+                 headers={"X-OTX-API-KEY": key} if key else None)
+    year = lambda s: int(s[:4]) if (s or "")[:4].isdigit() else None
+    return [(r.get("address"), r.get("hostname"), year(r.get("first")), year(r.get("last"))) for r in json.loads(raw).get("passive_dns") or []]
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
-def _scrape_ips(url, timeout=15, cap=150):
-    out = []
-    try:
-        raw = get_text(url, timeout=timeout, retries=1)
-        if not raw:
+def viewdns(hosts, timeout=15):
+    raw = _fetch(f"https://viewdns.info/iphistory/?domain={hosts[0]}", timeout)
+    return [(ip, hosts[0], None, None) for ip in dict.fromkeys(_IPV4_RE.findall(raw))][:150]
+
+def netcraft(hosts, timeout=15):
+    raw = _fetch(f"https://sitereport.netcraft.com/?url=https://{hosts[0]}", timeout)
+    return [(ip, hosts[0], None, None) for ip in dict.fromkeys(_IPV4_RE.findall(raw))][:80]
+
+def common_names(hosts, timeout=4, threads=20):
+    """origin.example.com, direct-shop.example.com, ...: names under which the real server is often left."""
+    from utils.dns_utils import dns_resolve_all
+    domain = hosts[0]
+    names = [f"{s}.{domain}" for s in _COMMON_ORIGIN_SUBS]
+    for h in hosts[1:16]:
+        label, _, rest = h.partition(".")
+        names += [f"{x}.{rest}" for w in ("origin", "direct", "old", "backend") for x in (f"{w}-{label}", f"{label}-{w}")] + [f"origin.{h}", f"direct.{h}"]
+
+    def look(name):
+        try:
+            return [(ip, None, None, None) for ip in dns_resolve_all(name, timeout=timeout)]
+        except Exception:
             return []
-        for m in _IPV4_RE.findall(raw):
-            if _valid_pub(m):
-                out.append(m)
-    except Exception:
-        return []
-    return list(dict.fromkeys(out))[:cap]
+    with ThreadPoolExecutor(threads) as pool:
+        return [x for rows in pool.map(look, dict.fromkeys(names)) for x in rows]
 
-def viewdns_ips(domain, timeout=15):
-    return _scrape_ips(f"https://viewdns.info/iphistory/?domain={domain}", timeout=timeout)
-
-def dnshistory_ips(domain, timeout=15):
-    return _scrape_ips(f"https://dnshistory.org/historical-dns-records/a/{domain}", timeout=timeout)
-
-def netcraft_ips(domain, timeout=15):
-    return _scrape_ips(f"https://sitereport.netcraft.com/?url={domain}", timeout=timeout, cap=80)
+def _plain(fn):
+    return lambda hosts: [(ip, None, None, None) for ip in fn(hosts[0])]
 
 FREE_SOURCES = [
-    ("aaaa-ipv6", aaaa_ips),
-    ("mx-record", mx_ips),
-    ("spf-ip4", spf_ips),
-    ("hackertarget", hackertarget_ips),
-    ("otx-passive", otx_ips),
-    ("rapiddns", rapiddns_ips),
-    ("viewdns-iphistory", viewdns_ips),
-    ("dnshistory", dnshistory_ips),
-    ("netcraft", netcraft_ips),
-    ("common-subdomain", common_subdomain_ips),
+    ("mnemonic", mnemonic),
+    ("robtex", robtex),
+    ("netlas", netlas),
+    ("hackertarget", hackertarget),
+    ("rapiddns", rapiddns),
+    ("otx-passive", otx),
+    ("viewdns-iphistory", viewdns),
+    ("netcraft", netcraft),
+    ("aaaa-ipv6", _plain(aaaa_ips)),
+    ("mx-record", _plain(mx_ips)),
+    ("spf-ip4", _plain(spf_ips)),
+    ("common-subdomain", common_names),
 ]
-
-def collect_free(domain, progress=None):
-    found = {}
-    for name, fn in FREE_SOURCES:
-        try:
-            ips = fn(domain)
-        except Exception:
-            ips = []
-        for ip in ips:
-            found.setdefault(ip, set()).add(name)
-        if ips and progress is not None:
-            try:
-                progress.info(t(f"origin: {name} → {len(ips)} aday (ucretsiz)", f"origin: {name} → {len(ips)} candidates (free)"))
-            except Exception:
-                pass
-    return found

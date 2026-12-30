@@ -6,6 +6,7 @@ from urllib.parse import urlparse, parse_qs
 
 from core.http_client import get_text, get_json
 from core.normalizer import safe_urlparse
+from core.url_constructor import destructive
 from core.i18n import t
 
 _NOISE_EXT = re.compile(
@@ -177,13 +178,22 @@ def mine_historical(domain, datastore, progress, scope_check=None,
 
     _info(t(f"historical: {result['urls']} URL, {result['params']} parametre, {result['interesting']} ilginç endpoint", f"historical: {result['urls']} URLs, {result['params']} params, {result['interesting']} interesting endpoints"))
 
+    # Leftover files and hot parameters first: the order of the archive says nothing.
+    interesting_urls.sort(key=lambda u: (not _HOT_EXT.search(u), "?" not in u))
     if do_liveness and interesting_urls:
         from core.runner import skip_requested
 
         from modules.active.analyzer import _probe_sig, _is_live_ep
         import threading as _th
         import os as _os
-        targets = interesting_urls[:_MAX_LIVENESS]
+        targets = [u for u in interesting_urls if not destructive(u)]       # ?action=delete&id=5 may still work
+        if len(targets) < len(interesting_urls):
+            _info(t(f"historical: {len(interesting_urls) - len(targets)} URL silme/çıkış işlemi çağrıştırıyor → istek atılmadı (URL listesinde)",
+                    f"historical: {len(interesting_urls) - len(targets)} URLs look like delete/logout actions → not requested (see the URL list)"))
+        if len(targets) > _MAX_LIVENESS:
+            _info(t(f"historical: {len(targets)} URL'den ilk {_MAX_LIVENESS} tanesi kontrol edilecek",
+                    f"historical: only the first {_MAX_LIVENESS} of {len(targets)} URLs are checked"))
+        targets = targets[:_MAX_LIVENESS]
         _info(t(f"historical: {len(targets)} ilginç endpoint canlılık için kontrol ediliyor (soft-404 korumalı)...", f"historical: checking {len(targets)} interesting endpoints for liveness (soft-404 safe)..."))
 
         _baselines = {}
@@ -195,9 +205,11 @@ def mine_historical(domain, datastore, progress, scope_check=None,
             with _bl_lock:
                 if _key in _baselines:
                     return _baselines[_key]
-            bl = _probe_sig(f"{scheme}://{host}/zz9{_os.urandom(6).hex()}-notfound", timeout=8)
+            bl = None
+            for _wait in (8, 15, 15):           # without it no URL of this host can be judged
+                bl = bl or _probe_sig(f"{scheme}://{host}/zz9{_os.urandom(6).hex()}-notfound", timeout=_wait)
             with _bl_lock:
-                _baselines[_key] = bl
+                _baselines[_key] = bl = _baselines.get(_key) or bl
             return bl
 
         def _check(u):
@@ -205,8 +217,8 @@ def mine_historical(domain, datastore, progress, scope_check=None,
                 return None
             try:
                 _pr = safe_urlparse(u)
-                host = _pr.hostname or ""
-                if not host or "@" in _pr.netloc:
+                host = _pr.netloc           # with its port: another port is another server
+                if not _pr.hostname or "@" in host:
                     return None
                 bl = _get_baseline(host, _pr.scheme or "https")
                 if bl is None:

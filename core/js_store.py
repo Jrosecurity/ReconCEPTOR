@@ -40,6 +40,12 @@ _CHALLENGE_PAGE_RE = re.compile(
     r"_cf_chl_opt|cf-chl-widget|cf-challenge-running|challenge-error-text|"
     r"window\._cf_chl", re.I)
 
+# The beginning of a script or of JSON; a challenge is markup or a plain sentence.
+_JS_START_RE = re.compile(
+    r"^[\ufeff\s]*(?:(?://[^\n]*\n|/\*.*?\*/)\s*)*(?:[\"'`!(\[{;+~]|/[/*]|(?:var|let|const|function|import|export|class|async|if|try|"
+    r"for|while|window|self|this|globalThis|global|document|module|exports|define|require|webpack\w*|new|void|typeof|return|switch|throw|await)"
+    r"(?![\w-])|[\w$]+(?:\.[\w$]+|\[[^\]\n]{1,80}\])*\s*(?:=|\())", re.S)
+
 _JS_HASH_RE = re.compile(r"[.\-][0-9a-f]{8,}(?:\.[0-9a-f]{6,})?\.(?:[mc]?js)(?:$|[?#])", re.I)
 
 def _canon(u):
@@ -134,8 +140,8 @@ def _is_html_challenge(body):
     if _HTML_HEAD_RE.search(head):
         return True
 
-    if _CHALLENGE_PAGE_RE.search(head):
-        return True
+    if _CHALLENGE_PAGE_RE.search(head):         # "Just a moment..." may also be a text of the application
+        return not _JS_START_RE.match(head)
     return False
 
 _HAR_NONJS_MIME = re.compile(r"^(?:text/html|image/|font/|text/css|application/json\b|"
@@ -196,26 +202,55 @@ def _har_is_js(url, mime, body):
     if mime and _HAR_JS_MIME.search(mime):
         return True
     if mime and _HAR_NONJS_MIME.search(mime):
-        return False
+        # some servers send every file as text/html
+        return mime.startswith("text/html") and _looks_js_url(url) and bool(body) and not body.lstrip("\ufeff \t\r\n").startswith("<")
     return bool(_looks_js_url(url))
 
 def _iter_har_entries(har_path):
-    try:
-        import ijson
-        with open(har_path, "rb") as fh:
-            for ent in ijson.items(fh, "log.entries.item"):
-                yield ent
-        return
-    except ImportError:
-        pass
-    except Exception:
-        pass
-
+    """The requests of a HAR file, one after the other. Fiddler writes a BOM, some tools UTF-16, and an export that
+    was cut off still has all requests before the cut."""
     import json
-    with open(har_path, "r", encoding="utf-8", errors="replace") as fh:
-        data = json.load(fh)
-    for ent in (data.get("log", {}) or {}).get("entries", []) or []:
+    with open(har_path, "rb") as fh:
+        raw = fh.read()
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace")
+    del raw
+    m = re.search(r'"entries"\s*:\s*\[', text)
+    if not m:
+        raise ValueError("no \"entries\" list: not a HAR file")
+    decode, i, n = json.JSONDecoder(strict=False).raw_decode, m.end(), 0
+    skip = re.compile(r"[\s,]*")
+    while True:
+        i = skip.match(text, i).end()
+        if text[i:i + 1] != "{":            # "]" at the end, nothing if the file was cut off
+            return
+        try:
+            ent, i = decode(text, i)
+        except ValueError:
+            if not n:
+                raise
+            return
+        n += 1
         yield ent
+
+
+def har_pages(har_path, in_scope):
+    """[(JS file, origin of the page that loaded it)]: relative addresses in the file belong to that page."""
+    out = set()
+    for ent in _iter_har_entries(har_path):
+        try:
+            req = ent.get("request") or {}
+            url = (req.get("url") or "").split("#")[0]
+            body = (ent.get("response") or {}).get("content") or {}
+            if not _har_is_js(url, (body.get("mimeType") or "").lower(), body.get("text") or "") or not in_scope(urlsplit(url).hostname or ""):
+                continue
+            ref = next((h.get("value") or "" for h in req.get("headers") or [] if (h.get("name") or "").lower() == "referer"), "")
+            p, u = urlsplit(ref), urlsplit(url)
+            if p.scheme in ("http", "https") and p.netloc and p.netloc.lower() != u.netloc.lower():
+                out.add((url, f"{p.scheme}://{p.netloc.lower()}"))
+        except Exception:
+            continue
+    return sorted(out)
+
 
 class JsResponseStore:
 

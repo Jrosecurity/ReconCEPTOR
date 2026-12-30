@@ -5,8 +5,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 from core.normalizer import safe_urlparse, safe_host
 
+from core import cf_gate
 from core.http_client import get_text, get_response
 from core.i18n import t
+from core.version import VERSION
 from core.runner import skip_requested, reset_skip
 from modules.active.exposure import CHECKS as _EXPOSURE_CHECKS, _is_html
 
@@ -185,6 +187,7 @@ def _raw_fetch(scheme, host, port, raw_path, timeout=8, headers=None):
                 h = {"Accept": "*/*"}
                 if headers:
                     h.update(headers)
+                h = cf_gate.merge(h, host)
                 r = _sess.get(url, headers=h, timeout=timeout, allow_redirects=False,
                               verify=not is_insecure(), impersonate=_imp)
                 return (r.status_code, (r.text or "")[:8192])
@@ -204,10 +207,10 @@ def _raw_fetch(scheme, host, port, raw_path, timeout=8, headers=None):
             conn = _hcl.HTTPSConnection(host, port or 443, timeout=timeout, context=_mkctx())
         else:
             conn = _hcl.HTTPConnection(host, port or 80, timeout=timeout)
-        h = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.2", "Accept": "*/*"}
+        h = {"User-Agent": f"Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/{VERSION}", "Accept": "*/*"}
         if headers:
             h.update(headers)
-        conn.request("GET", raw_path, headers=h)
+        conn.request("GET", raw_path, headers=cf_gate.merge(h, host))
         resp = conn.getresponse()
         return (resp.status, resp.read(8192).decode("utf-8", "replace"))
     except Exception:
@@ -310,7 +313,7 @@ def _try_bypass(base_url, path, sig, timeout=8):
     import urllib.request as _ureq
     import urllib.error as _uerr
     from core.ssl_context import make_ssl_context as _make_ssl
-    _verb_ua = "Mozilla/5.0 (compatible; ReconCEPTOR/1.3.2)"
+    _verb_ua = f"Mozilla/5.0 (compatible; ReconCEPTOR/{VERSION})"
     _ctx = _make_ssl()
 
     class _NoRedir(_ureq.HTTPRedirectHandler):
@@ -403,9 +406,9 @@ def _collect_targets(datastore, domain, threads):
         if len(targets) >= _MAX_TARGETS:
             break
 
-    from core.normalizer import http_only_hosts
-    from core.url_constructor import options_only
-    _http_hosts = http_only_hosts(datastore.get_values("meta"))
+    from core.normalizer import plain_http_hosts
+    from core.url_constructor import hands_off, options_only
+    _http_hosts = plain_http_hosts(datastore)
     for v in datastore.get_values("meta"):
         if len(targets) >= _MAX_TARGETS:
             break
@@ -420,7 +423,7 @@ def _collect_targets(datastore, domain, threads):
         if status not in ("403", "401"):
             continue
 
-        if not host or not ep or not ep.startswith("/") or options_only(ep):
+        if not host or not ep or not ep.startswith("/") or options_only(ep) or hands_off(ep):
             continue
         url = f"{'http' if host in _http_hosts else 'https'}://{host}{ep}"
 

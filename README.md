@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
 
-<p align="center"><strong>v1.3.4</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.4.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -35,7 +35,7 @@ ReconCEPTOR traces the URLs a web application actually calls. It reads JavaScrip
 | **Active checks (content-verified)** | Subdomain takeover · sensitive-file exposure (`.git`/`.env`/dumps) · CORS reflection · GraphQL introspection — each confirmed by response **content**, not a status code |
 | **API spec & identity parse** | OpenAPI/Swagger specs are **parsed** (not just detected) into documented endpoints + params + auth schemes · OIDC/OAuth `.well-known` into issuer/scopes/`registration_endpoint` (DCR) — scope-filtered; disable with `--no-apispec` |
 | **Cloud & DNS intel** | S3/GCS/Azure/Firebase/Supabase bucket exposure · SPF/DMARC/CAA/MTA-STS/BIMI/DKIM/DNSSEC/NS posture |
-| **Origin discovery** | Real IP behind the CDN (ASN sweep, favicon pivot, cert/DNS-history, ready-made Shodan/Censys dorks) |
+| **Origin discovery** | Real server of every host behind a CDN (DNS history, certificates, SPF/MX, neighbours), proven by comparing pages; ready-made Shodan/Censys dorks |
 | **Subdomains** | Passive + active + a 194-prefix adaptive permutation engine (3-level hierarchical combos) |
 | **Attack-surface map** | URLs, ports, parameters, technologies, supply-chain & cache-deception leads |
 | **Monitoring / diff** | Auto-baseline: a re-scan surfaces only what's **new** since last time |
@@ -73,6 +73,7 @@ Python 3.10+ on Linux (Kali or Parrot). The default interface language is Englis
 ```bash
 git clone https://github.com/Jrosecurity/ReconCEPTOR.git
 cd ReconCEPTOR
+python3 -m venv .venv && source .venv/bin/activate      # Kali and Debian refuse a system-wide pip install
 pip install -r requirements.txt
 ```
 
@@ -164,10 +165,14 @@ python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachet
 | `--scope` | `apex` (main only) or patterns like `*.api.site.com` (comma-separated) |
 | `--mode fast\|deep` | Scan depth |
 | `--deep-js` / `--deep-js-verify` | Dynamic JS reconstruction / baseURL-aware live verification |
+| `--headless` | Open the pages in real Chrome and record the requests they send (needs Chrome/Chromium) |
 | `--js-only` / `--js-urls FILE` / `--js-har FILE` | Isolated JS workflows (crawl / URL list / browser HAR) |
-| `--origin` | Discover the real IP behind the CDN |
+| `--origin` | Discover the real servers behind the CDN: apex and subdomains (no key needed; keys in `origin_keys.conf` find more) |
+| `--origin-hosts N` | Number of hosts behind a CDN that `--origin` searches (default 30) |
+| `--check-hosts N` | Live hosts that get the exposure / CORS / GraphQL / API-spec checks (default 200, highest priority first; `0` = unlimited) |
 | `--cloud` `--discover` `--bypass` `--oob` `--cachetest` | Opt-in modules (buckets / content-discovery / 403-bypass / blind-SSRF / cache-deception) |
 | `--verify-secrets` | Validate found secrets against their real provider (opt-in) |
+| `--cf-browser` · `--cf-wait MIN` | Sites where Cloudflare asks to tick a box: a visible Chrome window opens, **you** tick it, the scan goes on with that cookie (`cf_clearance` only) and asks again when it ends. Waits 5 minutes at most by default (`0.5` = 30 s, `0` = no limit), then the scan goes on without |
 | `-H, --header` · `--cookie` · `--headers-file` | Authenticated scan — send a session header/cookie to reach login-gated surface. **Scope-gated:** sent only to the target apex + subdomains, never to 3rd-party hosts (no credential leak) |
 | `--random-agent` | Random realistic browser UA (helps with WAF/CDN) |
 | `--threads N` · `--js-verify-delay S` | Concurrency / politeness (raise delay on Cloudflare) |
@@ -246,3 +251,14 @@ Released under the [MIT License](LICENSE). © 2026 JRosecurity.
 ---
 
 <img src="assets/readme/jrosecurity.svg" alt="" width="24" height="24"> **JRosecurity** · ReconCEPTOR · [Back to overview](#readme-overview)
+
+## Tests
+
+```bash
+python3 -m pytest -q tests                  # unit tests
+python3 tests/lab/run_lab.py                # full scan of a fake target with known answers (own DNS and servers, no internet)
+python3 tests/lab/run_lab.py --hard         # webpack / Vite / obfuscated bundles with known endpoints
+python3 tests/lab/run_lab.py --multi        # one target with many hosts: which host does a path belong to?
+python3 tests/lab/run_lab.py --browser      # addresses that exist only while the page runs (needs katana and Chrome)
+python3 tests/lab/run_lab.py --hard --har offline   # the same sites, recorded with Chrome and read from the HAR file
+```

@@ -9,6 +9,7 @@ from core.i18n import t
 
 from core.http_client import get_response
 from core.normalizer import safe_urlparse, safe_host
+from core.url_constructor import destructive
 from core.runner import skip_requested, reset_skip
 
 _progress = None
@@ -22,14 +23,15 @@ _STATIC_EXT = ["css", "js", "png", "jpg", "gif", "svg", "ico", "woff", "woff2",
 
 _DELIMITERS = [";", "%3B", "%0A", "%00", "%23", "%09", "%20", "?", "#", "!", "%2F", "/"]
 
+# "RefreshHit from cloudfront" is a hit as well
 _HIT_PATTERNS = {
-    "x-cache": re.compile(r"\bhit\b", re.I),
-    "cf-cache-status": re.compile(r"\bhit\b", re.I),
-    "x-cache-status": re.compile(r"\bhit\b", re.I),
-    "x-drupal-cache": re.compile(r"\bhit\b", re.I),
-    "x-proxy-cache": re.compile(r"\bhit\b", re.I),
-    "cache": re.compile(r"\bhit\b", re.I),
-    "x-vercel-cache": re.compile(r"\bhit\b", re.I),
+    "x-cache": re.compile(r"hit\b", re.I),
+    "cf-cache-status": re.compile(r"hit\b", re.I),
+    "x-cache-status": re.compile(r"hit\b", re.I),
+    "x-drupal-cache": re.compile(r"hit\b", re.I),
+    "x-proxy-cache": re.compile(r"hit\b", re.I),
+    "cache": re.compile(r"hit\b", re.I),
+    "x-vercel-cache": re.compile(r"hit\b", re.I),
 }
 
 _CDN_HINT = re.compile(r"cloudflare|cf-ray|akamai|fastly|x-served-by|cloudfront|"
@@ -131,19 +133,22 @@ _WCD_BASELINE = {}
 _WCD_BL_LOCK = threading.Lock()
 
 def _wcd_baseline(url, timeout):
+    """Text of the answer to a made-up name, None: made-up names are refused, False: no answer, nothing can be judged"""
     p = safe_urlparse(url)
     host = p.netloc.lower()
     with _WCD_BL_LOCK:
         if host in _WCD_BASELINE:
             return _WCD_BASELINE[host]
-    body = None
-    try:
-        rnd = f"{p.scheme}://{p.netloc}/zz9{_rand(8)}-wcdbaseline"
-        r = get_response(rnd, timeout=timeout, retries=1, follow_redirects=False)
-        if r and not _looks_error(r["status"], r["body"]):
-            body = r["body"]
-    except Exception:
-        body = None
+    body = False
+    for wait in (timeout, 15, 15):
+        try:
+            rnd = f"{p.scheme}://{p.netloc}/zz9{_rand(8)}-wcdbaseline"
+            r = get_response(rnd, timeout=wait, retries=1, follow_redirects=False)
+        except Exception:
+            r = None
+        if r:
+            body = None if _looks_error(r["status"], r["body"]) else r["body"]
+            break
     with _WCD_BL_LOCK:
         _WCD_BASELINE[host] = body
     return body
@@ -164,7 +169,7 @@ def probe_wcd(url, timeout=8):
         return result
 
     _bl_body = _wcd_baseline(url, timeout)
-    if _bl_body is not None and _near_identical(base_body, _bl_body):
+    if _bl_body is False or _bl_body is not None and _near_identical(base_body, _bl_body):
         return result
 
     waf_hits = 0
@@ -290,7 +295,7 @@ def _select_urls(datastore, domain, scope_check, max_urls):
             continue
         if scope_check and not scope_check(host):
             continue
-        if _STATIC_URL_RE.search(u):
+        if _STATIC_URL_RE.search(u) or destructive(u):
             continue
 
         pathkey = f"{host}{p.path}"
@@ -355,5 +360,5 @@ def analyze_cache(domain, datastore, progress, scope_check=None,
     if out["waf_hits"]:
         _info(t(f"cache testi: ⚠ {out['waf_hits']} hedefte WAF probe'ları engelledi (manuel kontrol gerekebilir)", f"cache test: ⚠ WAF blocked probes on {out['waf_hits']} targets (manual check may be needed)"))
     if not out["wcd"] and not out["poisoning"]:
-        _info("cache testi: WCD/poisoning bulgusu yok")
+        _info(t("cache testi: WCD/poisoning bulgusu yok", "cache test: no WCD/poisoning finding"))
     return out

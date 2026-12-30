@@ -6,6 +6,8 @@ import gzip
 import zlib
 import socket
 import os
+import re
+import codecs
 import hashlib
 import shutil
 import json as _json
@@ -13,6 +15,8 @@ import urllib.request
 import urllib.error
 
 from core.ssl_context import make_ssl_context, is_insecure
+from core.version import VERSION
+from core import cf_gate
 
 try:
     import brotli as _brotli
@@ -142,7 +146,7 @@ def _get_session():
         return _session
 
 _DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.2",
+    "User-Agent": f"Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/{VERSION}",
     "Accept": "application/json, text/plain, */*",
 
     "Accept-Encoding": ("gzip, deflate, br" if _HAS_BROTLI else "gzip, deflate"),
@@ -162,7 +166,7 @@ def set_random_agent(enabled=True):
     if enabled:
         _DEFAULT_HEADERS["User-Agent"] = _r.choice(_UA_POOL)
     else:
-        _DEFAULT_HEADERS["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/1.3.2"
+        _DEFAULT_HEADERS["User-Agent"] = f"Mozilla/5.0 (X11; Linux x86_64) ReconCEPTOR/{VERSION}"
     return _DEFAULT_HEADERS["User-Agent"]
 
 def parse_header_line(s):
@@ -220,9 +224,8 @@ def _host_in_auth_scope(host):
     return h == _AUTH_APEX or h.endswith("." + _AUTH_APEX)
 
 def auth_headers_for(host):
-    if not auth_active() or not _host_in_auth_scope(host):
-        return {}
-    return dict(_AUTH_HEADERS)
+    own = dict(_AUTH_HEADERS) if auth_active() and _host_in_auth_scope(host) else {}
+    return cf_gate.merge(own, host)
 
 def get_authscan_header_pairs():
     if not auth_active():
@@ -246,7 +249,32 @@ def _cc_strip_headers(hdrs):
     return {k: v for k, v in hdrs.items()
             if k.lower() != "accept-encoding"
             and not (k.lower() == "accept" and v == _def_acc)
-            and not (k.lower() == "user-agent" and v != _expl_ua)}
+            and not (k.lower() == "user-agent" and v != _expl_ua and v not in cf_gate.agents())}
+
+_HARMLESS_HEADERS = frozenset({"user-agent", "accept", "accept-encoding", "accept-language", "connection", "range"})
+
+def _for_redirect(headers, old_url, new_url):
+    """Headers for the next hop. Login headers stay inside the scope; whatever a module added for the first host
+    (an API key, a test header) never goes to another one."""
+    a, b = _host_of(old_url), _host_of(new_url)
+    same_host = a == b
+    same_site = same_host or bool(a and b) and (a.endswith("." + b) or b.endswith("." + a))      # x.com <-> www.x.com
+    downgrade = old_url.lower().startswith("https:") and new_url.lower().startswith("http:")
+    if auth_active():
+        login_ok = _host_in_auth_scope(_host_of(new_url)) and not downgrade
+    else:
+        login_ok = same_host and not downgrade
+    login = _auth_header_names_lower()
+    return cf_gate.merge({k: v for k, v in headers.items()
+                          if (login_ok if k.lower() in login else same_site or k.lower() in _HARMLESS_HEADERS)}, b)
+
+def _charset(content_type):
+    """Charset the server names, else utf-8 (requests would take ISO-8859-1 for text/* and break every non-ASCII letter)."""
+    m = re.search(r"charset\s*=\s*[\"']?([\w.:\-]+)", content_type or "", re.I)
+    try:
+        return codecs.lookup(m.group(1)).name if m else "utf-8"
+    except LookupError:
+        return "utf-8"
 
 def _auth_header_names_lower():
     names = {"cookie", "authorization"}
@@ -274,46 +302,23 @@ def _cc_follow_safe(sess, url, headers, timeout, verify, max_hops=6):
         loc = r.headers.get("location") or r.headers.get("Location")
         if not loc:
             return r
-        cur_u = _urljoin(cur_u, loc)
-        if not _host_in_auth_scope(_host_of(cur_u)):
-            _strip = _auth_header_names_lower()
-            cur_h = {k: v for k, v in cur_h.items() if k.lower() not in _strip}
+        _next = _urljoin(cur_u, loc)
+        cur_u, cur_h = _next, _for_redirect(cur_h, cur_u, _next)
     return r
 
-def _urllib_follow_safe(url, headers, ctx, timeout, max_hops=6):
-    from urllib.parse import urljoin as _urljoin
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib takes all headers along to the next host, the login too."""
 
-    class _NoRedir(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, 307 if code == 308 else code, msg, headers, newurl)
+        if new is not None:
+            new.headers = _for_redirect(new.headers, req.full_url, new.full_url)
+        return new
 
-    opener = urllib.request.build_opener(_NoRedir, urllib.request.HTTPSHandler(context=ctx))
-    cur_u, cur_h = url, dict(headers)
-    for _hop in range(max_hops):
-        req = urllib.request.Request(cur_u, headers=cur_h)
-        try:
-            resp = opener.open(req, timeout=timeout)
-            rh = {k.lower(): v for k, v in resp.info().items()}
-            raw = resp.read(256 * 1024)
-            raw = _decode_urllib_body(raw, resp.info().get("Content-Encoding"))
-            return {"status": resp.status, "headers": rh, "body": raw.decode("utf-8", errors="replace")}
-        except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308):
-                loc = e.headers.get("Location") if e.headers else None
-                if not loc:
-                    rh = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-                    try:
-                        body = e.read(256 * 1024).decode("utf-8", errors="replace")
-                    except Exception:
-                        body = ""
-                    return {"status": e.code, "headers": rh, "body": body}
-                cur_u = _urljoin(cur_u, loc)
-                if not _host_in_auth_scope(_host_of(cur_u)):
-                    _strip = _auth_header_names_lower()
-                    cur_h = {k: v for k, v in cur_h.items() if k.lower() not in _strip}
-                continue
-            raise
-    return None
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302      # Python 3.10 does not know 308
+
+def _urlopen(req, timeout, ctx):
+    return urllib.request.build_opener(_SafeRedirect, urllib.request.HTTPSHandler(context=ctx)).open(req, timeout=timeout)
 
 if _HAS_REQUESTS:
     class _AuthSafeSession(requests.Session):
@@ -335,11 +340,12 @@ if _HAS_REQUESTS:
         def rebuild_auth(self, prepared_request, response):
             super().rebuild_auth(prepared_request, response)
             try:
-                if self.should_strip_auth(response.request.url, prepared_request.url):
-                    strip = _auth_header_names_lower()
-                    for name in list(prepared_request.headers.keys()):
-                        if name.lower() in strip:
-                            del prepared_request.headers[name]
+                keep = _for_redirect(dict(prepared_request.headers), response.request.url, prepared_request.url)
+                for name in list(prepared_request.headers.keys()):
+                    if name not in keep:
+                        del prepared_request.headers[name]
+                if cf_gate.on():
+                    prepared_request.headers.update(keep)
             except Exception:
                 pass
 else:
@@ -458,8 +464,9 @@ def _js_cache_write(p, text):
             pass
 
 def get_text(url, timeout=None, retries=None, headers=None, expect_json=False,
-             max_bytes=None, use_cache=False, error_page=False) -> str | None:
-    """`error_page`: also return the body of a 401/403/404 answer (last_fetch_status() tells which)."""
+             max_bytes=None, use_cache=False, error_page=False, auth=True) -> str | None:
+    """`error_page`: also return the body of a 401/403/404 answer (last_fetch_status() tells which).
+    `auth=False`: without the login headers of the user."""
     _LAST_STATUS.code = None
     _LAST_STATUS.url = None
     _LAST_STATUS.link = None
@@ -478,21 +485,25 @@ def get_text(url, timeout=None, retries=None, headers=None, expect_json=False,
     retries = _DEFAULT_RETRIES if retries is None else max(1, int(retries))
 
     cap = max_bytes if (max_bytes is not None and max_bytes > 0) else _DEFAULT_MAX_BYTES
-    hdrs = dict(_DEFAULT_HEADERS)
     host = _host_of(url)
-    _apply_auth(hdrs, host)
-    if headers:
-        hdrs.update(headers)
-
-    deadline = time.time() + (timeout * retries) + 6
-
     if impersonation_active() and not _host_overridden(host):
         fn = _get_curlcffi
     elif _HAS_REQUESTS:
         fn = _get_requests
     else:
         fn = _get_urllib
-    _res = fn(url, host, timeout, retries, hdrs, expect_json, deadline, cap, _ERROR_PAGES if error_page else ())
+    while True:
+        hdrs, since = dict(_DEFAULT_HEADERS), cf_gate.mark()
+        if auth:
+            _apply_auth(hdrs, host)
+        if headers:
+            hdrs.update(headers)
+        hdrs = cf_gate.merge(hdrs, host)
+        _LAST_STATUS.challenge = False
+        deadline = time.time() + (timeout * retries) + 6
+        _res = fn(url, host, timeout, retries, hdrs, expect_json, deadline, cap, _ERROR_PAGES if error_page else ())
+        if not (_LAST_STATUS.challenge and cf_gate.passed(_LAST_STATUS.url or url, since)):
+            break
     if _cpath and _res and _LAST_STATUS.code not in _ERROR_PAGES:
         _js_cache_write(_cpath, _res)
     return _res
@@ -524,6 +535,7 @@ def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
             _LAST_STATUS.code = code
             _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
             _LAST_STATUS.link = resp.headers.get("Link")
+            _LAST_STATUS.challenge = cf_gate.on() and cf_gate.is_challenge(code, resp.headers)
             if code in (400, 401, 403, 404, 410) and code not in keep:
                 return None
             if code == 429 or code >= 500:
@@ -534,9 +546,11 @@ def _get_requests(url, host, timeout, retries, hdrs, expect_json, deadline,
             try:
 
                 raw = resp.raw.read(cap, decode_content=True)
-                text = raw.decode(resp.encoding or "utf-8", errors="replace")
-            except Exception:
-                return None
+                text = raw.decode(_charset(resp.headers.get("Content-Type")), errors="replace")
+                if len(raw) < cap and getattr(resp.raw, "length_remaining", 0):         # urllib3 1.x does not raise
+                    text = None
+            except Exception:           # the connection broke while reading: ask again
+                text = None
             if _complete(text, expect_json):
                 return text
         finally:
@@ -553,33 +567,10 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
 
     def _cc_fetch(u, h):
 
-        if not auth_active():
+        if not auth_active() and all(k.lower() in _HARMLESS_HEADERS for k in h):
             return sess.get(u, headers=h, timeout=timeout, verify=verify,
                             allow_redirects=True, stream=True, impersonate=_IMPERSONATE)
-
-        from urllib.parse import urljoin as _urljoin
-        cur_u, cur_h = u, h
-        r = None
-        for _hop in range(6):
-
-            prev = r
-            r = sess.get(cur_u, headers=cur_h, timeout=timeout, verify=verify,
-                         allow_redirects=False, stream=True, impersonate=_IMPERSONATE)
-            if prev is not None:
-                try:
-                    prev.close()
-                except Exception:
-                    pass
-            if r.status_code not in (301, 302, 303, 307, 308):
-                return r
-            loc = r.headers.get("location") or r.headers.get("Location")
-            if not loc:
-                return r
-            cur_u = _urljoin(cur_u, loc)
-            if not _host_in_auth_scope(_host_of(cur_u)):
-                _strip = _auth_header_names_lower()
-                cur_h = {k: v for k, v in cur_h.items() if k.lower() not in _strip}
-        return r
+        return _cc_follow_safe(sess, u, h, timeout, verify)
 
     for attempt in range(retries):
         if time.time() >= deadline:
@@ -595,6 +586,7 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
             _LAST_STATUS.code = code
             _LAST_STATUS.url = str(getattr(resp, "url", "") or "") or None
             _LAST_STATUS.link = resp.headers.get("Link")
+            _LAST_STATUS.challenge = cf_gate.on() and cf_gate.is_challenge(code, resp.headers)
             if code in (400, 401, 403, 404, 410) and code not in keep:
                 return None
             if code == 429 or code >= 500:
@@ -604,7 +596,7 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
                 return None
             try:
                 chunks, total = [], 0
-                for ch in resp.iter_content(chunk_size=65536):
+                for ch in resp.iter_content():
                     if not ch:
                         continue
                     chunks.append(ch)
@@ -612,10 +604,9 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
                     if total >= cap:
                         break
                 raw = b"".join(chunks)[:cap]
-                enc = getattr(resp, "encoding", None) or "utf-8"
-                text = raw.decode(enc, errors="replace")
-            except Exception:
-                return None
+                text = raw.decode(_charset(resp.headers.get("Content-Type")), errors="replace")
+            except Exception:           # the connection broke while reading: ask again
+                text = None
             if _complete(text, expect_json):
                 return text
         finally:
@@ -628,26 +619,34 @@ def _get_curlcffi(url, host, timeout, retries, hdrs, expect_json, deadline,
 
 def _get_urllib(url, host, timeout, retries, hdrs, expect_json, deadline,
                 cap=_DEFAULT_MAX_BYTES, keep=()):
-    ctx = make_ssl_context()
+    ctx, part = make_ssl_context(), ""
     for attempt in range(retries):
         if time.time() >= deadline:
-            return None
+            break
         _throttle(host)
         try:
             req = urllib.request.Request(url, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with _urlopen(req, timeout, ctx) as resp:
+                _LAST_STATUS.code, _LAST_STATUS.url = resp.status, resp.url
+                _LAST_STATUS.link = resp.info().get("Link")
                 raw = resp.read(cap)
-
+                size = resp.info().get("Content-Length") or ""
+                short = size.isdigit() and len(raw) < min(cap, int(size))       # urllib says nothing when the connection breaks
                 raw = _decode_urllib_body(raw, resp.info().get("Content-Encoding"))
-                text = raw.decode("utf-8", errors="replace")
-            if _complete(text, expect_json):
+                text = raw.decode(_charset(resp.info().get("Content-Type")), errors="replace")
+            if short:
+                part = part if resp.info().get("Content-Encoding") else max(part, text, key=len)
+            elif _complete(text, expect_json):
                 return text
             time.sleep(min(_backoff(attempt), max(0, deadline - time.time())))
         except urllib.error.HTTPError as e:
+            _LAST_STATUS.code, _LAST_STATUS.url = e.code, e.url
+            _LAST_STATUS.link = e.headers.get("Link") if e.headers else None
+            _LAST_STATUS.challenge = cf_gate.on() and cf_gate.is_challenge(e.code, e.headers or {})
             if e.code in keep:
-                _LAST_STATUS.code, _LAST_STATUS.url = e.code, e.url
                 try:
-                    return _decode_urllib_body(e.read(cap), e.headers.get("Content-Encoding")).decode("utf-8", errors="replace") or None
+                    return _decode_urllib_body(e.read(cap), e.headers.get("Content-Encoding")).decode(
+                        _charset(e.headers.get("Content-Type")), errors="replace") or None
                 except Exception:
                     return None
             if e.code in (400, 401, 403, 404, 410):
@@ -657,16 +656,26 @@ def _get_urllib(url, host, timeout, retries, hdrs, expect_json, deadline,
             time.sleep(min(_backoff(attempt), max(0, deadline - time.time())))
         except Exception:
             time.sleep(min(_backoff(attempt), max(0, deadline - time.time())))
-    return None
+    return part if part and not expect_json else None
 
-def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False):
+def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False, auth=True):
+    while True:
+        since = cf_gate.mark()
+        r = get_response_once(url, timeout, retries, headers, follow_redirects, auth)
+        if not (cf_gate.on() and r and cf_gate.is_challenge(r["status"], r["headers"], r["body"]) and cf_gate.passed(url, since)):
+            return r
+
+def get_response_once(url, timeout=8, retries=1, headers=None, follow_redirects=False, auth=True):
+    """get_response() that takes a challenge of Cloudflare for an answer."""
     if _CACHE_ONLY[0]:
         return None
     hdrs = dict(_DEFAULT_HEADERS)
     host = _host_of(url)
-    _apply_auth(hdrs, host)
+    if auth:
+        _apply_auth(hdrs, host)
     if headers:
         hdrs.update(headers)
+    hdrs = cf_gate.merge(hdrs, host)
     deadline = time.time() + (timeout * retries) + 6
     for attempt in range(retries):
         if time.time() >= deadline:
@@ -676,7 +685,7 @@ def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False
             if impersonation_active() and not _host_overridden(host):
 
                 _cc_h = _cc_strip_headers(hdrs)
-                if follow_redirects and auth_active():
+                if follow_redirects and (auth_active() or not all(k.lower() in _HARMLESS_HEADERS for k in _cc_h)):
 
                     resp = _cc_follow_safe(_get_cc_session(), url, _cc_h, timeout, not is_insecure())
                 else:
@@ -688,14 +697,13 @@ def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False
                     rh = {k.lower(): v for k, v in resp.headers.items()}
                     try:
                         chunks, total = [], 0
-                        for ch in resp.iter_content(chunk_size=65536):
+                        for ch in resp.iter_content():
                             if not ch:
                                 continue
                             chunks.append(ch); total += len(ch)
                             if total >= 256 * 1024:
                                 break
-                        body = b"".join(chunks)[:256 * 1024].decode(
-                            getattr(resp, "encoding", None) or "utf-8", errors="replace")
+                        body = b"".join(chunks)[:256 * 1024].decode(_charset(rh.get("content-type")), errors="replace")
                     except Exception:
                         body = ""
                 finally:
@@ -713,7 +721,7 @@ def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False
                     rh = {k.lower(): v for k, v in resp.headers.items()}
                     try:
                         raw = resp.raw.read(256 * 1024, decode_content=True)
-                        body = raw.decode(resp.encoding or "utf-8", errors="replace")
+                        body = raw.decode(_charset(rh.get("content-type")), errors="replace")
                     except Exception:
                         body = ""
                 finally:
@@ -743,10 +751,7 @@ def get_response(url, timeout=8, retries=1, headers=None, follow_redirects=False
                     raw = _decode_urllib_body(raw, resp.info().get("Content-Encoding"))
                     return {"status": resp.status, "headers": rh, "body": raw.decode("utf-8", errors="replace")}
                 else:
-                    if auth_active():
-
-                        return _urllib_follow_safe(url, hdrs, ctx, timeout)
-                    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                    with _urlopen(req, timeout, ctx) as resp:
                         rh = {k.lower(): v for k, v in resp.info().items()}
                         raw = resp.read(256 * 1024)
                         raw = _decode_urllib_body(raw, resp.info().get("Content-Encoding"))
@@ -809,9 +814,14 @@ def get_status(url, timeout=8, retries=1):
         _throttle(host)
         try:
             req = urllib.request.Request(url, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with _urlopen(req, timeout, ctx) as resp:
+                _LAST_STATUS.code = resp.status
                 return resp.status
         except urllib.error.HTTPError as e:
+            _LAST_STATUS.code = e.code
+            if e.code == 429 or e.code >= 500:
+                time.sleep(min(_backoff(attempt) + 1.0, max(0, deadline - time.time())))
+                continue
             return e.code
         except (urllib.error.URLError, TimeoutError, OSError):
             time.sleep(min(_backoff(attempt), max(0, deadline - time.time())))

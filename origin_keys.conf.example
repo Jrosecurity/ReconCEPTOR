@@ -1,7 +1,7 @@
 # ============================================================
 #  ReconCEPTOR — Origin IP Discovery API keys
 #  Copy this file to 'origin_keys.conf' and paste your keys.
-#  A source without a key is skipped silently (no crash).
+#  A source without a key is skipped. Most useful: SecurityTrails (DNS history), Shodan or FOFA (certificates).
 #
 #  NOTE: if you already put SHODAN / SECURITYTRAILS / CHAOS keys in the
 #  main ReconCEPTOR config.yaml, origin reuses those automatically —
@@ -13,13 +13,17 @@
 
 # --- Internet scanners (find origin via cert / favicon / hostname) ---
 SHODAN_API_KEY=""
+# Censys Platform: personal access token (organization id only for paid accounts)
+CENSYS_PLATFORM_TOKEN=""
+CENSYS_ORG_ID=""
+# Censys Search (old API, announced to end in 2026)
 CENSYS_API_ID=""
 CENSYS_API_SECRET=""
 ZOOMEYE_API_KEY=""
 NETLAS_API_KEY=""
 LEAKIX_API_KEY=""
 
-# --- FOFA (email + key; either FOFA_KEY or FOFA_API_KEY name works) ---
+# --- FOFA (the key is enough; either FOFA_KEY or FOFA_API_KEY name works) ---
 FOFA_EMAIL=""
 FOFA_API_KEY=""
 
@@ -27,4 +31,4 @@ FOFA_API_KEY=""
 SECURITYTRAILS_API_KEY=""
 VIRUSTOTAL_API_KEY=""
 WHOISXML_API_KEY=""
-BINARYEDGE_API_KEY=""
+OTX_API_KEY=""

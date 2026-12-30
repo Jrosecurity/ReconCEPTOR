@@ -332,6 +332,7 @@ def fill_placeholders(ep):
     m = re.match(r"(https?://[^/?#]*)(.*)$", ep, re.I | re.S)
     if m:
         head, path = m.groups()
+    path = re.sub(r"(?<=/)(:[A-Za-z_]\w*)\?(?=/)", r"\1", path)       # /users/:id?/posts: "?" means optional here
     path, _, query = path.partition("?")
     path = _NAMED_PART.sub("{}", path)
     parts = [x for x in path.split("/") if x]
@@ -353,6 +354,46 @@ def changes_state(ep):
     """True if a word of the path says that the endpoint changes something: /session/logout, /users/7/delete."""
     path = re.sub(r"^https?://[^/]*", "", ep)
     return any(w.lower() in _CHANGES_STATE for w in _WORD.findall(path))
+
+
+_ENDS_SESSION = re.compile(r"(?i)(?:log|sign)[-_]?(?:out|off)(?![a-z])")
+_DESTROYS = frozenset("""delete remove destroy erase purge wipe clear drop cancel deactivate disable suspend revoke terminate reset
+    shutdown restart refund charge withdraw transfer unsubscribe""".split())
+_ACTION_KEY = re.compile(r"(?i)^(?:do|act|action|op|operation|cmd|command|task|method|func|function|event|mode|submit|btn|button)$")
+
+
+def destructive(url):
+    """True if a GET could end the login or delete something: /auth/logout, /users/7/delete, ?action=delete&id=5.
+    Only the name of the endpoint counts, so /cancel/policy and /deleted-items are ordinary pages."""
+    path, _, query = re.sub(r"^\w+://[^/?#]*", "", url or "").partition("#")[0].partition("?")
+    names = [x for x in path.split("/") if x and not re.fullmatch(r"\{\}|[\d-]+|[0-9a-fA-F-]{16,}", x)]
+    last = re.sub(r"\.\w{2,5}$", "", names[-1]) if names else ""
+    words = {w.lower() for w in _WORD.findall(last)}
+    if _ENDS_SESSION.search(last) or words & _DESTROYS and not {"reset", "password"} <= words:      # that one is a form
+        return True
+    for pair in re.split(r"[&;]", query):
+        k, eq, v = pair.partition("=")
+        if _ENDS_SESSION.fullmatch(k) or k.lower() in _DESTROYS and v.lower() not in ("0", "false", "no"):
+            return True
+        if _ACTION_KEY.match(k) and (_ENDS_SESSION.search(v) or any(w.lower() in _DESTROYS for w in _WORD.findall(v))):
+            return True
+    return False
+
+
+def crawler_stop():
+    """destructive() for the addresses of a crawler, as a regular expression that Go understands too.
+    No comma in it: katana would split the option there, and then it crawls nothing."""
+    words = "|".join(sorted(_DESTROYS - {"reset"}))
+    session = r"(?:log|sign)[-_]?(?:out|off)"
+    return (rf"(?i)[/=_.?&-]{session}(?:[^a-z]|$)|/(?:[a-z0-9]+[-_])*(?:{words})(?:[-_][a-z0-9_-]*)?(?:\.[a-z]+)?/?(?:[?#]|$)"
+            rf"|[?&](?:{words})(?:=|&|$)|[?&](?:do|act|action|op|operation|cmd|command|task|method|mode|event)=(?:{words})")
+
+
+def hands_off(url):
+    """With the login of the user such an address is never requested: it would end the session (everything after it
+    looks like 401) or delete their data. Without a login the server refuses it anyway."""
+    from core.http_client import auth_active
+    return auth_active() and destructive(url)
 
 
 def options_only(ep):

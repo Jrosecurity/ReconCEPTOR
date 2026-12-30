@@ -5,10 +5,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse as _urlparse
 from core.http_client import get_text
 from core.js_eval import JsEval
-from core.js_parse import plain_escapes
+from core.js_readable import readable
 from core.url_constructor import classify_base_role
 from modules.active.spa_routes import extract_spa_routes as _extract_spa_routes
 from core.i18n import t
+from core.logger import log_exception
 from core.runner import skip_requested, reset_skip
 
 _REL_BASE_VALUE = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{1,40}(?:/[A-Za-z0-9_\-]{1,40})*/$")
@@ -757,7 +758,7 @@ def _collect_base_urls(blob):
     _api = []
     _other = []
     seen = set()
-    blob = plain_escapes(blob).replace("\\/", "/")      # PHP writes "https:\\/\\/api.example.com"
+    blob = readable(blob).replace("\\/", "/")      # PHP writes "https:\\/\\/api.example.com"
     for m in _BASE_URL_DEF.finditer(blob):
         key = m.group(1)
         b = m.group(3)
@@ -783,11 +784,25 @@ def _sanitize_meta_field(text, max_len):
 
     return text.replace("|", "%7C").replace("\n", "").replace("\r", "").replace("\x00", "")[:max_len]
 
+_URL_MAX = 2000        # a cut address is a wrong address, and a cut file name no longer leads to its page
+
+def _rest_of_call(blob, at, most=230):
+    """What follows in the same call: fetch("/a"), x({method: "POST"}) says nothing about "/a"."""
+    depth = 0
+    for i, c in enumerate(blob[at:at + most]):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth < 0:
+                return blob[at:at + i]
+    return blob[at:at + most]
+
 def _extract_candidates_from_blob(blob, src_js):
     if not blob or len(blob) < 20:
         return []
 
-    blob = plain_escapes(blob)
+    blob = readable(blob)
     seen_keys = set()
     candidates = []
 
@@ -920,7 +935,7 @@ def _extract_candidates_from_blob(blob, src_js):
             _mt = re.search(r"(?i)open\s*\(\s*['\"](post|put|patch|delete)\b", _head) or (
                 regex in (_HTTP_CALL_LITERAL, _AXIOS_CONFIG) and re.match(
                     r"(?i)(?:(?!fetch\s*\()[^;]){0,200}?\bmethod['\"]?\s*:\s*['\"](post|put|patch|delete)\b",
-                    blob[m.end():m.end() + 230])) or ("sendBeacon" in _head and re.match("(POST)", "POST"))
+                    _rest_of_call(blob, m.end()))) or ("sendBeacon" in _head and re.match("(POST)", "POST"))
             if _mt:
                 _method_hint += " method=" + _mt.group(1).upper()
             hint = _clean_hint(f"{_method_hint}: {url}")
@@ -1330,7 +1345,7 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
         cands = _extract_candidates_from_blob(blob, js_url)
         bases = _collect_base_urls(blob)
         try:
-            routes = _extract_spa_routes(blob, js_url)
+            routes = _extract_spa_routes(readable(blob), js_url)
         except Exception:
             routes = []
         with lock:
@@ -1345,7 +1360,11 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
     workers = max(2, min(threads, len(js_urls)))
     reset_skip()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(as_completed([pool.submit(_process, u) for u in js_urls]))
+        for _f in as_completed([pool.submit(_process, u) for u in js_urls]):
+            try:
+                _f.result()
+            except Exception:
+                log_exception("deep_js: a file could not be analysed")
 
     seen = {}
     deduped = []
@@ -1362,7 +1381,7 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
     deduped.sort(key=lambda x: (_conf_rank.get(x[0], 3), x[1], x[3]))
 
     def _cand_is_ext(_uop):
-        _c = ("https:" + _uop) if _uop.startswith("//") else _uop
+        _c = ("https:" + _uop) if _uop.startswith("//") else re.sub(r"^ws(s?)://", r"http\1://", _uop)
         if _c.startswith(("http://", "https://")):
             try:
                 _h = (_urlparse(_c).hostname or "").lower().rstrip(".")
@@ -1375,6 +1394,8 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
         _in_cands = [c for c in deduped if not _cand_is_ext(c[3])]
         _ext_cands = [c for c in deduped if _cand_is_ext(c[3])]
         if len(_in_cands) > verify_max:
+            progress.warn(t(f"Deep JS: {len(_in_cands)} adaydan {verify_max} tanesi tutuldu (--deep-js-max; 0 = hepsi)",
+                            f"Deep JS: kept {verify_max} of {len(_in_cands)} candidates (--deep-js-max; 0 = all)"))
             _in_cands = _in_cands[:verify_max]
         deduped = _in_cands + _ext_cands
 
@@ -1382,25 +1403,16 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
     _ext_cand = 0
     for conf, pat, src, url_or_path, hint in deduped:
 
-        _uop_check = ("https:" + url_or_path) if url_or_path.startswith("//") else url_or_path
-        if _uop_check.startswith(("http://", "https://")):
+        if _cand_is_ext(url_or_path):
             try:
-                _ch = (_urlparse(_uop_check).hostname or "").lower().rstrip(".")
-                _cand_scope = datastore._host_in_scope(_ch) if _ch else False
+                if datastore.add("meta", "js_external=1|" + _sanitize_meta_field(src, _URL_MAX)
+                                 + "|" + _sanitize_meta_field(url_or_path, _URL_MAX), pname) is True:
+                    _ext_cand += 1
             except Exception:
-                _cand_scope = False
-
-            if not _cand_scope:
-
-                try:
-                    if datastore.add("meta", "js_external=1|" + _sanitize_meta_field(src, 200)
-                                     + "|" + _sanitize_meta_field(url_or_path, 250), pname) is True:
-                        _ext_cand += 1
-                except Exception:
-                    pass
-                continue
-        safe_src = _sanitize_meta_field(src, 200)
-        safe_url = _sanitize_meta_field(url_or_path, 250)
+                pass
+            continue
+        safe_src = _sanitize_meta_field(src, _URL_MAX)
+        safe_url = _sanitize_meta_field(url_or_path, _URL_MAX)
         safe_hint = _sanitize_meta_field(hint, 100)
         meta_val = "js_candidate=" + conf + "|" + pat + "|" + safe_src + "|" + safe_url + "|" + safe_hint
         try:
@@ -1411,8 +1423,8 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
 
     _ext_bases = 0
     for (base, _), src in sorted(api_bases.items()):
-        safe_b = _sanitize_meta_field(base, 120)
-        safe_s = _sanitize_meta_field(src, 200)
+        safe_b = _sanitize_meta_field(base, _URL_MAX)
+        safe_s = _sanitize_meta_field(src, _URL_MAX)
 
         if base.startswith(("http://", "https://")):
             try:
@@ -1434,15 +1446,16 @@ def analyze_deep_js(datastore, progress, threads=10, verify_max=None, js_store=N
         except Exception:
             pass
 
-    _route_seen = set()
+    _route_seen = {}
     _route_n = 0
-    for _rp, _src, _fw in found_routes:
-        if _rp in _route_seen:
+    for _rp, _src, _fw in found_routes:         # the same route on two sites is two pages (5 hosts at most)
+        _on, _h = _route_seen.setdefault(_rp, set()), _host_of_url(_src)
+        if _h in _on or len(_on) >= 5:
             continue
-        _route_seen.add(_rp)
+        _on.add(_h)
         try:
             if datastore.add("meta", "js_route=" + _sanitize_meta_field(_rp, 120) + "|"
-                             + _sanitize_meta_field(_src, 200) + "|"
+                             + _sanitize_meta_field(_src, _URL_MAX) + "|"
                              + _sanitize_meta_field(_fw, 30), pname) is True:
                 _route_n += 1
         except Exception:

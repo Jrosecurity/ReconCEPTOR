@@ -13,6 +13,16 @@ except ImportError:
 _TIMEOUT = 8
 _UA = {"User-Agent": "ReconCEPTOR-verify/1.0"}
 
+_SCOPE_RE = re.compile(r"missing[ _]scopes?|insufficient[ _](?:permission|scope)|does not have (?:permission|access)|MISSING_SCOPES", re.I)
+
+def _refused(r, name):
+    """The answer to a key that was not accepted. 401: the key is wrong. 403: the server may know it, but not allow this request."""
+    if r.status_code == 401:
+        return "invalid", t(f"geçersiz ({name})", f"invalid ({name})")
+    if r.status_code == 403 and _SCOPE_RE.search((r.text or "")[:2000]):
+        return "valid", t(f"{name} — key CANLI, ama bu istek için yetkisi yok (kısıtlı)", f"{name} — key LIVE, but without permission for this request (restricted)")
+    return "unknown", f"HTTP {r.status_code}"
+
 def _v_google(key):
 
     r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
@@ -43,7 +53,7 @@ def _v_anthropic(key):
             n = "?"
         return "valid", t(f"Anthropic API — {n} model erişilebilir", f"Anthropic API — {n} models accessible")
     if r.status_code in (401, 403):
-        return "invalid", t("geçersiz (Anthropic)", "invalid (Anthropic)")
+        return _refused(r, "Anthropic")
     if r.status_code == 429:
         return "valid", t("Anthropic — rate/quota (key CANLI, doğrulandı)", "Anthropic — rate/quota (key LIVE, verified)")
     return "unknown", f"HTTP {r.status_code}"
@@ -55,14 +65,14 @@ def _v_github(key):
         j = r.json()
         scopes = r.headers.get("x-oauth-scopes", "")
         return "valid", t(f"GitHub — kullanıcı={j.get('login')} scope=[{scopes}]", f"GitHub — user={j.get('login')} scope=[{scopes}]")
-    return ("invalid", t("geçersiz token (GitHub)", "invalid token (GitHub)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "GitHub")
 
 def _v_gitlab(key):
     r = requests.get("https://gitlab.com/api/v4/user",
                      headers={"PRIVATE-TOKEN": key, **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", t(f"GitLab — kullanıcı={r.json().get('username')}", f"GitLab — user={r.json().get('username')}")
-    return ("invalid", t("geçersiz (GitLab)", "invalid (GitLab)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "GitLab")
 
 def _v_cloudflare(key):
 
@@ -71,7 +81,10 @@ def _v_cloudflare(key):
     if r.status_code == 200 and r.json().get("success"):
         st = r.json().get("result", {}).get("status", "active")
         return "valid", t(f"Cloudflare token — durum={st}", f"Cloudflare token — status={st}")
-    return ("invalid", t("geçersiz/iptal (Cloudflare)", "invalid/revoked (Cloudflare)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    if r.status_code == 401:            # tokens that belong to an account, not to a user, are refused here as well
+        return "unknown", t("Cloudflare kullanıcı token'ı değil/iptal (hesap token'ı ya da Global API Key olabilir)",
+                            "not a valid Cloudflare user token (may be an account token or a Global API Key)")
+    return _refused(r, "Cloudflare")
 
 def _v_slack(key):
     r = requests.post("https://slack.com/api/auth.test",
@@ -100,16 +113,19 @@ def _v_sendgrid(key):
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", f"SendGrid — {len(r.json().get('scopes', []))} scope"
-    return ("invalid", t("geçersiz (SendGrid)", "invalid (SendGrid)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "SendGrid")
 
 def _v_openai(key):
+    if "T3BlbkFJ" not in key:           # every key of OpenAI holds this text; others also start with sk-
+        return "unknown", t("sk- ile başlıyor ama OpenAI key'i değil (OpenRouter, DeepSeek vb. olabilir) — gönderilmedi",
+                            "starts with sk- but is no OpenAI key (may be OpenRouter, DeepSeek, ...) — not sent")
     r = requests.get("https://api.openai.com/v1/models",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", t("OpenAI — geçerli (model listesi erişilebilir)", "OpenAI — valid (model list accessible)")
     if r.status_code == 429:
         return "valid", t("OpenAI — quota/rate-limit (key CANLI, doğrulandı)", "OpenAI — quota/rate-limit (key LIVE, verified)")
-    return ("invalid", t("geçersiz (OpenAI)", "invalid (OpenAI)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "OpenAI")
 
 def _v_telegram(key):
     if not re.fullmatch(r"\d{8,10}:[0-9A-Za-z_\-]{35}", key or ""):
@@ -126,14 +142,14 @@ def _v_digitalocean(key):
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", f"DigitalOcean — email={r.json().get('account', {}).get('email', '?')}"
-    return ("invalid", t("geçersiz (DigitalOcean)", "invalid (DigitalOcean)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "DigitalOcean")
 
 def _v_npm(key):
     r = requests.get("https://registry.npmjs.org/-/npm/v1/user",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", t(f"npm — kullanıcı={r.json().get('name')}", f"npm — user={r.json().get('name')}")
-    return ("invalid", t("geçersiz (npm)", "invalid (npm)")) if r.status_code == 401 else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "npm")
 
 def _v_mapbox(key):
 
@@ -151,21 +167,22 @@ def _v_postman(key):
         except Exception:
             u = "?"
         return "valid", t(f"Postman — kullanıcı={u}", f"Postman — user={u}")
-    return ("invalid", t("geçersiz (Postman)", "invalid (Postman)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "Postman")
 
 def _v_newrelic(key):
-
-    r = requests.post("https://api.newrelic.com/graphql",
-                      json={"query": "{actor{user{email}}}"},
-                      headers={"API-Key": key, "Content-Type": "application/json", **_UA}, timeout=_TIMEOUT)
-    try:
-        j = r.json() if r.status_code == 200 else {}
-    except Exception:
-        j = {}
-    if r.status_code == 200 and "errors" not in j:
-        email = (((j.get("data") or {}).get("actor") or {}).get("user") or {}).get("email", "?")
-        return "valid", f"New Relic — {email} (US region)"
-    return ("invalid", t("geçersiz veya EU-region (api.eu.newrelic.com)", "invalid or EU-region (api.eu.newrelic.com)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    last = None
+    for region, host in (("US", "api.newrelic.com"), ("EU", "api.eu.newrelic.com")):
+        r = requests.post(f"https://{host}/graphql", json={"query": "{actor{user{email}}}"},
+                          headers={"API-Key": key, "Content-Type": "application/json", **_UA}, timeout=_TIMEOUT)
+        try:
+            j = r.json() if r.status_code == 200 else {"errors": 1}
+        except Exception:
+            j = {"errors": 1}
+        if "errors" not in j:
+            email = (((j.get("data") or {}).get("actor") or {}).get("user") or {}).get("email", "?")
+            return "valid", f"New Relic — {email} ({region} region)"
+        last = r
+    return _refused(last, "New Relic")
 
 def _v_hubspot(key):
     r = requests.get("https://api.hubapi.com/account-info/v3/details",
@@ -176,14 +193,14 @@ def _v_hubspot(key):
         except Exception:
             pid = "?"
         return "valid", f"HubSpot — portalId={pid}"
-    return ("invalid", t("geçersiz (HubSpot)", "invalid (HubSpot)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "HubSpot")
 
 def _v_doppler(key):
     r = requests.get("https://api.doppler.com/v3/me",
                      headers={"Authorization": f"Bearer {key}", **_UA}, timeout=_TIMEOUT)
     if r.status_code == 200:
         return "valid", t("Doppler token GEÇERLİ (secret-yönetim erişimi → kritik)", "Doppler token VALID (secret-management access → critical)")
-    return ("invalid", t("geçersiz (Doppler)", "invalid (Doppler)")) if r.status_code in (401, 403) else ("unknown", f"HTTP {r.status_code}")
+    return _refused(r, "Doppler")
 
 def _v_linear(key):
     r = requests.post("https://api.linear.app/graphql",
@@ -236,28 +253,17 @@ def _mask(k):
     return f"{k[:4]}…{k[-4:]}" if len(k) > 10 else "****"
 
 def _classify(label, value):
-
+    """What the value looks like decides; its label only when the value has no known form."""
     if not value or not isinstance(value, str):
         return None
     low = (label or "").lower()
-    for kw, (name, fn) in _LABEL_MAP.items():
-        if kw in low:
-
-            _has_regex = False
-            for _, pat, _f in PROVIDERS:
-                if _f is fn:
-                    _has_regex = True
-                    m = pat.search(value)
-                    if m:
-                        return name, fn, m.group(0)
-            if _has_regex:
-                return None
-            return name, fn, value.strip()
-    for name, pat, fn in PROVIDERS:
+    named = [(name, fn) for kw, (name, fn) in _LABEL_MAP.items() if kw in low]
+    for name, pat, fn in sorted(PROVIDERS, key=lambda p: p[2] not in [f for _n, f in named]):
         m = pat.search(value)
         if m:
             return name, fn, m.group(0)
-    return None
+    with_form = [fn for _n, _p, fn in PROVIDERS]
+    return next(((name, fn, value.strip()) for name, fn in named if fn not in with_form), None)
 
 def verify_secrets(secret_pairs, progress, threads=8):
     if not _HAS_REQUESTS:

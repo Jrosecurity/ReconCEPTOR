@@ -154,6 +154,7 @@ _NETWORKS = _build_networks()
 _CDNCHECK_CACHE = {}
 _CDNCHECK_LOCK = threading.Lock()
 _BATCH_TRIED = set()
+_BATCH_FAILED = []
 
 def _canon_ip(ip):
     try:
@@ -222,6 +223,14 @@ def _aws_edge_networks():
                 _AWS_EDGE_NETWORKS = nets
     return _AWS_EDGE_NETWORKS
 
+def cdn_by_ranges(ip):
+    """Name of the CDN by the built-in ranges only: no download, no external tool."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    return next((provider for net, provider in _NETWORKS if addr.version == net.version and addr in net), None)
+
 def _cdn_by_cidr(ip):
     try:
         addr = ipaddress.ip_address(ip)
@@ -283,14 +292,22 @@ def _cdncheck_batch(ips):
     if not uncached:
         return
 
-    _BATCH_TRIED.update(uncached)
+    if len(uncached) > 1000:        # one slow part must not cost the answers for all the others
+        for i in range(0, len(uncached), 1000):
+            _cdncheck_batch(uncached[i:i + 1000])
+        return
+    if len(_BATCH_FAILED) >= 2:
+        _BATCH_TRIED.update(uncached)
+        return
     try:
         proc = subprocess.run(["cdncheck", "-resp", "-silent"], input="\n".join(uncached) + "\n",
                               capture_output=True, text=True,
                               timeout=min(300, 15 + len(uncached) // 50))
     except Exception:
-        return
-    if proc.returncode != 0:
+        proc = None
+    if proc is None or proc.returncode != 0:
+        _BATCH_FAILED.append(1)             # do not start it once per address now; the built-in ranges still decide
+        _BATCH_TRIED.update(uncached)
         return
     flagged = {}
     for line in proc.stdout.splitlines():
@@ -308,11 +325,33 @@ def _cdncheck_batch(ips):
         for c in uncached:
             _CDNCHECK_CACHE[c] = flagged.get(c, (False, None))
 
-def filter_cdn_ips(ips):
+# Ranges in which ordinary servers live next to the CDN of the same company: hosting, load balancers, whole provinces of an
+# internet provider. An address there can be the real server, unless the target uses the CDN of that very company.
+_MIXED = ("Tencent CDN", "ChinaNetCenter/Wangsu", "ChinaCache", "Gcore", "BunnyCDN", "Google Cloud CDN/GFE", "Qrator", "AWS-Edge(GA/CloudFront)")
+_MIXED_NETS = [ipaddress.ip_network(c) for c in ("106.11.0.0/16", "4.28.0.0/16")]
+
+def may_be_server(ip, provider):
+    """Is this "CDN" address in a range that also holds ordinary servers?"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if any(addr in n for n in _MIXED_NETS if n.version == addr.version):
+        return True
+    if provider == "AWS-Edge(GA/CloudFront)":           # accelerators have one owner, the CloudFront ranges do not
+        return addr.version == 4 and any(addr in ipaddress.ip_network(n) for n in _AWS_EDGE_FALLBACK)
+    return provider in _MIXED
+
+def filter_cdn_ips(ips, target_cdns=None):
+    """(others, [(address, CDN)]). With `target_cdns` (the CDNs that the target uses) addresses in mixed ranges stay candidates."""
     _cdncheck_batch(ips)
     origin, cdn = [], []
     for ip in ips:
         is_cdn, prov = is_cdn_ip(ip)
+        if is_cdn and target_cdns is not None:
+            own = _cdn_by_cidr(ip)[1]           # cdncheck has other names for the same companies
+            if may_be_server(ip, own) and own not in target_cdns:
+                is_cdn = False
         if is_cdn:
             cdn.append((ip, prov))
         else:

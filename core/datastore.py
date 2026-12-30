@@ -259,9 +259,9 @@ class DataStore:
 
     def iter_values(self, data_type: str):
         with self._lock:
-            cur = self._conn.execute("SELECT value FROM items WHERE type=?", (data_type,))
-            for r in cur:
-                yield r[0]
+            rows = self._conn.execute("SELECT value FROM items WHERE type=?", (data_type,)).fetchall()
+        for r in rows:          # the lock is free while the caller works on a value
+            yield r[0]
 
     def count(self, data_type: str) -> int:
         with self._lock:

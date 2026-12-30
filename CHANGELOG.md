@@ -5,6 +5,76 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-29
+
+### Added
+- JavaScript: string tables of javascript-obfuscator (plain, base64, RC4, split strings, wrapper functions, control-flow
+  objects; versions 0.x to 5.x), Dean Edwards packed scripts and `eval(atob("..."))` are decoded without running the code.
+- JavaScript: base addresses, HTTP clients and route tables that a file takes from another file of the bundle are resolved
+  (webpack 4/5, Next.js, Turbopack, ES modules); `atob`, `String.fromCharCode`, reversed text and awaited values are followed.
+- Addresses in HTML attributes (`<form action>`, `hx-get`, `data-url`, `onclick`), Laravel Ziggy and Symfony FOSJsRouting
+  tables, and base addresses in a JSON file that the application loads first (`/config.json`).
+- Relative paths are resolved against the page that loads a script, not only against the host of the script; a bundle used
+  by several sites is checked on each of them (up to five).
+- `--headless`: a browser step of its own (Chrome over a pipe, up to four pages per host) records every request that the pages
+  send, with method and page, and the JS files that they load at run time. All of it goes through the normal verification.
+- JS files that could not be decoded are named in the report, because addresses in them may be missing.
+- `--origin` looks for the server of every host behind the CDN (30 by default, `--origin-hosts N`; not only the main domain), also on ports 8443 and 8080;
+  DNS history without a key (mnemonic, robtex), certificate search (Netlas), small networks in SPF records. It says which
+  sources did not answer, and lists old addresses that let nobody in.
+- `--cf-browser`, `--cf-wait MINUTES`: when Cloudflare asks to tick a box, a visible Chrome window opens on that host, the user
+  ticks it, and the requests that were refused meanwhile are sent again with the cookie of that visit (`cf_clearance` only, sent
+  only to the hosts it is meant for). When the cookie ends, the window opens again. If nobody comes in time the scan goes on and
+  the window stays open. Nothing is solved automatically. Without the option nothing changes.
+- `--check-hosts N`: number of live hosts for the exposure, CORS, GraphQL and API-spec checks (default 200).
+- `tests/`: unit tests and an offline lab with known endpoints.
+
+### Fixed
+- Verification: interesting URLs, OpenAPI operations and content discovery are compared with made-up names at the same place,
+  so catch-all pages and login walls are no longer reported as live. Slow hosts get few, patient requests instead of being
+  called dead; hosts without https are analysed over http.
+- Hosts that need 6 to 8 seconds for an answer: the made-up names for the comparison got less time than the endpoint itself, so
+  a real endpoint could end up as "blocked". Both are waited for equally long now.
+- One slow address (a start page, a report) no longer makes the whole host count as slow, which left out most checks on it.
+- CORS: the worst finding of a host is reported; a harmless one on the start page hid a critical one on an API route.
+- Without the package `requests`: a redirect took the login to another host, and a JS file that broke off counted as complete.
+- A scan with `--cookie`/`--header` no longer sends the login to other hosts and never requests logout or delete addresses.
+- katana followed "log out" and "delete" links with the login of `--cookie`; it now keeps away from them.
+- `--headless` ran katana with 50 tabs; most pages failed there and their requests were never read. katana now makes the plain
+  crawl next to the browser step, and uses Chrome itself (with few tabs) only together with `--js-browser-dl`.
+- `--js-har`: files with a BOM (Fiddler), in UTF-16 or cut off are read, scripts sent as `text/html` are kept, and scripts
+  from a CDN host are resolved against the page that loaded them.
+- An API host is asked when the script's own host answers 401 to everything.
+- Takeover: the whole CNAME chain and wildcard DNS are considered. DNS timeouts are no longer reported as missing records.
+- Cloud: names of discovered hosts are tried as buckets; S3 redirects to another region are followed.
+- Supply chain: only packages and hosts that were verified as free are critical; dead and unclear ones are told apart.
+- Secrets: a refused key counts as invalid only if the service says so; restricted keys are reported as valid.
+- `--origin` reported every server with a wildcard certificate of the target (mail, Jenkins, ...) as confirmed origin and missed
+  real ones on pages with tokens or timestamps. A server now counts when it sends the same page as the CDN, compared with its
+  answer for a foreign name. Servers in address ranges shared by a CDN and a hosting company are no longer dropped unseen.
+- `--origin`: LeakIX, WhoisXML, ZoomEye and FOFA are asked at their current addresses; Censys Platform tokens are supported.
+- `-vak` also checks FOFA, ZoomEye, OTX and Censys Platform keys; Censys dorks use the field names of the Censys Platform.
+- DNS intelligence no longer takes "com" for the company name of domains such as shop.com or x.com.
+- An inline script that also holds a tracking snippet (dataLayer, intercom, segment.io, ...) lost the API addresses written on
+  the same line. PDFs and archives that the code requests (`fetch("/files/all-users.zip")`) were dropped without a word.
+- "Private Key" is reported only with key material behind the header line (jsencrypt, forge and jose carry the bare line);
+  RSA/EC keys written without a header are found. Decoded base64 comments and stylesheets are no longer taken for endpoints.
+- Deep JS: the same route on two sites is kept for both, addresses and file names are no longer cut at 200-250 characters
+  (a cut one was verified as a wrong address), foreign WebSocket servers are listed as external, failures are logged.
+- Reports: keys that are public by design and expired JWTs were "HIGH" in the terminal and Markdown reports; all reports now
+  use one severity. Links lead to the page that loads a script and to http:// where a host has no https. The Markdown report
+  lists verified (working) keys. `/api/.../credentials` is no longer called a leaked credentials file.
+- Sensitive files, cache deception and historical URLs: when the control request (a made-up name) got no answer, a file was
+  reported without the comparison, or all old URLs of the host were skipped. The control is now asked patiently up to three
+  times. Historical URLs on another port (`https://x.com:8443/...`) are compared on that port; before, they were never checked.
+- Resume notices changed options (login, limits, sources). Monitoring compares with imported reports correctly.
+- One broken item no longer hides the rest of a report section; the version is read from one place.
+- Favicon hash, origin search, urlscan/hackertarget host filter, CommonCrawl, gau, bbot and subfinder configuration.
+
+### Changed
+- Pattern search in JS files is about four times faster: a pattern is skipped when the text it needs is not in the file.
+- More is verified, so a scan sends more requests than 1.3.4; repeated questions to slow hosts are answered from memory.
+
 ## [1.3.4] - 2026-12-25
 
 ### Changed

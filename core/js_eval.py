@@ -6,6 +6,7 @@ It is deliberately not a full parser: anything it does not understand evaluates 
 import bisect
 import json
 import posixpath
+import base64
 import re
 from array import array
 
@@ -271,6 +272,7 @@ class JsEval:
         self.calls, self.modules, self.exports, self.mcalls, self.defaults = {}, {}, {}, {}, {}
         top, br, decl, done, pending, class_name = 0, [], {}, set(), [], None
         self.class_names = {}
+        turbo = {}                          # module scope of Turbopack -> name of its context
         self.whole, cjs = {}, {}            # module.exports = <token>; module scope -> names of (module, exports)
         self.props = {}                     # name -> values assigned to that property of any object: App.root = "/svc"
 
@@ -337,6 +339,16 @@ class JsEval:
                                                 and not V[key].endswith("n") and "_" not in V[key] else V[key], top)
                         if prm:
                             cjs[top] = (V[prm[0]], V[prm[0] + 2] if prm[0] + 2 < prm[1] else None)
+                            turbo[top] = V[prm[0]]
+                elif kd == "F" and V[j - 1] == "," and K[j - 2] in "ns" and br and V[br[-1]] == "[" and V[br[-1] - 1] == "(" and V[br[-1] - 2] == "push":
+                    key = j - 2                                         # Turbopack: push([script, 80573, 97599, a => {...}, ...])
+                    while K[key] in "ns" and V[key + 1] == "," and V[key - 1] in (",", "["):
+                        self.modules.setdefault(num_key(V[key]) if K[key] == "n" else V[key], top)
+                        key -= 2
+                    if prm:
+                        turbo[top] = V[prm[0]]
+                        if prm[0] + 4 < prm[1]:
+                            cjs[top] = (V[prm[0] + 2], V[prm[0] + 4])
                 outer = par[top]
                 if kd == "F" and V[j - 1] == "constructor" and kind[outer] == "C":
                     name, outer = self.class_names.get(outer), par[outer]
@@ -398,8 +410,17 @@ class JsEval:
                         s = par[s]
                     self.fields[s].setdefault(v, []).append(j + 2)
                 elif v == "d" and nv == "(" and V[j + 3] == "," and V[j + 4] in ("{", "["):
-                    self.exports.setdefault(fn[top], {}).update(
-                        self._object(j + 4) if V[j + 4] == "{" else self._export_list(j + 4))
+                    self.exports.setdefault(fn[top], {}).update(self._getters(
+                        self._object(j + 4) if V[j + 4] == "{" else self._export_list(j + 4)))
+                elif v == "d" and nv == "(" and V[j + 3] == "," and K[j + 4] == "s" and V[j + 5] == ",":        # webpack 4
+                    self.exports.setdefault(fn[top], {}).update(self._getters({V[j + 4]: j + 6}))
+                elif v == "s" and nv == "(" and V[j + 2] in ("{", "[") and turbo.get(fn[top]) == V[j - 2]:
+                    given = self._getters(self._object(j + 2) if V[j + 2] == "{" else self._export_list(j + 2))
+                    self.exports.setdefault(fn[top], {}).update(given)
+                    of = M.get(j + 2, j) + 2                            # a.s([...], 80573): one of several modules in this function
+                    if K[of] in "ns" and V[of - 1] == ",":
+                        self.modules[num_key(V[of]) if K[of] == "n" else V[of]] = V[of]
+                        self.exports[V[of]] = given
                 continue
             if v in _STMT and nv != ":":
                 enc = br[-1] if br else -1
@@ -441,6 +462,15 @@ class JsEval:
                 return s
             s = self.par[s]
         return None
+
+    def _getters(self, found):
+        """{name: function () { return x }} -> {name: x}; the short form () => x is understood where it is used"""
+        V = self.V
+        for name, i in found.items():
+            j = i + (V[i] == "(")
+            if V[j] == "function" and V[j + 1:j + 5] == ["(", ")", "{", "return"]:
+                found[name] = j + 5
+        return found
 
     def _export_list(self, i):
         """webpack >= 5.10x: ["name", getter, "other", 0, value, ...]"""
@@ -692,6 +722,8 @@ class JsEval:
                 return [("this", i)], i + 1
             if v in ("function", "class", "async"):
                 return [("fn", i)], self._expr_end(i)
+            if V[i + 1] == "(" and v == "atob" and i + 2 < M.get(i + 1, self.n):
+                return [self._decoded(x) for x in self._values_of(i + 2)], M.get(i + 1, self.n) + 1
             if V[i + 1] == "(" and v in _PASS_FN:
                 end = M.get(i + 1, self.n)
                 r = self._values_of(i + 2) if i + 2 < end else [UNKNOWN]
@@ -710,6 +742,16 @@ class JsEval:
                     return self._values_of(self.whole[self.modules[key]]), i + 4
                 if self.modules.get(key) in self.exports:
                     return [("mod", self.modules[key])], i + 4
+            if V[i + 1] == "." and V[i + 2] in ("i", "r") and V[i + 3] == "(" and K[i + 4] in "ns" and M.get(i + 3) == i + 5:
+                key = V[i + 4]
+                try:
+                    key = num_key(key) if K[i + 4] == "n" else key
+                except ValueError:
+                    pass
+                if self.modules.get(key) in self.whole:
+                    return self._values_of(self.whole[self.modules[key]]), i + 6
+                if self.modules.get(key) in self.exports:
+                    return [("mod", self.modules[key])], i + 6
             return self._name(v, i), i + 1
         if v == "`(":
             end, out, i = M.get(i, self.n), [""], i + 1
@@ -737,6 +779,14 @@ class JsEval:
         if k == "r":
             return [UNKNOWN], i + 1
         raise _Stop()
+
+    @staticmethod
+    def _decoded(x):
+        try:
+            text = base64.b64decode(x + "=" * (-len(x) % 4), validate=True).decode("ascii")
+            return text if text.isprintable() else UNKNOWN
+        except (TypeError, ValueError):
+            return UNKNOWN
 
     @staticmethod
     def _relative_to(x, base):

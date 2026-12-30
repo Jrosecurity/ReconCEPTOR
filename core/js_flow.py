@@ -6,9 +6,12 @@ No library or framework is named; whatever cannot be known stays "{}". Work is l
 """
 import re
 
+from core.js_parse import num_key
 from core.js_eval import (JsEval, UNKNOWN, MAX_LEN, MAX_VALUES, _BASE_KEYS, _BASE_VALUE, _CLOSE, _KEEP_CALLS, _KW_BEFORE_EXPR, _OPEN,
                           _REGEX, _REQ_FN, _REQ_VERB, _SIMPLE_REGEX, _Stop, _PASS_FN)
 
+_WORD_ADDRESS = re.compile(r"[A-Za-z][\w\-]{1,40}(?:\.(?:php|json|aspx?|jsp|do|action|cgi|xml))?(?:\?[^\s'\"]*)?$")
+_HTTP_NAMES = frozenset(("axios", "$", "jQuery", "http", "$http", "httpClient", "ky", "superagent", "ajax", "request", "$axios"))
 STEPS_FILE, MAX_SITES, DEPTH = 400_000, 1500, 9
 # x.get(...) calls every method named get, so most callers of a method in a big file are none. (callers by name, go on where the work
 # for one request ran out): the nearest callers first, then all of them, then once more with more patience
@@ -1624,6 +1627,11 @@ class Flow(JsEval):
                 return [("any", given)]
         if name == "parse" and V[o + 1:o + 5] == ["JSON", ".", "stringify", "("]:       # a copy
             return self._values_of(o + 5)
+        if V[o - 3] == "Promise" and V[o - 2] == "." and name == "resolve":
+            return list((self._args_at(o) or ((UNKNOWN,),))[0])
+        if V[o - 3] == "String" and V[o - 2] == "." and name in ("fromCharCode", "fromCodePoint"):
+            codes = [num_key(V[i]) if K[i] == "n" else "" for i in range(o + 1, self.M.get(o, o)) if V[i] != ","]
+            return ["".join(chr(int(c)) for c in codes)] if codes and all(c.isdigit() and int(c) < 0x110000 for c in codes) else [UNKNOWN]
         if V[o - 3] == "Object" and V[o - 2] == ".":
             args = self._args_at(o)
             first = args[0][0] if args and args[0] else UNKNOWN
@@ -1740,6 +1748,8 @@ class Flow(JsEval):
             return self._merge([], out)
         if name == "split":
             s = self._args_at(o)
+            if s and s[0][0] == "" and UNKNOWN not in a[0] and len(a[0]) <= 400:       # letter by letter: text written backwards
+                return [("list", tuple(a[0]))]
             return [("list", tuple(a[0].split(s[0][0])))] if s and isinstance(s[0][0], str) and s[0][0] not in ("", UNKNOWN) else [UNKNOWN]
         if name in ("replace", "replaceAll"):
             ar = self._args_at(o)
@@ -1758,13 +1768,17 @@ class Flow(JsEval):
 
     def _list_method(self, x, name, o):
         if name in ("filter", "slice", "sort", "reverse", "flat"):
-            return [("list", tuple(self._items(x)))]
+            items = tuple(self._items(x, 400))
+            return [("list", items[::-1] if name == "reverse" else items)]
         if name == "concat":
             more = [y for v in self._args_at(o) for y in (self._items(v[0]) if isinstance(v[0], tuple) and v[0][0] in ("arr", "list") else [v[0]])]
             return [("list", tuple(self._items(x) + more))]
         if name == "join":
             sep = self._args_at(o)
             sep, out = sep[0][0] if sep and isinstance(sep[0][0], str) else ",", None
+            letters = self._items(x, 400)
+            if len(letters) > 20 and all(isinstance(y, str) and y != UNKNOWN for y in letters):
+                return [sep.join(letters)]
             for y in self._items(x)[:20]:
                 y = [y if isinstance(y, str) else UNKNOWN]
                 out = y if out is None else self._cat(self._cat(out, [sep]), y)
@@ -2687,6 +2701,27 @@ class Flow(JsEval):
             if x not in seen and x.rstrip("/") + "\n" not in ends:
                 seen.add(x)
                 out.append((p, x))
+        return out
+
+    def _made_by_create(self, j):
+        """c in c = axios.create({...})"""
+        V = self.V
+        if self.K[j] != "i" or V[j - 1] in (".", "?."):
+            return False
+        s = self._find(V[j], self.sc[j])
+        return any(V[h - 1] == "=" and V[h - 2] == V[j] and self._find(V[j], self.sc[h - 2]) == s
+                   for _c, o in self.mcalls.get("create", ()) if V[o + 1] == "{" and any(k in self._entries(o + 1)[0] for k in ("baseURL", "timeout", "headers", "withCredentials"))
+                   for h in (self._head(o - 1),))
+
+    def words(self):
+        """[(offset, "users")] of requests for one bare word whose base is not known: fetch("health"), client.get("users")."""
+        out = []
+        for o, k, dot in self._sinks():
+            toks = self._arg_tokens(o)
+            if len(toks) <= k or self.K[toks[k]] != "s" or self.V[toks[k] + 1] not in (",", ")") or not _WORD_ADDRESS.match(self.V[toks[k]]):
+                continue
+            if dot is None or not isinstance(dot, int) or self.V[dot - 1] in _HTTP_NAMES or self._made_by_create(dot - 1):
+                out.append((self.P[toks[k]], self.V[toks[k]]))
         return out
 
     def _follow(self, left, out, seen, second, plain, single, optional):

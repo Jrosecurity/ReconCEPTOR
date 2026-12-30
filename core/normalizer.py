@@ -21,9 +21,16 @@ def safe_urljoin(base, url):
     except Exception:
         return ""
 
+_SRC_LABEL = re.compile(r"^\[dyn\] | \((?:inline|json|source)\)$")
+
+def _bare_url(url):
+    """JS sources are labelled "https://h (inline)"; without the slash the label would become part of the host."""
+    return _SRC_LABEL.sub("", url) if url[-1:] == ")" or url[:1] == "[" else url
+
 def safe_host(url):
     if not url or not isinstance(url, str):
         return ""
+    url = _bare_url(url)
     try:
         h = safe_urlparse(url if "//" in url else "//" + url).hostname
     except ValueError:
@@ -33,6 +40,7 @@ def safe_host(url):
 def safe_host_port(url, default_scheme="https"):
     if not url or not isinstance(url, str):
         return "", (443 if default_scheme == "https" else 80)
+    url = _bare_url(url)
     pr = safe_urlparse(url if "//" in url else "//" + url)
     scheme = (pr.scheme or default_scheme).lower()
     try:
@@ -47,6 +55,7 @@ def safe_host_port(url, default_scheme="https"):
 def safe_netloc(url, default_scheme="https"):
     if not url or not isinstance(url, str):
         return ""
+    url = _bare_url(url)
     pr = safe_urlparse(url if "//" in url else "//" + url)
     scheme = (pr.scheme or default_scheme).lower()
     try:
@@ -62,7 +71,8 @@ def safe_netloc(url, default_scheme="https"):
 
 def origin_of(url):
     """'https://h', 'https://h:8443' or 'http://h:8080' ('' if not an http(s) URL)."""
-    scheme = (safe_urlparse(url or "").scheme or "").lower()
+    url = _bare_url(url or "")
+    scheme = (safe_urlparse(url).scheme or "").lower()
     if scheme not in ("http", "https"):
         return ""
     net = safe_netloc(url, scheme)
@@ -73,6 +83,31 @@ def source_target(src):
     src = (src or "").strip()
     o = origin_of(src[6:] if src.startswith("[dyn] ") else src)
     return o[8:] if o.startswith("https://") else o
+
+def source_file(src):
+    """The address of the file in the source of a finding: "[dyn] https://h/a.js (source)"."""
+    return re.sub(r"^\[dyn\] | \((?:inline|json|source)\)$", "", (src or "").strip())
+
+def page_origins(meta_values):
+    """{JS file: [origin of the pages that load it]}, only where that is not simply the host of the file.
+
+    A browser resolves fetch("/users") against the page, not against the script: a file on cdn.x.com that
+    panel.x.com loads talks to panel.x.com, and the same bundle on two sites talks to two servers.
+    """
+    out = {}
+    for v in meta_values:
+        if v.startswith("js_page="):
+            f, _, o = v[len("js_page="):].partition("|")
+        elif v.startswith("browser_request=GET|"):          # --headless: the browser saw which page loads the file
+            f, _, o = v.split("|", 1)[1].partition("|")
+            f, o = source_file(f), origin_of(o)
+            if not re.search(r"\.m?js(?:\?|$)", f):
+                continue
+        else:
+            continue
+        if o and o not in out.setdefault(f, []) and len(out[f]) < 5:
+            out[f].append(o)
+    return {f: os for f, os in out.items() if os != [origin_of(f)]}
 
 def http_only_hosts(meta_values):
     """host[:port] values the JS referenced with http:// and never with https://.
@@ -88,6 +123,12 @@ def http_only_hosts(meta_values):
                 sch, net = o.split("://", 1)
                 seen[sch].add(net)
     return seen["http"] - seen["https"]
+
+def plain_http_hosts(datastore):
+    """Hosts to be asked with http://: only that answered, or the JS never names them with https."""
+    bases = getattr(datastore, "host_bases", {})
+    named = {h for h in http_only_hosts(datastore.get_values("meta")) if not bases.get(h, "").startswith("https:")}
+    return named | {h for h, b in bases.items() if b.startswith("http:")}
 
 def normalize(data_type: str, value: str) -> str:
     if not value or not isinstance(value, str):
@@ -141,6 +182,7 @@ def _normalize_url(value: str) -> str:
 
     scheme = parts.scheme.lower()
     netloc = parts.netloc.lower()
+    netloc = netloc.removesuffix(":443" if scheme == "https" else ":80")       # the same address, written twice
     path = parts.path or "/"
 
     path = posixpath.normpath(path)
@@ -168,12 +210,6 @@ def _normalize_port(value: str) -> str:
 
 def _normalize_ip(value: str) -> str:
     value = value.strip()
-    parts = value.split(".")
-    if len(parts) == 4:
-        try:
-            value = ".".join(str(int(p)) for p in parts)
-        except ValueError:
-            pass
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:

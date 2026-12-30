@@ -5,6 +5,7 @@ import time
 from functools import lru_cache
 import urllib.parse
 
+from core.i18n import t
 from core.http_client import get_text, get_json, last_fetch_status
 
 def _err_msg() -> str:
@@ -160,8 +161,8 @@ def module_hackertarget(domain: str) -> dict:
             v = _valid_sub(parts[0], domain)
             if v:
                 values.append(f"subdomain:{v}")
-            if _looks_like_ip(parts[1].strip()):
-                values.append(f"ip:{parts[1].strip()}")
+                if _looks_like_ip(parts[1].strip()):
+                    values.append(f"ip:{parts[1].strip()}")
     return {"status": "ok", "values": values}
 
 def module_alienvault(domain: str) -> dict:
@@ -195,8 +196,9 @@ def module_urlscan(domain: str) -> dict:
     for res in (data.get("results") or []):
         page = res.get("page", {}) or {}
         v = _valid_sub(page.get("domain", ""), domain)
-        if v:
-            subs.add(v)
+        if not v:           # the search also finds pages of others that only load something from the target
+            continue
+        subs.add(v)
         if page.get("url"):
             urls.add(page["url"])
         ip = page.get("ip", "")
@@ -258,7 +260,8 @@ def module_commoncrawl(domain: str) -> dict:
     else:
         index_ids = fallback_ids
 
-    subs, urls = set(), set()
+    subs, urls = set(), {}
+    answered = 0
     import json as _json
     per_index_cap = 1000
     # Rows are sorted by host, so a big main site can fill the limit alone: ask again without it.
@@ -276,6 +279,7 @@ def module_commoncrawl(domain: str) -> dict:
             continue
         if raw is None:
             continue
+        answered += 1
         for line in raw.splitlines():
             line = line.strip()
             if not line:
@@ -288,7 +292,7 @@ def module_commoncrawl(domain: str) -> dict:
 
                 if not isinstance(u, str) or not u or u in urls:
                     continue
-                urls.add(u)
+                urls[u] = 1
                 host = safe_host(u)
                 v = _valid_sub(host, domain)
                 if v:
@@ -301,8 +305,9 @@ def module_commoncrawl(domain: str) -> dict:
         return {"status": "error", "error": _err_msg(), "values": []}
 
     return {"status": "ok",
-            "values": [f"subdomain:{s}" for s in subs]
-            + [f"url:{u}" for u in list(urls)[:1500]]}
+            "values": [f"subdomain:{s}" for s in subs] + [f"url:{u}" for u in list(urls)[:5000]],
+            "note": "" if answered == len(index_ids) else t(f"{len(index_ids)} indeksin {answered} tanesi yanıt verdi",
+                                                            f"{answered} of {len(index_ids)} indexes answered")}
 
 _WAYBACK_ROWS = 8000
 
@@ -384,10 +389,30 @@ def _asn_prefixes(asn_num, org, cap=40):
     except Exception:
         return [], False
 
+def _asn_by_dns(ip):
+    """(number, organisation) from the DNS service of Team Cymru, or ("", "")"""
+    try:
+        import dns.resolver
+        def ask(name):
+            return b"".join(dns.resolver.resolve(name, "TXT", lifetime=8)[0].strings).decode("utf-8", "replace").split("|")
+        num = ask(".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com")[0].split()[0]
+        try:
+            org = ask(f"AS{num}.asn.cymru.com")[-1].strip()
+        except Exception:
+            org = ""
+        return num, org[:80]
+    except Exception:
+        return "", ""
+
 def module_asn(domain: str) -> dict:
     ip = dns_resolve(domain)
     if not ip:
-        return {"status": "error", "error": "IP resolve edilemedi", "values": []}
+        return {"status": "error", "error": t("IP çözülemedi", "IP could not be resolved"), "values": []}
+    num, org_name = _asn_by_dns(ip)
+    if num:
+        values = [f"ip:{ip}", f"meta:asn=AS{num}"] + ([f"meta:org={org_name}"] if org_name else [])
+        # Without the name of the organisation the blocks may be those of a hosting company.
+        return {"status": "ok", "values": values + [f"meta:asn_prefix={p}" for p in (_asn_prefixes(num, org_name)[0] if org_name else [])]}
     raw = get_text(f"https://bgp.he.net/ip/{urllib.parse.quote(ip)}",
                    timeout=18, retries=2, expect_json=False)
     values = [f"ip:{ip}"]

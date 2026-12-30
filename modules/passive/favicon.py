@@ -1,11 +1,16 @@
 
 import http.client
 from core.ssl_context import make_ssl_context
+from core import cf_gate
+from core.i18n import t
+from core.normalizer import safe_urlparse
 import hashlib
 import base64
+import html
 import re
 import socket
 import ipaddress
+from urllib.parse import unquote, unquote_to_bytes, urljoin
 
 def _is_safe_public_host(host: str) -> bool:
     if not host:
@@ -60,104 +65,80 @@ def _is_valid_favicon(data: bytes, content_type: str = "") -> bool:
             return True
     return False
 
-def _fetch_favicon(hostname: str, timeout: float = 8.0) -> bytes | None:
-    for scheme in ["https", "http"]:
+_MAX_ICON = 1_000_000       # a cut file has another hash: such a file is left out
+_MAX_HTML = 300_000
+
+def _get(url: str, own_host: str, timeout: float, limit: int, hops: int = 5):
+    """(body, content type, final address) of a 200 answer, redirects followed, or None"""
+    for _ in range(hops):
+        parsed = safe_urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not host or (host != own_host and not _is_safe_public_host(host)):
+            return None
         conn = None
         try:
-            if scheme == "https":
-                ctx = make_ssl_context()
-                conn = http.client.HTTPSConnection(hostname, 443, timeout=timeout, context=ctx)
+            if parsed.scheme == "https":
+                conn = http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout, context=make_ssl_context())
             else:
-                conn = http.client.HTTPConnection(hostname, 80, timeout=timeout)
-
-            conn.request("GET", "/favicon.ico", headers={"User-Agent": "Mozilla/5.0"})
+                conn = http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
+            conn.request("GET", (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else ""),
+                         headers=cf_gate.merge({"User-Agent": "Mozilla/5.0", "Accept": "*/*"}, host))
             resp = conn.getresponse()
-
-            if resp.status == 200:
-                headers    = {k.lower(): v for k, v in resp.getheaders()}
-                ct         = headers.get("content-type", "")
-                cl         = int(headers.get("content-length", "0") or "0")
-
-                max_size   = min(cl, 100_000) if cl > 0 else 100_000
-                data       = resp.read(max_size)
-                if _is_valid_favicon(data, ct):
-                    return data
-
-            conn.close(); conn = None
-
-            if scheme == "https":
-                conn = http.client.HTTPSConnection(hostname, 443, timeout=timeout, context=ctx)
-            else:
-                conn = http.client.HTTPConnection(hostname, 80, timeout=timeout)
-
-            conn.request("GET", "/", headers={"User-Agent": "Mozilla/5.0"})
-            resp = conn.getresponse()
-            html = resp.read(8192).decode("utf-8", errors="replace")
-
-            favicon_url = _extract_favicon_url(html, scheme, hostname)
-            if favicon_url:
-                return _fetch_url(favicon_url, timeout)
-
+            if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+                url = urljoin(url, resp.getheader("Location").strip())
+                continue
+            if resp.status != 200:
+                return None
+            data = resp.read(limit + 1)
+            return data, resp.getheader("Content-Type") or "", url
         except Exception:
-            continue
+            return None
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    return None
-
-def _extract_favicon_url(html: str, scheme: str, hostname: str) -> str | None:
-    patterns = [
-        r'<link[^>]+rel=["\'](?:shortcut )?icon["\'][^>]+href=["\']([^"\']+)["\']',
-        r'<link[^>]+href=["\']([^"\']+)["\'][^>]+rel=["\'](?:shortcut )?icon["\']',
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, html, re.IGNORECASE)
-        if match:
-            url = match.group(1).strip()
-            if url.startswith("//"):
-                return f"{scheme}:{url}"
-            if url.startswith("/"):
-                return f"{scheme}://{hostname}{url}"
-            if url.startswith("http"):
-                return url
-    return None
-
-def _fetch_url(url: str, timeout: float = 8.0) -> bytes | None:
-    conn = None
-    try:
-        from urllib.parse import urlparse
-        parsed = urlparse(url)
-        scheme = parsed.scheme
-        host   = (parsed.hostname or "").lower()
-        if scheme not in ("http", "https") or not _is_safe_public_host(host):
-            return None
-        path   = parsed.path or "/"
-        if parsed.query:
-            path += f"?{parsed.query}"
-
-        if scheme == "https":
-            ctx = make_ssl_context()
-            conn = http.client.HTTPSConnection(host, 443, timeout=timeout, context=ctx)
-        else:
-            conn = http.client.HTTPConnection(host, 80, timeout=timeout)
-
-        conn.request("GET", path, headers={"User-Agent": "Mozilla/5.0"})
-        resp = conn.getresponse()
-        if resp.status == 200:
-            data = resp.read(100_000)
-            return data if data and len(data) > 10 else None
-    except Exception:
-        pass
-    finally:
-        if conn is not None:
-            try:
                 conn.close()
-            except Exception:
-                pass
+    return None
+
+def _icon_at(url, own_host, timeout):
+    if url.startswith("data:"):
+        head, _, body = url[5:].partition(",")
+        try:
+            data, ct = (base64.b64decode(unquote(body)) if ";base64" in head.lower() else unquote_to_bytes(body)), head
+        except Exception:
+            return None
+    else:
+        got = _get(url, own_host, timeout, _MAX_ICON)
+        if not got or len(got[0]) > _MAX_ICON:
+            return None
+        data, ct = got[0], got[1]
+    return data if _is_valid_favicon(data, ct) else None
+
+def _fetch_favicons(hostname: str, timeout: float = 8.0) -> list:
+    """The icon at /favicon.ico and the one the page names, if it is another one."""
+    out = []
+    for scheme in ("https", "http"):
+        page = _get(f"{scheme}://{hostname}/", hostname, timeout, _MAX_HTML)
+        named = _extract_favicon_url(page[0].decode("utf-8", "replace"), page[2]) if page else None
+        for url in (f"{scheme}://{hostname}/favicon.ico", named):
+            data = _icon_at(url, hostname, timeout) if url else None
+            if data and data not in out:
+                out.append(data)
+        if out:
+            break
+    return out
+
+_ATTR_RE = re.compile(r"""([a-zA-Z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+
+def _extract_favicon_url(page: str, page_url: str) -> str | None:
+    base = page_url
+    for tag in re.findall(r"""<(?:base|link)\b(?:[^>"']|"[^"]*"|'[^']*')*>""", page, re.I):
+        attrs = {k.lower(): html.unescape(a or b or c).strip() for k, a, b, c in _ATTR_RE.findall(tag)}
+        href = attrs.get("href")
+        if not href:
+            continue
+        if tag[1:5].lower() == "base":
+            base = urljoin(page_url, href)
+        elif "icon" in attrs.get("rel", "").lower().split():
+            return href if href.startswith("data:") else urljoin(base, href)
     return None
 
 def _mmh3_hash(data: bytes) -> int:
@@ -236,44 +217,31 @@ def _drop_cdn_ips(ips):
         return list(ips), 0
 
 def module_favicon(domain: str, shodan_key: str = None) -> dict:
-    data = _fetch_favicon(domain)
+    icons = _fetch_favicons(domain)
+    if not icons:
+        return {"status": "error", "error": t("favicon indirilemedi", "favicon could not be downloaded"), "values": []}
 
-    if not data:
-        return {
-            "status": "error",
-            "error":  "Favicon indirilemedi",
-            "values": []
-        }
-
-    shodan_hash = _mmh3_hash(data)
-
-    md5_hash = hashlib.md5(data).hexdigest()
-
-    sha256_hash = hashlib.sha256(data).hexdigest()
-
-    shodan_query = f"http.favicon.hash:{shodan_hash}"
-
-    values = [
-        f"meta:favicon_hash={shodan_hash}",
-        f"meta:favicon_md5={md5_hash}",
-        f"meta:favicon_size={len(data)}",
-        f"meta:shodan_favicon_query={shodan_query}",
-    ]
-
-    origin_ips = _shodan_favicon_ips(shodan_hash, shodan_key)
-
-    origin_ips, cdn_dropped = _drop_cdn_ips(origin_ips)
-    for ip in origin_ips:
-        values.append(f"meta:favicon_origin={ip}|{shodan_hash}")
-
+    values, hashes, origin_ips, cdn_dropped = [], [], [], 0
+    for data in icons:
+        h = _mmh3_hash(data)
+        hashes.append(h)
+        values += [
+            f"meta:favicon_hash={h}",
+            f"meta:favicon_md5={hashlib.md5(data).hexdigest()}",
+            f"meta:favicon_size={len(data)}",
+            f"meta:shodan_favicon_query=http.favicon.hash:{h}",
+        ]
+        ips, dropped = _drop_cdn_ips(_shodan_favicon_ips(h, shodan_key))
+        cdn_dropped += dropped
+        for ip in ips:
+            if ip not in origin_ips:
+                origin_ips.append(ip)
+                values.append(f"meta:favicon_origin={ip}|{h}")
     return {
-        "status":        "ok",
-        "favicon_hash":  shodan_hash,
-        "favicon_md5":   md5_hash,
-        "favicon_sha256": sha256_hash,
-        "favicon_size":  len(data),
-        "shodan_query":  shodan_query,
-        "origin_ips":    origin_ips,
-        "cdn_filtered":  cdn_dropped,
-        "values":        values,
+        "status": "ok",
+        "favicon_hash": hashes[0],
+        "shodan_query": " · ".join(f"http.favicon.hash:{h}" for h in hashes),
+        "origin_ips": origin_ips,
+        "cdn_filtered": cdn_dropped,
+        "values": values,
     }

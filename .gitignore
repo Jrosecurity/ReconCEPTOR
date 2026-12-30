@@ -88,6 +88,9 @@ graphify-out/
 *.tar
 *.tar.gz
 *.tgz
+# keep the bundles of the test lab:
+!tests/lab/hard.zip
+!tests/lab/forms.zip
 
 # ── Backups (if any created in-tree) ──
 _BACKUP_*/

@@ -9,6 +9,7 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from core.version import VERSION
 from core.datastore import DataStore
 from core.progress import Progress
 from core.parser import split_typed
@@ -55,7 +56,7 @@ def print_banner(available_xtools):
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║╚██╗██║██║     ██╔══╝  ██╔═══╝    ██║   ██║   ██║██╔══██╗
 ██║  ██║███████╗╚██████╗╚██████╔╝██║ ╚████║╚██████╗███████╗██║        ██║   ╚██████╔╝██║  ██║
 ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═══╝ ╚═════╝╚══════╝╚═╝        ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-{RS}{W}                                                                           v1.3.4{RS}
+{RS}{W}                                                                           v{VERSION}{RS}
 {G}                                    Created By {RS}{W}JRosecurity{RS}
 """)
     all_tools = sorted(ALLOWED_XTOOLS)
@@ -173,9 +174,9 @@ class _AlignedHelpFormatter(argparse.RawDescriptionHelpFormatter):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconCEPTOR",
-        description=t("ReconCEPTOR v1.3.4 — Recon & OSINT Motoru (created by JRosecurity)\n"
+        description=t(f"ReconCEPTOR v{VERSION} — Recon & OSINT Motoru (created by JRosecurity)\n"
                       "Pasif kaynaklar + dış araç zinciri + JS analizi → aranabilir web raporu.",
-                      "ReconCEPTOR v1.3.4 — Recon & OSINT Engine (created by JRosecurity)\n"
+                      f"ReconCEPTOR v{VERSION} — Recon & OSINT Engine (created by JRosecurity)\n"
                       "Passive sources + external tool chain + JS analysis → a searchable web report."),
         epilog=t(EPILOG, EPILOG_EN),
         formatter_class=_AlignedHelpFormatter,
@@ -298,13 +299,12 @@ def build_parser():
                                 "(katana's own default; bounds memory). On targets with heavy JS "
                                 "raise to 8-16 for more endpoints; 0=unlimited (more RAM)"))
     g_crawl.add_argument("--headless", action="store_true",
-                         help=t("katana'yı HEADLESS (gerçek Chrome) modda çalıştır → dinamik "
-                                "yüklenen JS / SPA route'ları / XHR yakalar. GEREKSİNİM: Chrome/"
-                                "Chromium kurulu olmalı. Daha yavaş; opsiyoneldir. Çıktı formatı "
-                                "AYNI kalır (besleme/parse değişmez).",
-                                "Run katana in HEADLESS (real Chrome) mode → captures dynamically "
-                                "loaded JS / SPA routes / XHR. REQUIRES Chrome/Chromium installed. "
-                                "Slower; optional. Output format is UNCHANGED (feeding/parsing same)."))
+                         help=t("Sayfaları gerçek Chrome'da aç (host başına en fazla 4) ve gönderdikleri istekleri kaydet: "
+                                "yalnızca çalışırken oluşan adresler, sonradan yüklenen JS, POST'lar. Hepsi ayrıca doğrulanır. "
+                                "Hiçbir şeye tıklanmaz. GEREKSİNİM: Chrome/Chromium. En fazla ~7 dk ekler.",
+                                "Open the pages in real Chrome (at most 4 per host) and record the requests they send: "
+                                "addresses that exist only at run time, JS loaded later, POSTs. All are verified as well. "
+                                "Nothing is clicked. REQUIRES Chrome/Chromium. Adds at most ~7 min."))
     g_crawl.add_argument("--js-browser-dl", action="store_true",
                          help=t("(--headless GEREKTİRİR) katana headless Chrome crawl'ında JS içeriğini "
                                 "diske kaydet (-sr -srd); jsanalyzer/deep_js curl_cffi'nin çekemediği "
@@ -349,6 +349,11 @@ def build_parser():
                              "MAX HTML pages/subdomains to scan for new JS discovery. Default: 100. "
                              "In --js-scope all it decides how many subdomain home pages are scanned. "
                              "Raise for 'leave no subdomain behind' (e.g. 1000) or 0 = UNLIMITED"))
+    g_js.add_argument("--check-hosts", type=int, default=200, metavar="N",
+                      help=t("Exposure/CORS/GraphQL/API-spec kontrollerinin yapılacağı azami canlı host sayısı. "
+                             "Vars: 200 (en öncelikliler önce). 0 = SINIRSIZ",
+                             "MAX live hosts for the exposure/CORS/GraphQL/API-spec checks. "
+                             "Default: 200 (highest priority first). 0 = UNLIMITED"))
     g_js.add_argument("--js-verify-max", type=int, default=800, metavar="N",
                       help=t("Canlılık için DOĞRULANACAK azami JS endpoint sayısı. Vars: 800. "
                              "Modern SPA'lar 500-2000 endpoint çıkarabilir → 400 default eskiden "
@@ -547,24 +552,29 @@ def build_parser():
                                  "from the target name and checks them EVIDENCE-BASED (public listing / "
                                  "AccessDenied). Read-only, FP-free. Default: off."))
     g_active.add_argument("--origin", action="store_true",
-                          help=t("Origin IP keşfi (CDN/WAF bypass): CDN arkasındaki GERÇEK sunucu "
-                                 "IP'sini bulur. ReconCEPTOR'un topladığı subdomain/IP/favicon "
-                                 "verisinden beslenir + 12 kaynak (ücretsiz: IPv6/MX/SPF/HackerTarget/"
-                                 "OTX/common-sub, key'li: Shodan/Censys/SecurityTrails...). Her adayı "
-                                 "hedef fingerprint'le doğrular (SAN/no-SNI/içerik). Sıfır-FP. "
-                                 "API key'leri origin_keys.conf'a yapıştır. Varsayılan: kapalı.",
-                                 "Origin IP discovery (CDN/WAF bypass): finds the REAL server IP behind "
-                                 "a CDN. Fed by ReconCEPTOR's subdomain/IP/favicon data + 12 sources "
-                                 "(free: IPv6/MX/SPF/HackerTarget/OTX/common-sub, keyed: Shodan/Censys/"
-                                 "SecurityTrails...). Verifies each candidate against the target "
-                                 "fingerprint (SAN/no-SNI/content). Zero-FP. Paste API keys into "
-                                 "origin_keys.conf. Default: off."))
+                          help=t("Origin IP keşfi (CDN/WAF bypass): CDN arkasındaki HER host'un (en çok 30) gerçek "
+                                 "sunucusunu arar. Adaylar: DNS geçmişi (anahtarsız: mnemonic, robtex), sertifika "
+                                 "taramaları, MX/SPF, CDN'siz subdomain'ler, bulunan sunucuların komşuları; "
+                                 "anahtarla: SecurityTrails, Shodan, Censys, FOFA... Sunucu, CDN'in gösterdiği "
+                                 "sayfanın aynısını veriyorsa DOĞRULANDI. Yalnız CDN'e açık sunucu buradan "
+                                 "kanıtlanamaz, eski adresi ayrıca yazılır. Anahtarlar: origin_keys.conf. Varsayılan: kapalı.",
+                                 "Origin IP discovery (CDN/WAF bypass): looks for the real server of EVERY host behind "
+                                 "a CDN (up to 30). Candidates: DNS history (no key: mnemonic, robtex), certificate "
+                                 "scans, MX/SPF, subdomains without CDN, neighbours of found servers; with a key: "
+                                 "SecurityTrails, Shodan, Censys, FOFA... CONFIRMED means that the server sends the same "
+                                 "page as the CDN. A server that is open to the CDN only cannot be proven from here; its "
+                                 "old address is listed separately. Keys: origin_keys.conf. Default: off."))
     g_active.add_argument("-ov", "--origin-verbose", action="store_true",
                           help=t("Origin keşfini ADIM ADIM göster (gidişat): fingerprint, her kaynak, "
                                  "her aday IP ve skoru, CDN elemesi. --origin'i otomatik açar.",
                                  "Show origin discovery STEP BY STEP (progress): fingerprint, each "
                                  "source, each candidate IP and its score, CDN filtering. Auto-enables "
                                  "--origin."))
+    g_active.add_argument("--origin-hosts", type=int, default=30, metavar="N",
+                          help=t("Origin'i aranacak, CDN arkasındaki en fazla host sayısı (apex ve www önce, sonra canlı "
+                                 "subdomain'ler). Varsayılan: 30.",
+                                 "Largest number of hosts behind a CDN whose origin is searched (apex and www first, then "
+                                 "living subdomains). Default: 30."))
     g_active.add_argument("--no-asn-scan", action="store_true",
                           help=t("Origin keşfinde ASN/komşu /24 taramasını KAPAT. Varsayılan: açık "
                                  "(org'un IP bloğunu + bulunan origin'lerin /24 komşularını tarar — "
@@ -705,6 +715,18 @@ def build_parser():
                               "Authenticated-scan cookie (Cookie header shortcut). E.g. "
                               "--cookie 'session=abc; token=xyz'. Like -H, sent only to the target "
                               "apex+subdomains (scope-gated, does not leak to third parties)."))
+    g_net.add_argument("--cf-browser", action="store_true",
+                       help=t("Cloudflare onay kutusu çıkaran sitelerde: görünür bir Chrome penceresi açılır, kutuyu SEN işaretlersin, tarama "
+                              "o oturumun çereziyle (yalnızca cf_clearance) devam eder. Çerez ortada biterse pencere yeniden açılır ve bekleyen "
+                              "istekler tekrar gönderilir. Kutuyu script çözmez. Masaüstü ve Chrome/Chromium gerekir.",
+                              "For sites where Cloudflare asks to tick a box: a visible Chrome window opens, YOU tick the box, the scan goes on "
+                              "with the cookie of that visit (cf_clearance only). When it ends, the window opens again and the waiting requests "
+                              "are repeated. The script does not solve anything. Needs a desktop and Chrome/Chromium."))
+    g_net.add_argument("--cf-wait", type=float, default=None, metavar=t("DAKİKA", "MINUTES"),
+                       help=t("--cf-browser: kutuyu işaretlemen için en fazla kaç dakika beklensin (varsayılan 5; 0.5 = 30 sn; 0 = sınırsız). "
+                              "Süre dolarsa tarama devam eder, pencere açık kalır. Tek başına verilirse --cf-browser'ı da açar.",
+                              "--cf-browser: how many minutes to wait for you at most (default 5; 0.5 = 30 s; 0 = no limit). After that the scan "
+                              "goes on and the window stays open. Given alone it switches --cf-browser on."))
     g_net.add_argument("--headers-file", metavar=t("DOSYA", "FILE"), default=None,
                        help=t("Authenticated-scan header'larını DOSYADAN oku (çok header için pratik: "
                               "IP/API-key/özel header'lar). Her satır 'Ad: Değer' (curl/Burp formatı); "
@@ -956,7 +978,11 @@ def main():
         "headless", "crawl_scope", "crawl_depth", "crawl_max", "katana_rate",
         "js_browser_dl", "crawl_mrs_mb",
 
-        "nuclei_severity", "no_supplychain_network", "no_historical_live")}
+        "nuclei_severity", "no_supplychain_network", "no_historical_live",
+        "js_verify_max", "check_hosts", "verify_secrets", "crawl_batch")}
+    # Whether there is a login or a key, not its value: a scan may go on with a new cookie after the old one expired.
+    _resume_flags.update({_k: bool(_gf(_k)) for _k in (
+        "cookie", "header", "headers_file", "api_shodan", "api_st", "api_chaos", "api_github")})
     _args_sig = _ckpt_mod.args_signature(domain, _resume_flags)
     _base_out = args.output or os.path.join(os.getcwd(), "outputs")
     _resume_dir = None
@@ -1300,6 +1326,26 @@ def main():
                         f"could match 'example.co'/'example.io'. Rejected (no host will match). "
                         f"Correct form: '*.example.com' (leading wildcard)."))
 
+    if args.cf_browser or args.cf_wait is not None:
+        if _js_har_mode and not _js_har_fetch:
+            prog.info(t("--cf-browser → --js-har offline modunda gerek yok (ağa istek atılmıyor)",
+                        "--cf-browser → not needed with --js-har offline (nothing is requested)"))
+        else:
+            from core import cf_gate
+            from core.runner import start_skip_listener as _listen, stop_skip_listener as _unlisten, reset_skip as _rs
+            if args.cf_wait is not None and not 0 <= args.cf_wait < 1e6:
+                prog.warn(t(f"--cf-wait {args.cf_wait:g} geçersiz → 5 dk kullanılıyor", f"--cf-wait {args.cf_wait:g} is not valid → using 5 minutes"))
+                args.cf_wait = None
+            if cf_gate.enable(5.0 if args.cf_wait is None else args.cf_wait, prog,
+                              lambda h: ds._host_in_scope(h) and (getattr(ds, "_scope_spec", None) is not None or h == domain or h.endswith("." + domain))):
+                _rs()
+                _listen(prog)
+                try:
+                    cf_gate.fresh(domain)       # the user has just started the scan and is still there
+                finally:
+                    _unlisten()
+                    _rs()
+
     _har_store = None
     if _js_har_mode:
 
@@ -1338,6 +1384,9 @@ def main():
                         _jcw(_cp, _body)
                 except Exception:
                     pass
+        from core.js_store import har_pages as _hpages
+        for _u, _po in _hpages(args.js_har, ds._host_in_scope):
+            ds.add("meta", f"js_page={_u.replace('|', '%7C')}|{_po}", "js_har_file")
         _html_seeded = 0
         for _hu in getattr(_har_store, "_html_urls", []):
             if ds.add("url", _hu, "js_har_html") is not None:
@@ -1390,7 +1439,7 @@ def main():
         try:
             from modules.active.har_analyzer import analyze_har_file as _ahf
             _hwild = getattr(ds, "_scope_spec", None) is None
-            _hctx = _ahf(args.js_har, domain, ds, ds._host_in_scope, _hwild)
+            _hctx = _ahf(args.js_har, domain, ds, ds._host_in_scope, _hwild, verify=_js_har_verify)
             if _hctx and _hctx.get("stats"):
                 _hst = _hctx["stats"]
                 if _hst.get("live_eps") or _hst.get("blocked_eps") or _hst.get("params"):
@@ -1403,6 +1452,9 @@ def main():
                         f"(method/status the browser already got in the HAR), {_hst['blocked_eps']} "
                         f"blocked, {_hst['params']} params, {_hst['subdomains']} subdomains "
                         f"(no network — endpoint verification behind CF)"))
+                if _hst.get("same_answer"):
+                    prog.info(t(f"🔎 --js-har-verify: {_hst['same_answer']} gözlem canlı sayılmadı (sunucu uydurma adlara da aynı yanıtı veriyor)",
+                                f"🔎 --js-har-verify: {_hst['same_answer']} observations not counted as live (the server gives made-up names the same answer)"))
         except Exception as _he:
             prog.warn(t(f"⚠ --js-har offline-verify atlandı: {_he}",
                         f"⚠ --js-har offline-verify skipped: {_he}"))
@@ -1581,7 +1633,7 @@ def main():
 
         if available_xtools and not _js_urls_mode and not ckpt.is_done("xtool"):
             prog.section(t("Dış Tool Entegrasyonu", "External Tool Integration"))
-            if args.headless and "katana" in available_xtools:
+            if args.headless and args.js_browser_dl and "katana" in available_xtools:
                 prog.info(t("🌐 HEADLESS mod açık: katana gerçek Chrome ile crawl edecek "
                             "(dinamik JS/SPA yakalar, daha yavaş). Chrome kurulu değilse katana "
                             "hata verir ama tarama çökmez — diğer araçlar normal çalışır.",
@@ -1645,6 +1697,16 @@ def main():
                     _js_store = None
 
         ckpt.mark_done("historical", ds)
+
+        if args.headless and not _js_urls_mode and not ckpt.is_done("browser"):
+            try:
+                from core.http_client import set_js_cache_dir as _sjc
+                _sjc(os.path.join(paths["raw"], ".js_cache"))
+                from modules.active.browser_pages import collect as _browser_collect
+                _browser_collect(domain, ds, prog, threads=args.threads)
+            except Exception as e:
+                prog.error(t(f"Tarayıcı adımı hatası: {e}", f"Browser step error: {e}"))
+        ckpt.mark_done("browser", ds)
 
         _js_done = ckpt.is_done("js_analysis")
 
@@ -1802,7 +1864,8 @@ def main():
         analysis = analyze(domain, ds, prog, threads=args.threads, raw_dir=paths["raw"],
                            deep_js_verify_done=_deep_verify_ran,
                            verify_secrets_flag=args.verify_secrets,
-                           js_verify_max=args.js_verify_max, js_verify_delay=args.js_verify_delay,
+                           js_verify_max=args.js_verify_max, max_hosts=args.check_hosts,
+                           js_verify_delay=args.js_verify_delay,
                            js_verify_max_delay=args.js_verify_max_delay,
                            run_takeover=not args.no_takeover,
                            run_exposure=not args.no_expose,
@@ -1812,7 +1875,7 @@ def main():
                            run_oob=args.oob, oob_server=args.oob_server, run_discover=args.discover,
                            run_cloud=args.cloud, run_bypass=args.bypass,
                            run_origin=args.origin, origin_verbose=args.origin_verbose,
-                           origin_asn_scan=not args.no_asn_scan,
+                           origin_asn_scan=not args.no_asn_scan, origin_hosts=args.origin_hosts,
                            perm_max=args.perm_max,
 
                            wildcard=_perm["wc"], wildcard_ips=_perm["wcips"],
@@ -1821,6 +1884,8 @@ def main():
                                      and not (ckpt.is_done("xtool") and bool(available_xtools))))
     finally:
         stop_skip_listener()
+        from core import cf_gate as _cfg
+        _cfg.disable()
 
         try:
             from core.http_client import set_cache_only as _sco_f, set_verify_suppress as _svs_f

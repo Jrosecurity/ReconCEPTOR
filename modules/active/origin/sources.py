@@ -1,256 +1,116 @@
+"""Services that need a key of the user. Same answers as in freesources: [(address, host or None, first year, last year)]."""
+import base64
+import json
+import re
+import time
+from urllib.parse import quote
 
-import json as _json
-from core.i18n import t
-import ipaddress
-from core.http_client import get_text
 from modules.active.origin import keys as _keys
+from modules.active.origin.freesources import _all_of, _fetch, _per_host
 
-def _valid_ip(ip):
+def _year(s):
+    return int(str(s)[:4]) if str(s or "")[:4].isdigit() else None
+
+def _json(url, timeout=20, **kw):
+    data = json.loads(_fetch(url, timeout, expect_json=True, **kw))
+    return data if isinstance(data, dict) else {"items": data}
+
+def _post(url, body, headers, timeout=20):
+    """POST with a JSON body; the services that moved to it answer nothing else."""
+    import urllib.error
+    import urllib.request
+    from core.ssl_context import make_ssl_context
+    from modules.active.origin.freesources import SourceError
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "Mozilla/5.0", **headers})
     try:
-        a = ipaddress.ip_address(str(ip))
-        return not (a.is_private or a.is_loopback or a.is_reserved or a.is_multicast)
-    except (ValueError, TypeError):
-        return False
+        with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context()) as r:
+            return json.loads(r.read(20_000_000))
+    except urllib.error.HTTPError as e:
+        raise SourceError(f"HTTP {e.code}")
+    except (OSError, ValueError) as e:
+        raise SourceError(type(e).__name__)
 
-def _uniq(ips):
-    out, seen = [], set()
-    for ip in ips:
-        ip = (ip or "").strip()
-        if ip and _valid_ip(ip) and ip not in seen:
-            seen.add(ip)
-            out.append(ip)
+def securitytrails(hosts, key):
+    def ask(host):
+        data = _json(f"https://api.securitytrails.com/v1/history/{host}/dns/a", headers={"APIKEY": key})
+        return [(v.get("ip"), host, _year(r.get("first_seen")), _year(r.get("last_seen"))) for r in data.get("records") or [] for v in r.get("values") or []]
+    return _per_host(ask, hosts[:3])            # 50 questions a month in the free plan
+
+def shodan(hosts, key):
+    def ask(q):
+        data = _json(f"https://api.shodan.io/shodan/host/search?key={key}&query={quote(q)}", timeout=30)
+        return [(m.get("ip_str"), None, None, None) for m in data.get("matches") or []]
+    return _all_of([lambda: ask(f'ssl:"{hosts[0]}"'), lambda: ask(f"hostname:{hosts[0]}")])
+
+def _all_ips(o):
+    if isinstance(o, dict):
+        return ([o["ip"]] if isinstance(o.get("ip"), str) else []) + [x for v in o.values() for x in _all_ips(v)]
+    return [x for v in o for x in _all_ips(v)] if isinstance(o, list) else []
+
+def censys_platform(hosts, key):
+    """The API of the Censys Platform; the older search.censys.io was announced to end in 2026."""
+    org = _keys.get("CENSYS_ORG_ID")
+    data = _post("https://api.platform.censys.io/v3/global/search/query" + (f"?organization_id={quote(org)}" if org else ""),
+                 {"query": f'host.services.cert.names: "{hosts[0]}"', "page_size": 100, "fields": ["host.ip"]}, {"Authorization": f"Bearer {key}"})
+    return [(ip, None, None, None) for ip in _all_ips((data.get("result") or {}).get("hits") or [])]
+
+def censys_legacy(hosts, key):
+    auth = base64.b64encode(f"{key}:{_keys.get('CENSYS_API_SECRET')}".encode()).decode()
+    data = _json(f"https://search.censys.io/api/v2/hosts/search?q=services.tls.certificates.leaf_data.names:{hosts[0]}&per_page=50", headers={"Authorization": f"Basic {auth}"})
+    return [(h.get("ip"), None, None, None) for h in (data.get("result") or {}).get("hits") or []]
+
+def zoomeye(hosts, key):
+    q = base64.b64encode(f'ssl="{hosts[0]}" || hostname="{hosts[0]}"'.encode()).decode()
+    data = _post("https://api.zoomeye.ai/v2/search", {"qbase64": q, "page": 1, "pagesize": 50}, {"API-KEY": key})
+    return [(ip, None, None, None) for ip in _all_ips(data.get("data") or [])]
+
+def fofa(hosts, key):
+    q = quote(base64.b64encode(f'cert="{hosts[0]}" || domain="{hosts[0]}"'.encode()).decode())
+    mail = _keys.get("FOFA_EMAIL")              # not needed any more, but still accepted
+    data = _json(f"https://fofa.info/api/v1/search/all?key={key}" + (f"&email={quote(mail)}" if mail else "") + f"&qbase64={q}&fields=ip,host&size=100")
+    if data.get("error"):
+        from modules.active.origin.freesources import SourceError
+        raise SourceError(str(data.get("errmsg"))[:60])
+    return [(row[0] if isinstance(row, list) else row, None, None, None) for row in data.get("results") or []]
+
+def virustotal(hosts, key):
+    def ask(host):
+        data = _json(f"https://www.virustotal.com/api/v3/domains/{host}/resolutions?limit=40", headers={"x-apikey": key})
+        rows = [i.get("attributes") or {} for i in data.get("data") or []]
+        return [(a.get("ip_address"), host, None, time.gmtime(a["date"]).tm_year if a.get("date") else None) for a in rows]
+    return _per_host(ask, hosts[:4])            # 4 questions a minute in the free plan
+
+def leakix(hosts, key):
+    data = _json(f"https://leakix.net/domain/{hosts[0]}", headers={"api-key": key, "Accept": "application/json"})
+    return [(e.get("ip"), None, None, None) for kind in ("Services", "Leaks") for e in data.get(kind) or []]
+
+def whoisxml(hosts, key):
+    data = _post("https://dns-history.whoisxmlapi.com/api/v1", {"apiKey": key, "searchType": "forward", "recordType": "a", "domainName": hosts[0]}, {})
+    return [(ip, hosts[0], None, None) for ip in _all_ips(data) + _strings(data)]
+
+def _strings(o):
+    """Every text that is an address, whatever the field is called."""
+    return re.findall(r'"((?:\d{1,3}\.){3}\d{1,3})"', json.dumps(o))
+
+# name -> (function, key, second key that must be there)
+KEYED = {
+    "securitytrails": (securitytrails, "SECURITYTRAILS_API_KEY", None),
+    "shodan": (shodan, "SHODAN_API_KEY", None),
+    "censys": (censys_platform, "CENSYS_PLATFORM_TOKEN", None),
+    "censys-legacy": (censys_legacy, "CENSYS_API_ID", "CENSYS_API_SECRET"),
+    "zoomeye": (zoomeye, "ZOOMEYE_API_KEY", None),
+    "fofa": (fofa, "FOFA_KEY", None),
+    "virustotal": (virustotal, "VIRUSTOTAL_API_KEY", None),
+    "leakix": (leakix, "LEAKIX_API_KEY", None),
+    "whoisxml": (whoisxml, "WHOISXML_API_KEY", None),
+}
+
+def with_keys():
+    """[(name, function(hosts))] of the services for which the user has a key."""
+    out = []
+    for name, (fn, key, other) in KEYED.items():
+        value = _keys.get(key) or (_keys.get("FOFA_API_KEY") if key == "FOFA_KEY" else None)
+        if value and (not other or _keys.get(other)):
+            out.append((name, lambda hosts, fn=fn, value=value: fn(hosts, value)))
     return out
-
-def securitytrails_historical(domain, timeout=15):
-    key = _keys.get("SECURITYTRAILS_API_KEY")
-    if not key:
-        return []
-    try:
-        url = f"https://api.securitytrails.com/v1/history/{domain}/dns/a?apikey={key}"
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        for rec in (data.get("records", []) or []):
-            for v in (rec.get("values", []) or []):
-                ip = v.get("ip")
-                if ip:
-                    ips.append(ip)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-def shodan_ssl_search(domain, timeout=15):
-    key = _keys.get("SHODAN_API_KEY")
-    if not key:
-        return []
-    try:
-        q = f"ssl.cert.subject.cn:{domain}"
-        url = (f"https://api.shodan.io/shodan/host/search?key={key}"
-               f"&query={q}")
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        return _uniq(m.get("ip_str") for m in (data.get("matches", []) or []))
-    except Exception:
-        return []
-
-def shodan_hostname_search(domain, timeout=15):
-    key = _keys.get("SHODAN_API_KEY")
-    if not key:
-        return []
-    try:
-        url = (f"https://api.shodan.io/shodan/host/search?key={key}"
-               f"&query=hostname:{domain}")
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        return _uniq(m.get("ip_str") for m in (data.get("matches", []) or []))
-    except Exception:
-        return []
-
-def censys_cert_search(domain, timeout=15):
-    api_id = _keys.get("CENSYS_API_ID")
-    api_secret = _keys.get("CENSYS_API_SECRET")
-    if not api_id or not api_secret:
-        return []
-    try:
-        import base64
-        auth = base64.b64encode(f"{api_id}:{api_secret}".encode()).decode()
-        url = (f"https://search.censys.io/api/v2/hosts/search?q="
-               f"services.tls.certificates.leaf_data.subject.common_name:{domain}&per_page=50")
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True,
-                       headers={"Authorization": f"Basic {auth}"})
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        hits = (data.get("result", {}) or {}).get("hits", []) or []
-        return _uniq(h.get("ip") for h in hits)
-    except Exception:
-        return []
-
-def zoomeye_search(domain, timeout=15):
-    key = _keys.get("ZOOMEYE_API_KEY")
-    if not key:
-        return []
-    try:
-        url = f"https://api.zoomeye.org/host/search?query=hostname:{domain}"
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True,
-                       headers={"API-KEY": key})
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        for m in (data.get("matches", []) or []):
-            ip = m.get("ip")
-            if isinstance(ip, list):
-                ips.extend(ip)
-            elif ip:
-                ips.append(ip)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-def fofa_search(domain, timeout=15):
-    email = _keys.get("FOFA_EMAIL")
-    key = _keys.get("FOFA_KEY") or _keys.get("FOFA_API_KEY")
-    if not email or not key:
-        return []
-    try:
-        import base64
-        query = base64.b64encode(f'domain="{domain}"'.encode()).decode()
-        url = (f"https://fofa.info/api/v1/search/all?email={email}&key={key}"
-               f"&qbase64={query}&fields=ip&size=100")
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        return _uniq(row[0] if isinstance(row, list) else row
-                     for row in (data.get("results", []) or []))
-    except Exception:
-        return []
-
-def virustotal_resolutions(domain, timeout=15):
-    key = _keys.get("VIRUSTOTAL_API_KEY")
-    if not key:
-        return []
-    try:
-        url = f"https://www.virustotal.com/api/v3/domains/{domain}/resolutions?limit=40"
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True,
-                       headers={"x-apikey": key})
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        for item in (data.get("data", []) or []):
-            attr = item.get("attributes", {}) if isinstance(item, dict) else {}
-            ip = attr.get("ip_address")
-            if ip:
-                ips.append(ip)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-def netlas_search(domain, timeout=15):
-    key = _keys.get("NETLAS_API_KEY")
-    if not key:
-        return []
-    try:
-        url = f"https://app.netlas.io/api/responses/?q=domain:{domain}&limit=50"
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True,
-                       headers={"X-API-Key": key})
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        items = data.get("items", []) if isinstance(data, dict) else []
-        for it in (items or []):
-            d = it.get("data", {}) if isinstance(it, dict) else {}
-            ip = d.get("ip")
-            if not ip:
-                h = str(d.get("host", ""))
-                ip = h if _valid_ip(h) else None
-            if ip:
-                ips.append(ip)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-def leakix_search(domain, timeout=15):
-    key = _keys.get("LEAKIX_API_KEY")
-    if not key:
-        return []
-    try:
-        url = f"https://leakix.net/api/subdomains/{domain}"
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True,
-                       headers={"api-key": key, "Accept": "application/json"})
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        rows = data if isinstance(data, list) else data.get("subdomains", [])
-        for r in (rows or []):
-            if not isinstance(r, dict):
-                continue
-            ip = r.get("ip")
-            if ip:
-                ips.append(ip)
-            for ip2 in (r.get("distinct_ips", []) or []):
-                ips.append(ip2)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-def whoisxml_history(domain, timeout=15):
-    key = _keys.get("WHOISXML_API_KEY")
-    if not key:
-        return []
-    try:
-        url = (f"https://www.whoisxmlapi.com/whoisserver/DNSService?apiKey={key}"
-               f"&domainName={domain}&type=A&outputFormat=JSON")
-        raw = get_text(url, timeout=timeout, retries=2, expect_json=True)
-        if not raw:
-            return []
-        data = _json.loads(raw)
-        ips = []
-        rec = data.get("DNSData", {}) if isinstance(data, dict) else {}
-        for r in (rec.get("dnsRecords", []) or []):
-            if isinstance(r, dict):
-                ip = r.get("address") or r.get("ip")
-                if ip:
-                    ips.append(ip)
-        return _uniq(ips)
-    except Exception:
-        return []
-
-ALL_SOURCES = [
-    ("securitytrails-historical", securitytrails_historical),
-    ("shodan-ssl", shodan_ssl_search),
-    ("shodan-hostname", shodan_hostname_search),
-    ("censys-cert", censys_cert_search),
-    ("zoomeye", zoomeye_search),
-    ("fofa", fofa_search),
-    ("virustotal", virustotal_resolutions),
-    ("netlas", netlas_search),
-    ("leakix", leakix_search),
-    ("whoisxml", whoisxml_history),
-]
-
-def collect_from_sources(domain, progress=None):
-    found = {}
-    for name, fn in ALL_SOURCES:
-        try:
-            ips = fn(domain)
-        except Exception:
-            ips = []
-        for ip in ips:
-            found.setdefault(ip, set()).add(name)
-        if ips and progress is not None:
-            try:
-                progress.info(t(f"origin: {name} → {len(ips)} aday", f"origin: {name} → {len(ips)} candidates"))
-            except Exception:
-                pass
-    return found

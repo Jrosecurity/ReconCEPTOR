@@ -3,7 +3,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os as _os
 from urllib.parse import urlparse as _urlparse
-from core.url_constructor import fill_placeholders, options_only
+from core.url_constructor import fill_placeholders, hands_off, options_only
 from core.i18n import t
 from core.logger import log_exception
 from core.runner import skip_requested, reset_skip
@@ -12,14 +12,10 @@ from modules.active import analyzer
 from modules.active.analyzer import _canon_target
 from modules.active.live_judge import Judge, hosts_of
 from core.url_constructor import is_cdn_or_static_host
-from core.normalizer import origin_of, safe_host, source_target
+from core.normalizer import origin_of, page_origins, safe_host, source_file, source_target
 
 def _host_of(url):
-    try:
-        u = url[6:] if url.startswith("[dyn] ") else url
-        return (_urlparse(u).hostname or "").lower()
-    except Exception:
-        return ""
+    return safe_host(url) if "//" in (url or "") else ""
 
 def _bare(h):
     return (_urlparse(_origin(h)).hostname or "").lower()
@@ -69,6 +65,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     seen_abs = set()
 
     known_ep_norms = set()
+    later = set()               # already in the list of js_endpoint_verify: asked there, not twice
     try:
         for v in datastore.get_values("meta"):
             if v.startswith("js_endpoint="):
@@ -124,6 +121,8 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                                        "[next-action]")):
                 continue
 
+            if hands_off(url_or_path):          # left to the OPTIONS-only stage as well
+                continue
             _tpl_path = url_or_path
             if "{}" in url_or_path:
                 _rel = "[relative] " if url_or_path.startswith("[relative] ") else ""
@@ -157,6 +156,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                 except Exception:
                     continue
                 if _norm_path_dedup(_pr.path) in known_ep_norms or _tpl_path in known_ep_norms:
+                    later.add(_tpl_path)
                     continue
                 key = ("absu", url_or_path)
                 if key not in seen_route:
@@ -170,6 +170,7 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
                     continue
                 _np = url_or_path.split("#", 1)[0]
                 if _norm_path_dedup(_np) in known_ep_norms or _norm_path_dedup(_tpl_path) in known_ep_norms:
+                    later.add(_tpl_path)
                     continue
                 key = ("absp", _np, safe_host(src_js))
                 if key not in seen_route:
@@ -232,10 +233,11 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
     live = []
     live_lock = threading.Lock()
 
+    _pages = page_origins(datastore.get_values("meta"))
+
     def _host_pool(src_js):
-        sh = source_target(src_js)
         pool = []
-        for h in (sh, apex, www):
+        for h in (*(source_target(o) for o in _pages.get(source_file(src_js), ())), source_target(src_js), apex, www):
             if h and h not in pool:
 
                 try:
@@ -391,8 +393,8 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
         if full_url in seen_live:
             continue
         seen_live.add(full_url)
-        safe_url = _origin(full_url).replace("|", "%7C")[:250]
-        safe_src = (src_js or "-").replace("|", "%7C")[:200]
+        safe_url = _origin(full_url).replace("|", "%7C")
+        safe_src = (src_js or "-").replace("|", "%7C")
         meta_val = "js_candidate_live=%d|%s|%s|%s" % (status, safe_url, safe_src, pattern)
         try:
             if datastore.add("meta", meta_val, pname) is not None:
@@ -402,10 +404,10 @@ def verify_deep_js_candidates(datastore, progress, domain, threads=8,
 
     try:
         progress.finish(pname, "ok" if emitted else "empty",
-                        t("%d canlı endpoint doğrulandı (%d route, %d probe)" % (
-                            emitted, len(routes), probe_count[0]),
-                          "%d live endpoints verified (%d routes, %d probes)" % (
-                            emitted, len(routes), probe_count[0])))
+                        t("%d canlı: yalnızca bu adıma kalan %d adres soruldu (%d probe) · %d adres js_endpoint_verify adımında doğrulanacak" % (
+                            emitted, len(routes), probe_count[0], len(later)),
+                          "%d live: only the %d addresses left for this step were asked (%d probes) · %d addresses are verified by js_endpoint_verify" % (
+                            emitted, len(routes), probe_count[0], len(later))))
     except Exception:
         pass
 

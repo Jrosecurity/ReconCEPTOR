@@ -1,5 +1,6 @@
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from core.runner import skip_requested, reset_skip
 
 try:
@@ -134,61 +135,52 @@ _SPF_VENDORS = {
     "stspg-customer.com": "Statuspage",
 }
 
-def _resolve_txt(name, timeout=6):
+_FAILED = set()         # (name, type) without an answer: timeout, SERVFAIL. Nothing is known then, "missing" would be wrong.
+
+def _resolve(name, rdtype, timeout=6):
     if not _HAS_DNS or not name:
         return []
-    out = []
-    try:
-        res = _dnsresolver.Resolver()
-        res.lifetime = res.timeout = timeout
-        for rec in res.resolve(name, "TXT"):
-            if hasattr(rec, "strings"):
+    _FAILED.discard((name, rdtype))
+    for last in (False, True):
+        try:
+            res = _dnsresolver.Resolver()
+            res.lifetime = res.timeout = timeout
+            return list(res.resolve(name, rdtype))
+        except (_dnsresolver.NXDOMAIN, _dnsresolver.NoAnswer):
+            return []
+        except Exception:
+            if last:
+                _FAILED.add((name, rdtype))
+    return []
 
-                txt = b"".join(rec.strings).decode("utf-8", "replace")
-            else:
-                txt = str(rec).strip('"')
-            if txt:
-                out.append(txt)
-    except Exception:
-        pass
+def _resolve_txt(name, timeout=6):
+    out = []
+    for rec in _resolve(name, "TXT", timeout):
+        txt = b"".join(rec.strings).decode("utf-8", "replace") if hasattr(rec, "strings") else str(rec).strip('"')
+        if txt:
+            out.append(txt)
     return out
 
 def _resolve_generic(name, rdtype, timeout=6):
-    if not _HAS_DNS or not name:
-        return []
-    try:
-        res = _dnsresolver.Resolver()
-        res.lifetime = res.timeout = timeout
-        return [str(r).strip() for r in res.resolve(name, rdtype)]
-    except Exception:
-        return []
+    return [str(r).strip() for r in _resolve(name, rdtype, timeout)]
 
-def _has_record(name, rdtype, timeout=6):
-    if not _HAS_DNS or not name:
-        return False
-    try:
-        res = _dnsresolver.Resolver()
-        res.lifetime = res.timeout = timeout
-        return len(list(res.resolve(name, rdtype))) > 0
-    except Exception:
-        return False
+def _failed(name, rdtype="TXT"):
+    return (name, rdtype) in _FAILED
+
+def _dkim_key(txt):
+    """True for a DKIM record with a key; "p=" without a value means that the key was revoked."""
+    m = re.search(r"(?:^|;)\s*p\s*=\s*([A-Za-z0-9+/=\s]*)", txt)
+    return bool(m and len(m.group(1).strip()) > 40)
 
 def _scan_dkim_selectors(apex, timeout=5, limit=None):
-    found = []
     sels = _COMMON_DKIM_SELECTORS if limit is None else _COMMON_DKIM_SELECTORS[:limit]
-    for sel in sels:
-        if skip_requested():
-            break
-        recs = _resolve_txt(f"{sel}._domainkey.{apex}", timeout=timeout)
-        if not recs:
-            continue
 
-        for txt in recs:
-            low = txt.lower()
-            if ("v=dkim" in low) or ("k=" in low and "p=" in low) or ("p=" in low and len(txt) > 100):
-                found.append(sel)
-                break
-    return found
+    def _has_key(sel):
+        return not skip_requested() and any(map(_dkim_key, _resolve_txt(f"{sel}._domainkey.{apex}", timeout=timeout)))
+    if _has_key("zz9-no-such-selector"):        # a wildcard record answers for every name
+        return []
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        return [s for s, ok in zip(sels, pool.map(_has_key, sels)) if ok]
 
 def classify_txt(txt_records):
     services, marketplace, spf_records = [], [], []
@@ -201,7 +193,9 @@ def classify_txt(txt_records):
             continue
 
         matched = False
-        for prefix, (svc, hint) in _VERIFY_TOKENS.items():
+        # name=value without spaces; "shopify.com is our partner" is only a sentence
+        is_token = re.fullmatch(r"[^\s=:]+\s*[=:]\s*\S+|mandrill_verify\.\S+", low)
+        for prefix, (svc, hint) in _VERIFY_TOKENS.items() if is_token else ():
 
             if low.startswith(prefix) or low.startswith(prefix + "=") or low.startswith(prefix + ":"):
                 if (svc, hint) not in [(s["service"], s["hint"]) for s in services]:
@@ -241,13 +235,15 @@ def parse_spf(spf_text):
         n = 0
         for tok in low_spf.split():
             s = _strip_qual(tok)
-            if s == mech or s.startswith(mech + ":"):
+            if s.split("/")[0] == mech or s.startswith(mech + ":"):
                 n += 1
         return n
     mx_count = _mech_count(low, "mx")
     ptr_count = _mech_count(low, "ptr")
 
     a_bare = sum(1 for _t in low.split() if (_t[1:] if _t[:1] in "+-~?" else _t).split("/")[0] == "a")
+    if all_qual:
+        redirect = []               # ignored next to "all" (RFC 7208, 6.1)
     lookups = len(includes) + len(redirect) + len(a_mech) + a_bare + len(exists) + mx_count + ptr_count
     vendors = []
     for inc in includes + redirect:
@@ -262,7 +258,7 @@ def parse_spf(spf_text):
 def _spf_chain(domain, seen=None, depth=0, max_depth=3):
     if seen is None:
         seen = set()
-    agg = {"ip4": set(), "ip6": set(), "includes": set(), "vendors": set()}
+    agg = {"ip4": set(), "ip6": set(), "includes": set(), "vendors": set(), "lookups": 0}
     if depth > max_depth or not domain or domain in seen:
         return agg
     seen.add(domain)
@@ -270,6 +266,7 @@ def _spf_chain(domain, seen=None, depth=0, max_depth=3):
         if not txt.lower().startswith("v=spf1"):
             continue
         p = parse_spf(txt)
+        agg["lookups"] += p.get("lookups", 0)       # the limit of 10 counts the included records as well
         agg["ip4"].update(p.get("ip4", []))
         agg["ip6"].update(p.get("ip6", []))
         agg["vendors"].update(p.get("vendors", []))
@@ -277,6 +274,7 @@ def _spf_chain(domain, seen=None, depth=0, max_depth=3):
             agg["includes"].add(inc)
             if len(seen) < 30:
                 sub = _spf_chain(inc, seen, depth + 1, max_depth)
+                agg["lookups"] += sub["lookups"]
                 agg["ip4"].update(sub["ip4"]); agg["ip6"].update(sub["ip6"])
                 agg["includes"].update(sub["includes"]); agg["vendors"].update(sub["vendors"])
     return agg
@@ -302,7 +300,14 @@ def parse_dmarc(domain, timeout=6):
 def _derive_org(domain):
     if not domain:
         return ""
-    parts = domain.lower().lstrip("*.").split(".")
+    try:
+        from modules.active.takeover import _registrable_apex
+        apex = _registrable_apex(domain)        # acme for app.eu.acme.com, not app or eu
+        if apex:
+            return re.sub(r"[^a-z0-9\-]", "", apex.lower().split(".")[0])       # also for shop.com and x.com
+    except Exception:
+        pass
+    parts = domain.lower().lstrip("*.").split(".")[:-1]         # never the "com"
 
     _skip = {"www", "mail", "api", "app", "apps", "m", "web", "portal", "shop", "store",
              "blog", "docs", "help", "support", "cdn", "static", "assets", "images", "img"}
@@ -357,7 +362,9 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
                     datastore.add("meta", f"dnsintel=takeover_ext|{svc['service']}|{hint_sub}", pname)
                 n_takeover += 1
 
-        if not cls["spf"]:
+        if not cls["spf"] and _failed(apex):
+            pass
+        elif not cls["spf"]:
 
             datastore.add("meta", "dnsintel=spf_missing|none|", pname)
         else:
@@ -373,7 +380,7 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
                     datastore.add("meta", f"dnsintel=spf_infra|{len(all_ip)}|{','.join(all_ip[:20])}", pname)
 
                 aq = p.get("all_qual")
-                lk = p.get("lookups", 0)
+                lk = max(p.get("lookups", 0), chain["lookups"])
                 if aq in ("+all", "?all") or lk > 10:
                     datastore.add("meta", f"dnsintel=spf_weak|{aq or 'none'}|{lk}", pname)
                 else:
@@ -381,7 +388,9 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
                     datastore.add("meta", f"dnsintel=spf_ok|{aq or 'default'}|{lk}", pname)
 
         dm = parse_dmarc(apex)
-        if not dm.get("present"):
+        if not dm.get("present") and _failed("_dmarc." + apex):
+            pass
+        elif not dm.get("present"):
             datastore.add("meta", "dnsintel=dmarc_missing|none|", pname)
         else:
             pol = dm.get("policy", "none")
@@ -409,7 +418,9 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
             datastore.add("meta", f"dnsintel=parked|{','.join(cls['marketplace'][:5])}|", pname)
 
         caa_recs = _resolve_generic(apex, "CAA")
-        if not caa_recs:
+        if not caa_recs and _failed(apex, "CAA"):
+            pass
+        elif not caa_recs:
             datastore.add("meta", "dnsintel=caa|missing|", pname)
         else:
             issuers = set()
@@ -431,7 +442,7 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
         if mtasts and any("v=stsv1" in t.lower() for t in mtasts):
             _rec = next((t for t in mtasts if "v=stsv1" in t.lower()), mtasts[0])
             datastore.add("meta", f"dnsintel=mta_sts|present|{_rec[:80]}", pname)
-        else:
+        elif not _failed(f"_mta-sts.{apex}"):
             datastore.add("meta", "dnsintel=mta_sts|missing|", pname)
 
         tlsrpt = _resolve_txt(f"_smtp._tls.{apex}")
@@ -449,14 +460,13 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
                           f"dnsintel=bimi|present|{(_logo.group(1) if _logo else '')}|{(_vmc.group(1) if _vmc else '')}",
                           pname)
 
-        dkim_found = _scan_dkim_selectors(apex, timeout=4, limit=12)
+        dkim_found = _scan_dkim_selectors(apex, timeout=4)
         if dkim_found:
             datastore.add("meta", f"dnsintel=dkim|found|{','.join(dkim_found[:5])}", pname)
 
-        dnssec_on = _has_record(apex, "DNSKEY")
-        if dnssec_on:
+        if _resolve(apex, "DS") or _resolve(apex, "DNSKEY"):
             datastore.add("meta", "dnsintel=dnssec|enabled|", pname)
-        else:
+        elif not (_failed(apex, "DS") or _failed(apex, "DNSKEY")):
             datastore.add("meta", "dnsintel=dnssec|disabled|", pname)
 
         ns_list = _resolve_generic(apex, "NS")
@@ -498,7 +508,9 @@ def analyze_dns_intel(domain, datastore, progress, scope_check=None):
         try:
             progress.finish(pname, "done",
                             t(f"{n_saas} SaaS, {n_takeover} takeover yüzeyi",
-                              f"{n_saas} SaaS, {n_takeover} takeover surfaces"))
+                              f"{n_saas} SaaS, {n_takeover} takeover surfaces")
+                            + (t(f" · {len(_FAILED)} DNS sorgusu yanıtsız (eksik sayılmadı)",
+                                 f" · {len(_FAILED)} DNS queries without an answer (not reported as missing)") if _FAILED else ""))
         except Exception:
             pass
     except Exception as e:

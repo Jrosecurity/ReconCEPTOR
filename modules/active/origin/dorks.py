@@ -1,5 +1,4 @@
 
-import base64
 from core.i18n import t
 import hashlib
 
@@ -13,11 +12,10 @@ def _target_favicon_hashes(domain, timeout=6):
             return out
         out["md5"] = hashlib.md5(body).hexdigest()
 
-        try:
-            import mmh3
-            out["mmh3"] = mmh3.hash(base64.encodebytes(body))
-        except Exception:
-            out["mmh3"] = None
+        from modules.passive.favicon import _is_valid_favicon, _mmh3_hash
+        if not _is_valid_favicon(body, "image/x-icon"):     # a page instead of an icon
+            return {"mmh3": None, "md5": None}
+        out["mmh3"] = _mmh3_hash(body)
     except Exception:
         pass
     return out
@@ -33,24 +31,24 @@ def build_dork_lines(domain, fp, timeout=6):
 
     if favs["mmh3"] is not None:
         lines.append(("Shodan  favicon", f'http.favicon.hash:{favs["mmh3"]}'))
-        lines.append(("Censys  favicon", f'services.http.response.favicons.shodan_hash: {favs["mmh3"]}'))
+        lines.append(("Censys  favicon", f'host.services.endpoints.http.favicons.hash_shodan: {favs["mmh3"]}'))
         lines.append(("ZoomEye favicon", f'iconhash:"{favs["mmh3"]}"'))
     if favs["md5"]:
-        lines.append(("Censys  favicon(md5)", f'services.http.response.favicons.md5_hash:"{favs["md5"]}"'))
+        lines.append(("Censys  favicon(md5)", f'host.services.endpoints.http.favicons.hash_md5: "{favs["md5"]}"'))
     if favs["mmh3"] is None and not favs["md5"]:
         lines.append(("Favicon", t("(favicon alınamadı — hedef /favicon.ico vermiyor)", "(favicon unavailable — target /favicon.ico returns nothing)")))
 
     if title:
         _tt = _q(title[:80])
         lines.append(("Shodan  title", f'http.title:"{_tt}"'))
-        lines.append(("Censys  title", f'services.http.response.html_title:"{_tt}"'))
+        lines.append(("Censys  title", f'host.services.endpoints.http.html_title: "{_tt}"'))
 
     if cn:
         c = _q(cn)
         lines.append(("Shodan  cert-CN", f'ssl.cert.subject.cn:"{c}"'))
-        lines.append(("Censys  cert-CN", f'services.tls.certificates.leaf_data.subject.common_name:"{c}"'))
+        lines.append(("Censys  cert-CN", f'host.services.cert.names: "{c}"'))
 
-    lines.append((t("Body    (manuel)", "Body    (manual)"), t('Shodan http.html:"<özgün satır>"  ·  Censys services.http.response.body:"<özgün satır>"', 'Shodan http.html:"<unique line>"  ·  Censys services.http.response.body:"<unique line>"')))
+    lines.append((t("Body    (manuel)", "Body    (manual)"), t('Shodan http.html:"<özgün satır>"  ·  Censys host.services.endpoints.http.body: "<özgün satır>"', 'Shodan http.html:"<unique line>"  ·  Censys host.services.endpoints.http.body: "<unique line>"')))
     lines.append(("", t("   → sayfadan özgün bir string seç: copyright satırı / GTM-ID / özel response header", "   → pick a unique string from the page: copyright line / GTM-ID / custom response header")))
 
     return lines

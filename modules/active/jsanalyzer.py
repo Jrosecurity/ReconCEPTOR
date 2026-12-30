@@ -1,4 +1,5 @@
 
+import json
 import re
 import base64
 import threading
@@ -11,14 +12,16 @@ from core.http_client import auth_active, get_text, _JS_MAX_BYTES, last_fetch_li
 from core.js_eval import JsEval
 from core.js_flow import Flow
 from core.js_parse import is_constant_rhs, plain_escapes, unescape, loaded_chunk_ids, webpack_chunk_files
+from core.js_readable import readable, unreadable
+from core import js_link
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
-from core.normalizer import safe_urlparse, safe_urljoin, safe_host
-from core.js_refs import (FIREWALL_PATH, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
+from core.normalizer import safe_urlparse, safe_urljoin, safe_host, origin_of, source_file
+from core.js_refs import (FIREWALL_PATH, code_in_attributes, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
                           refs_in_manifest)
 from core.js_store import _CHALLENGE_PAGE_RE
-from core.url_constructor import changes_state
+from core.url_constructor import changes_state, hands_off
 from core.url_constructor import (resolve_js_ref, extract_public_path,
                                   is_chunk_dir_junk, is_static_asset_url, classify_base_role)
 from modules.active.deep_js import _collect_base_urls
@@ -34,6 +37,7 @@ MAX_TOTAL_BYTES = 350_000_000
 SNIPPET = 100
 PER_FILE_CAP = {"logic": 6, "comment": 10, "hidden": 4, "sink": 12, "infra": 8, "dev": 4}
 
+_PEM_GAP = r"(?:\\[nr]?|[\s\"'`+,\[\]();])*"       # what may stand between two lines of a key: \n, quotes, +, commas
 HIGH_SECRETS = [
     ("AWS Access Key",      re.compile(r"\b((?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16})\b")),
     ("Google API Key",      re.compile(r"\b(AIza[0-9A-Za-z_\-]{35})(?![A-Za-z0-9_\-])")),
@@ -54,7 +58,11 @@ HIGH_SECRETS = [
     ("Firebase FCM",        re.compile(r"\b(AAAA[A-Za-z0-9_\-]{7}:[A-Za-z0-9_\-]{140})(?![A-Za-z0-9_\-])")),
 
     ("JWT",                 re.compile(r"(?<!pk\.)(?<!sk\.)\b(eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*)(?![A-Za-z0-9_\-])")),
-    ("Private Key",         re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)")),
+    # With key material behind it: libraries (jsencrypt, forge, jose) carry the bare header line.
+    ("Private Key",         re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----" + _PEM_GAP +
+                                       r"(?:[A-Z][\w\-]{3,20}:[^\n\\\"'`]{1,101}(?=[\n\\\"'`])" + _PEM_GAP + r"){0,8}[A-Za-z0-9+/=]{40,64})")),
+    ("Private Key (base64)", re.compile(r"(?<![A-Za-z0-9+/])(MII[A-Za-z0-9+/]{3}IBA(?:A[JK]|DANBgkqhkiG9w0BAQEFAASC)[A-Za-z0-9+/]{60,120}"
+                                        r"|MI[GHI][A-Za-z0-9+/]{1,2}AgEAMB[AM]GByqGSM49AgEG[A-Za-z0-9+/]{40,120})")),
 
     ("OpenAI Key",          re.compile(r"\b(sk-(?!ant-)(?:(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{30,}|[A-Za-z0-9]{40,}))(?![A-Za-z0-9_\-])")),
 
@@ -242,12 +250,17 @@ _ENDPOINT_JUNK = re.compile(
     r"(?i)(\.(css|scss|less|png|jpe?g|gif|svg|webp|avif|bmp|ico|tiff?|"
     r"woff2?|ttf|eot|otf|map|mjs|cjs|js|"
     r"mp4|webm|wav|mp3|m4a|aac|ogg|oga|flac|mov|avi|mkv|opus|3gp|wmv|flv)(\?|#|$)|"
-    r"^(?!.*(?:/api/|/rest/|/v\d+/|/exports?/|/reports?/|/downloads?/|/backups?/)).*\.(pdf|zip|gz|tar|rar)(\?|#|$)|"
 
     r"(?:^|/)(?:manifest|asset-manifest|ngsw|browserconfig|tsconfig|package(?:-lock)?|composer|bower|"
     r"webmanifest)\.json(\?|#|$)|"
     r"^(?!.*/api/).*/(?:locales?|i18n|lang|langs|translations?|messages)/[^/]*\.json(\?|#|$)|"
     r"^/+$|;\s*charset=|^\d+$|node_modules|\$\{)")
+
+# A brochure is no endpoint; a PDF that the code asks for is one, and an archive always is.
+_PDF_JUNK = re.compile(r"(?i)^(?!.*(?:/api/|/rest/|/v\d+/|/exports?/|/reports?/|/downloads?/|/backups?/)).*\.pdf(?:\?|#|$)")
+
+def _is_no_address(ep, asked=False):
+    return bool(_ENDPOINT_JUNK.search(ep) or not asked and _PDF_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep))
 
 _KNOWN_MIME_SUB = frozenset({
     "json", "xml", "html", "plain", "css", "javascript", "x-javascript", "ecmascript",
@@ -491,6 +504,11 @@ def _built_strings(js):
             asked = flow.out if flow else []
         old = {x for _pos, x, is_request in js.found if is_request}
         js.found = js.found + [(pos, x, True) for pos, x in asked if x not in old]
+        try:
+            _ends = {x.split("?")[0].rsplit("/", 1)[-1] for _pos, x, _r in js.found}
+            js.found += [(pos, "/" + x, True) for pos, x in flow.words() if x.split("?")[0] not in _ends] if flow else []
+        except Exception:
+            log_exception("js_flow: requests for single words could not be read")
         js.found += _general_forms(js)
     return js.found
 
@@ -806,6 +824,44 @@ def _harvest_emails(text, domain, datastore, lock):
 INLINE_SCRIPT = re.compile(r"<script(?![^>]*(?<![\w-])src\s*=)([^>]*)>(.*?)</script>", re.I | re.S)
 _JSON_BLOCK_TYPE = re.compile(r'type\s*=\s*["\']application/json["\']', re.I)
 
+def _needed_text(pattern):
+    """The longest text (lower case) without which the pattern cannot match, "" if there is none."""
+    try:
+        from re import _constants as C, _parser as P
+    except ImportError:             # Python < 3.11
+        import sre_constants as C, sre_parse as P
+    best = [""]
+
+    def walk(items):
+        run = ""
+        for op, arg in items:
+            if op is C.LITERAL:
+                run += chr(arg).lower()
+                best[0] = max(best[0], run, key=len)
+                continue
+            run = ""
+            if op is C.SUBPATTERN:
+                walk(arg[3])
+            elif op in (C.MAX_REPEAT, C.MIN_REPEAT) and arg[0] > 0:
+                walk(arg[2])
+    try:
+        walk(P.parse(pattern.pattern, pattern.flags & ~C.SRE_FLAG_UNICODE | C.SRE_FLAG_UNICODE))
+    except Exception:
+        return ""
+    return best[0]
+
+_NEEDED = {}
+
+def _possible(patterns, low):
+    """The (label, pattern) pairs that can match a text: 130 patterns are searched in every file, most need a word that is not in it.
+    low: the text in lower case."""
+    for label, pat in patterns:
+        need = _NEEDED.get(pat)
+        if need is None:
+            need = _NEEDED[pat] = _needed_text(pat)
+        if need in low:
+            yield label, pat
+
 def _is_abs_scheme(s: str) -> bool:
     return s.lower().startswith(("http://", "https://", "ws://", "wss://"))
 
@@ -863,16 +919,21 @@ def _decode_inline_map(ref):
         return ""
     return txt if _is_sourcemap(txt) else ""
 
+def _map_text(text):
+    """Without the BOM and the )]}' line that some servers put in front of JSON (the source map standard allows it)."""
+    text = (text or "").lstrip("\ufeff").lstrip()
+    return text.partition("\n")[2] if text.startswith(")]}") else text
+
 def _is_sourcemap(text):
     if not text or len(text) < 30:
         return False
-    text = text.lstrip("\ufeff")
+    text = _map_text(text)
     if '"mappings"' not in text or '"sources"' not in text or '"version"' not in text:
         return False
     try:
         import json as _json
         d = _json.loads(text)
-        return isinstance(d, dict) and "mappings" in d and "sources" in d
+        return isinstance(d, dict) and ("mappings" in d and "sources" in d or isinstance(d.get("sections"), list))
     except Exception:
         return False
 
@@ -890,7 +951,7 @@ def _libs_from_sourcemap(map_text):
     out = {}
     try:
         import json as _json
-        d = _json.loads((map_text or "").lstrip("﻿"))
+        d = _json.loads(_map_text(map_text))
         srcs = d.get("sources") or []
         contents = d.get("sourcesContent") or []
         if not isinstance(srcs, list):
@@ -957,7 +1018,7 @@ def _app_sources(map_text, part=2_000_000, cap=40_000_000):
     out, buf, size, total = [], [], 0, 0
     try:
         import json as _json
-        d = _json.loads(re.sub(r"^\)\]\}'[^\n]*\n", "", (map_text or "").lstrip("\ufeff")))
+        d = _json.loads(_map_text(map_text))
         maps = [d] + [s.get("map") for s in d.get("sections") or () if isinstance(s, dict)]
         for d in maps:
             if not isinstance(d, dict) or not isinstance(d.get("sourcesContent"), list):
@@ -981,13 +1042,7 @@ def _app_sources(map_text, part=2_000_000, cap=40_000_000):
 
 
 def _host_of(url):
-    try:
-        if url and url.startswith("[dyn] "):
-            url = url[6:]
-        return (urlparse(url).hostname or "").lower().rstrip(".") or "?"
-
-    except Exception:
-        return "?"
+    return (safe_host(url) if "//" in (url or "") else "") or "?"
 
 from core.js_store import is_cache_buster as _is_buster
 
@@ -1053,6 +1108,9 @@ def _order_pages(pages, domain):
         out += own[i:i + 1] + other[i:i + 1]
     return out
 
+
+_CONFIG_FILE = re.compile(r"(?i)(?:^|[/._\-])(?:config(?:uration)?|settings|appsettings|env(?:ironment)?|runtime|constants|endpoints)[\w.\-]*\.json$|/config/[\w.\-/]+\.json$")
+MAX_PAGE_ORIGINS = 5        # sites whose servers are asked for the paths of one shared file
 
 def _dedup_js_urls(urls, copies=None):
     from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
@@ -1152,6 +1210,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             html_pages.add(f"https://{s}")
 
     html_pages -= {u for u in html_pages if u.count("/") == 2 and u + "/" in html_pages}     # one page, two spellings
+    html_pages = {u for u in html_pages if not hands_off(u)}        # /logout would end the login of the user
 
     if len(html_pages) > html_cap:
         progress.warn(t(f"HTML sayfa sınırı: {len(html_pages)} sayfadan {html_cap} tanesi taranacak",
@@ -1196,7 +1255,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     lock = threading.Lock()
     F = {"bases": set(), "base_hints": {}, "open_paths": {}, "base_refs": set(), "base_names": {}, "secret": [], "endpoint": [], "param_endpoint": [], "sink": [], "infra": [],
          "logic": [], "comment": [], "hidden": [], "dev": [], "library": [],
-         "sourcemap": [], "files": set(), "hashes": {},
+         "sourcemap": [], "files": set(), "hashes": {}, "pages": {}, "moved": set(), "unreadable": {}, "given": {}, "needs": {}, "link_size": 0,
          "ext_infra": set()}
 
     def _scan_html(page):
@@ -1219,12 +1278,15 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     and re.fullmatch(r"(?:/[^/.]+){1,3}", _pp.path or ""):     # URLs are stored without their last slash
                 html = get_text(page + "/", timeout=15, retries=1, expect_json=False, error_page=True)
             elif not html and last_fetch_status() is None and page.startswith("https://") and _pp.path in ("", "/") \
-                    and "http" + page[5:].rstrip("/") not in _plain_http and not auth_active():     # a host without https
-                html = get_text("http" + page[5:], timeout=5, retries=1, expect_json=False, error_page=True)
+                    and "http" + page[5:].rstrip("/") not in _plain_http:     # a host without https: asked without the login
+                html = get_text("http" + page[5:], timeout=5, retries=1, expect_json=False, error_page=True, auth=False)
                 page = "http" + page[5:] if html else page
             _landed, _status, _links = last_fetch_url() or page, last_fetch_status(), last_fetch_link()
-            if html and _status in (401, 403, 404) and ("<script" not in html.lower() or _CHALLENGE_PAGE_RE.search(html[:20000])):
-                html = None         # nothing of the application in it
+        _pp = safe_urlparse(page)
+        if not _pp.path:        # the name of the page is the source of its inline scripts: "https://h/ (inline)"
+            page = page.replace(_pp.netloc, _pp.netloc + "/", 1)
+        if html and _status in (401, 403, 404) and ("<script" not in html.lower() or _CHALLENGE_PAGE_RE.search(html[:20000])):
+            html = None             # nothing of the application in it
         if _throttle_max > 0:
             _ph = _host_of(page)
             with _thr_lock:
@@ -1257,7 +1319,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
 
             _cfg_block = bool(_CONFIG_MARKER.search(attrs)) or bool(_JSON_BLOCK_TYPE.search(attrs))
 
-            if ANALYTICS_INLINE.search(code) and not _cfg_block:
+            _tracking = not _cfg_block and bool(ANALYTICS_INLINE.search(code))
+            if _tracking and not _has_own_address(code):
                 out_parts = []
                 for line in code.split("\n"):
                     if len(line) > 150 and ANALYTICS_INLINE.search(line):
@@ -1277,14 +1340,23 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             _bases = _collect_base_urls(code)       # window.__ENV = {API_URL: "/svc/v9"}: used by the JS files
             with lock:
                 F["bases"].update((b, page) for b in _bases if classify_base_role("", b) == "api")
-            _js = _analyze(code, page + " (inline)", F, lock)
+            _js = _analyze(code, page + " (inline)", F, lock, tracking=_tracking)
             if _js:
                 local |= refs_in_js(code, base, domain, ds=datastore, next_root=next_root,
                                     built=[x[1] for x in _built_strings(_js)])
+        _attrs = code_in_attributes(html)
+        if _attrs:
+            _analyze(_attrs, page + " (inline)", F, lock)
         with lock:
+            if origin_of(_landed) != origin_of(page):
+                F["pages"].setdefault(_canon_js_url(page), set()).add(origin_of(_landed))
+                F["moved"].add(page)
 
             _follow.update(u for u in _more_pages if datastore._host_in_scope(_host_of(u)) and not is_static_asset_url(u)
                            and not changes_state(safe_urlparse(u).path))
+            for j in local_script_src | local:
+                if _is_js(j):
+                    F["pages"].setdefault(_canon_js_url(j), set()).add(origin_of(_landed))
             for j in local_script_src:
                 _jh = _host_of(j)
                 if datastore._host_in_scope(_jh):
@@ -1598,6 +1670,10 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 for churl in _found:
                     if _is_js(churl) and _js_scope(churl):
                         refs.add(churl)
+                with lock:
+                    _on = F["pages"].get(_canon_js_url(jsurl), set())
+                    for churl in refs if _on else ():
+                        F["pages"].setdefault(_canon_js_url(churl), set()).update(_on)
                 with nlock:
                     new.update(refs)
             finally:
@@ -1663,6 +1739,34 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             progress.warn(t(f"JS derinlik sınırı ({_max_depth}) doldu — {_left} dosya indirilmedi",
                             f"JS depth limit ({_max_depth}) reached — {_left} files not downloaded"))
 
+    def _load_config(url, src):
+        """e = await fetch("/config.json"); fetch(e.apiRoot + "/users"): the base address is in that file."""
+        text = get_text(url, timeout=12, retries=1, expect_json=False, max_bytes=1_000_000)
+        if text and text.lstrip()[:1] in "{[":
+            _analyze("window.__config=" + text.strip().rstrip(";"), url + " (json)", F, lock)
+            with lock:
+                F["bases"].update((b, src) for b in _collect_base_urls(text) if classify_base_role("", b) == "api")
+
+    if not (har_fetch or _ja_offline or skip_requested()):
+        _confs = {}
+        for _ep, _i, _src in F["endpoint"]:
+            if _CONFIG_FILE.search(_ep.split("?")[0]):
+                _file = source_file(_src)
+                for _o in sorted(F["pages"].get(_canon_js_url(_file), ())) or [origin_of(_file)]:
+                    _u = _ep if _is_abs_scheme(_ep) else safe_urljoin(_o + "/", _ep)
+                    if _u.startswith("http") and datastore._host_in_scope(_host_of(_u)):
+                        _confs.setdefault(_u, _file)
+        with ThreadPoolExecutor(max_workers=max(2, min(6, threads))) as pool:
+            _wait_all([pool.submit(_load_config, u, f) for u, f in sorted(_confs.items())[:30]])
+
+    try:
+        _n_linked, _n_new = _link_files(F, lock)
+        if _n_new:
+            progress.info(t(f"{_n_linked} JS dosyası, değerlerini aldığı diğer dosyalarla birlikte okundu → {_n_new} adres tamamlandı",
+                            f"{_n_linked} JS files read together with the files they take values from → {_n_new} addresses completed"))
+    except Exception:
+        log_exception("jsanalyzer: linking the files of a bundle failed, the results of the single files stay")
+
     if _xdedup_total > 0:
         try:
             progress.info(t(f"{_xdedup_total} tekrar JS derinlikler-arası elendi "
@@ -1682,9 +1786,15 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
             pass
 
     _store(F, datastore, domain)
+    if F["unreadable"]:
+        progress.warn(t(f"{len(F['unreadable'])} JS dosyası çözülemedi (tanınmayan karartma): içindeki adresler EKSİK olabilir → "
+                        "raporda listeli; elle bak veya --headless ile sayfanın gönderdiği istekleri yakala",
+                        f"{len(F['unreadable'])} JS files could not be decoded (unknown obfuscation): addresses in them may be MISSING → "
+                        "listed in the report; look at them by hand or use --headless to record the requests of the page"))
 
-    _att = fetch_stat["attempt"]; _ok = fetch_stat["ok"]; _failed = max(0, _att - _ok)
+    _att = fetch_stat["attempt"]; _ok = fetch_stat["ok"]
     _failed_urls = fetch_stat.get("failed") or set()
+    _failed = len(_failed_urls)         # a file that came from another address of the same file is not missing
     _ok_hosts = fetch_stat.get("ok_hosts") or set()
     _fail_by_host = {}
     for _u in _failed_urls:
@@ -1915,36 +2025,51 @@ def _decode_b64(s):
         return txt[:120]
     return None
 
-_EVAL_MODULE = re.compile(
-    r"""\beval\(\s*(?:[\w$.]{1,60}\(\s*)?("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)?\s*\)""", re.S)
+_ZIGGY = re.compile(r'"uri"\s*:\s*"((?:[^"\\]|\\.){1,300})"\s*,\s*"methods"\s*:\s*\[')
+_FOS = re.compile(r'"tokens"\s*:\s*(\[\[.{1,2000}?\]\])')
 
-def _unwrap_eval_modules(text):
-    """webpack devtool "eval*" ships every module as a string; analyse the code inside it."""
-    if "eval(" not in text:
-        return text
+def _route_tables(blob):
+    """Server routes that a page or a script carries as a table: Laravel Ziggy, Symfony FOSJsRouting."""
+    out = []
+    flat = re.sub(r"\\+(?=[/\"])", "", blob) if re.search(r'uri\\*"|tokens\\*"', blob) else ""
+    for m in _ZIGGY.finditer(flat):
+        out.append("/" + re.sub(r"\{[^{}]*\}", "{}", m.group(1)).lstrip("/"))
+    for m in _FOS.finditer(flat):
+        try:            # the last part comes first: [["variable", "/", "[^/]++", "id"], ["text", "/api/users"]]
+            parts = json.loads(m.group(1))
+            out.append("".join(str(p[1]) + ("{}" if p[0] == "variable" else "") for p in reversed(parts)))
+        except (ValueError, IndexError, TypeError):
+            continue
+    return [p for p in dict.fromkeys(out) if len(p) > 2][:MAX_DYNAMIC_EPS]
 
-    def _open(m):
-        code = m.group(1)[1:-1]
-        if len(code) < 40:
-            return m.group(0)
-        code = re.sub(r"//[#@] sourceMappingURL=data:\S+", "", unescape(code))
-        return "{" + code + "\n}"
-    return _EVAL_MODULE.sub(_open, text)
+_ADDRESS_LITERAL = re.compile(
+    r"""['"`](?:(?:(?:https?|wss?):)?(?:\\?/){2}([\w.\-]+)|\\?/(?=\w)|(?!(?:text|application|image|AW-\d+)/)[A-Za-z][\w\-]*/(?=\w)"""
+    r"""|([\w\-]+(?:\.[\w\-]+)+\.[a-z]{2,})['"`:/])""")
 
-def _analyze(content, source, F, lock):
+def _has_own_address(code):
+    """Does an inline script name an address other than the ones of tracking services? {api: "/svc/v2", intercomId: "x"}"""
+    return any(not _THIRD_PARTY.search((m.group(1) or m.group(2) or "").lower()) for m in _ADDRESS_LITERAL.finditer(code))
+
+def _analyze(content, source, F, lock, tracking=False):
+    """tracking: the code also holds a tracking snippet, whose own servers are not reported."""
     if not content:
         return
-    blob = plain_escapes(_unwrap_eval_modules(content))
+    blob = readable(content)
+    _why = unreadable(content)
+    if _why:
+        with lock:
+            F["unreadable"][source] = _why
     js = _js_model(blob)
     sec, eps, sinks, infra, logic, comments, hidden, dev = [], [], [], [], [], [], [], []
     route_eps = []
     libs = _detect_libraries(content, source)
+    low = blob.lower()
     is_vendor = bool(VENDOR_FILE.search(safe_urlparse(source).path or source))
 
-    for label, pat in HIGH_SECRETS:
+    for label, pat in _possible(HIGH_SECRETS, low):
         for m in pat.finditer(blob):
             v = m.group(1)
-            if _is_example_secret(v):
+            if _is_example_secret(v) or label == "Private Key (base64)" and any(v[:24] in x[2] for x in sec):     # reported with its header
                 continue
             sec.append((label, source, v))
     for m in GENERIC_SECRET.finditer(blob):
@@ -1997,7 +2122,7 @@ def _analyze(content, source, F, lock):
                 if "\\" in ep or '"' in ep or "'" in ep:
                     continue
             ep = _unslash_scheme(ep)
-            if len(ep) < 3 or _ENDPOINT_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep):
+            if len(ep) < 3 or _is_no_address(ep, _pi < 2):
                 continue
             if _is_route_pattern(ep):
 
@@ -2045,7 +2170,7 @@ def _analyze(content, source, F, lock):
         ep = _unslash_scheme(ep)
         if _NO_HOST.match(ep):
             continue
-        if len(ep) < 3 or _ENDPOINT_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep):
+        if len(ep) < 3 or _is_no_address(ep, ep in _asked):
             continue
         if _is_route_pattern(ep):
             rep = ep if (_is_abs_scheme(ep) or ep.startswith("/")) else ("/" + ep if "/" in ep else None)
@@ -2069,8 +2194,14 @@ def _analyze(content, source, F, lock):
                 eps.append((_norm, bool(_INTERESTING_EP.search(_norm))))
                 _dyn_reconstructed.add(_norm)
 
+    for ep in _route_tables(blob):
+        if ep not in _static_eps_seen and not _ENDPOINT_JUNK.search(ep):
+            (route_eps if _is_route_pattern(ep) else eps).append((ep, bool(_INTERESTING_EP.search(ep))))
+            _dyn_reconstructed.add(ep)
+            _asked.add(ep)              # a route of the server, not a page of the application: worth a request
+
     for ep in _axios_reconstruct(blob):
-        if len(ep) < 3 or _ENDPOINT_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep):
+        if len(ep) < 3 or _is_no_address(ep, True):
             continue
         if ep not in _static_eps_seen:
             eps.append((ep, bool(_INTERESTING_EP.search(ep))))
@@ -2091,7 +2222,7 @@ def _analyze(content, source, F, lock):
         eps = [x for x in eps if x[0] not in _fragments or x[0] not in _tails]
         route_eps = [x for x in route_eps if x[0] not in _fragments or x[0] not in _tails]
 
-    for label, pat in INFRA_PATTERNS:
+    for label, pat in _possible(INFRA_PATTERNS, low):
         _seen_mt = set()
         for m in pat.finditer(blob):
             _mt = m.group(0)
@@ -2118,7 +2249,7 @@ def _analyze(content, source, F, lock):
         src_hits = [(m.start(), m.group(0)) for m in TAINT_SOURCES.finditer(blob)]
         if src_hits:
             src_pos = [s[0] for s in src_hits]
-            for label, pat in DOM_XSS_SINKS:
+            for label, pat in _possible(DOM_XSS_SINKS, low):
                 cnt = 0
                 for m in pat.finditer(blob):
                     if label in _VALUE_SINKS and is_constant_rhs(blob, m.end()):
@@ -2134,17 +2265,17 @@ def _analyze(content, source, F, lock):
                     if cnt >= PER_FILE_CAP["sink"]:
                         break
 
-        for label, pat in CODE_EXEC_SINKS:
+        for label, pat in _possible(CODE_EXEC_SINKS, low):
             for m in list(pat.finditer(blob))[:PER_FILE_CAP["sink"]]:
                 sinks.append((f"Kod exec: {label}", source, _ctx(blob, m.start())))
 
         for pm in list(POSTMESSAGE.finditer(blob))[:PER_FILE_CAP["sink"]]:
             sinks.append((t("postMessage handler — origin kontrolü doğrula", "postMessage handler — verify origin check"),
                           source, _ctx(blob, pm.start())))
-        for label, pat in LOGIC_PATTERNS:
+        for label, pat in _possible(LOGIC_PATTERNS, low):
             for m in list(pat.finditer(blob))[:PER_FILE_CAP["logic"]]:
                 logic.append((label, source, _ctx(blob, m.start(), m.group(0))))
-        for label, pat in DEV_PATTERNS:
+        for label, pat in _possible(DEV_PATTERNS, low):
             m = pat.search(blob)
             if m:
                 dev.append((label, source, _ctx(blob, m.start())))
@@ -2198,21 +2329,17 @@ def _analyze(content, source, F, lock):
 
         if len(dec_raw) >= 6 and ("/" in dec_raw or "http" in dec_raw.lower() or "sk-" in dec_raw.lower()):
 
-            _stripped = dec_raw.strip()
-            if _stripped.startswith(("http://", "https://", "wss://", "ws://", "/")):
-                if len(_stripped) >= 3 and not _ENDPOINT_JUNK.search(_stripped) and not _looks_like_pdf_or_js_junk(_stripped):
-                    _ep_clean = _stripped.split("\n")[0][:200]
-                    eps.append((_ep_clean, bool(_INTERESTING_EP.search(_ep_clean))))
+            _first = dec_raw.strip().split("\n")[0].strip()
+            _in_b64 = [(_first, True)] if re.match(r"(?:(?:https?|wss?)://|/)[^\s/*]\S*$", _first) else []     # not "/* a stylesheet */"
+            _in_b64 += [(em.group(1).strip(), n < 2) for n, pat in enumerate(ENDPOINT_PATTERNS) for em in pat.finditer(dec_raw)]
+            for ep, _called in _in_b64:
+                if "${" in ep:
+                    ep = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", ep)
+                if len(ep) >= 3 and (_is_abs_scheme(ep) or ep.startswith("/")) and not _is_no_address(ep, _called):
+                    (route_eps if _is_route_pattern(ep) else eps).append((ep, bool(_INTERESTING_EP.search(ep))))
 
-            for pat in ENDPOINT_PATTERNS:
-                for em in pat.finditer(dec_raw):
-                    ep = em.group(1).strip()
-                    if "${" in ep:
-                        ep = re.sub(r"\$\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "{}", ep)
-                    if len(ep) >= 3 and not _ENDPOINT_JUNK.search(ep) and not _looks_like_pdf_or_js_junk(ep):
-                        if (_is_abs_scheme(ep) or ep.startswith("/")):
-                            eps.append((ep, bool(_INTERESTING_EP.search(ep))))
-
+    if tracking:
+        eps = [x for x in eps if not (_is_abs_scheme(x[0]) or x[0][:2] == "//") or not _THIRD_PARTY.search(_host_of(x[0]))]
     with lock:
         F["secret"].extend(sec)
         for ep, interesting in eps:
@@ -2233,7 +2360,60 @@ def _analyze(content, source, F, lock):
         F["hidden"].extend(hidden)
         F["dev"].extend(dev)
         F["library"].extend((name, ver, source) for name, ver in libs)
+    if not source.endswith(("(inline)", "(json)", "(source)")):
+        _remember_links(js, blob, source, F, lock)
     return js
+
+LINK_FILE, LINK_TOTAL = 1_500_000, 80_000_000       # characters: a file that asks others for values, all of them together
+
+def _remember_links(js, blob, source, F, lock):
+    """What this file gives to the other files of the bundle and what it needs from them, see core/js_link.py."""
+    try:
+        gives, needs = js_link.given(js, source), js_link.asked(js, source)
+    except Exception:
+        log_exception("js_link: the modules of a file could not be read")
+        return
+    host = _host_of(source)
+    with lock:
+        for mod, names in gives.items():
+            F["given"].setdefault(mod if "://" in mod else (host, mod), []).append(names)
+        if needs and len(blob) <= LINK_FILE and F["link_size"] + len(blob) <= LINK_TOTAL:
+            F["link_size"] += len(blob)
+            F["needs"][source] = needs, blob
+
+def _link_files(F, lock):
+    """Second look at the files that take their base address, HTTP client or address table from another file. -> files, addresses"""
+    done = added = 0
+    for source, (needs, blob) in sorted(F["needs"].items()):
+        known, host = {}, _host_of(source)
+        for mod in needs:
+            have = F["given"].get(mod if "://" in mod else (host, mod)) or []
+            if have and all(x == have[0] for x in have):        # the same number in two bundles: which one is meant?
+                known[mod] = have[0]
+        more = js_link.link_code(needs, known)
+        if not more or skip_requested():
+            continue
+        js = _js_model(blob + more)
+        own, tail, asked = {}, {x[1] for x in _built_strings(_js_model(more))}, set()
+        for ep in _reconstruct_dynamic(blob + more, js, asked):
+            if ep not in tail and not _is_no_address(ep, ep in asked):
+                own[ep if ep.startswith("/") or _is_abs_scheme(ep) else "/" + ep] = ep in asked
+        with lock:
+            had = {ep for k in ("endpoint", "param_endpoint") for ep, _i, src in F[k] if source_file(src) == source}
+            new = {ep: a for ep, a in own.items() if ep not in had and ep.startswith(("/", "http", "ws"))}
+            # "/orders" alone is what was left of ROOT + "/orders", unless another call of the file still asks for it
+            cut = {ep for ep in had if ep.startswith("/") and ep not in own and any(n != ep and n.endswith(ep) and n[:-len(ep)][-1:] != "/" for n in new)}
+            for k in ("endpoint", "param_endpoint") if cut else ():
+                F[k] = [x for x in F[k] if x[0] not in cut or source_file(x[2]) != source]
+            for ep, a in new.items():
+                src = f"[dyn] {source}"
+                F["param_endpoint" if _is_route_pattern(ep) else "endpoint"].append((ep, bool(_INTERESTING_EP.search(ep)), src))
+                if a:
+                    F.setdefault("joined", set()).add((ep, src))
+            F["bases"].update((b, source) for b in [*_wrapper_bases(js), *js.bases] if classify_base_role("api", b) == "api")
+        done, added = done + 1, added + len(new)
+    F["needs"], F["given"] = {}, {}
+    return done, added
 
 def _jwt_analyze(token):
     try:
@@ -2353,7 +2533,11 @@ def _store(F, ds, domain=None):
         else:
             ds.add("meta", f"js_secret={_m(_label(label))}|{_m(source)}|{_m(val)}", "jsanalyzer")
 
+    for source, why in F["unreadable"].items():
+        ds.add("meta", f"js_unreadable={why}|{_m(source)}", "jsanalyzer")
+
     seen_ep = set()
+    joined = {(_host_of(source), ep) for ep, source in F.get("joined", ())}     # in one file a string, in the next one a request
     apex = (domain or "").lower().strip()
     try:
         from modules.active.analyzer import _is_junk_endpoint as _is_junk_ep
@@ -2382,7 +2566,7 @@ def _store(F, ds, domain=None):
                 else:
                     kind = "js_external"
         ds.add("meta", f"{kind}={'1' if interesting else '0'}|{_m(source)}|{_m(ep)}", "jsanalyzer")
-        if ep.startswith("/") and (ep, source) in F.get("joined", ()):     # put together from a request: tried on every host and prefix
+        if ep.startswith("/") and (_host_of(source), ep) in joined:     # put together from a request: tried on every host and prefix
             ds.add("meta", f"js_joined={_m(source)}|{_m(ep)}", "jsanalyzer")
 
     for _u, _src in F.get("ext_infra", set()):
@@ -2398,7 +2582,7 @@ def _store(F, ds, domain=None):
             continue
         seen_pe.add(key)
         ds.add("meta", f"js_param_endpoint={'1' if interesting else '0'}|{_m(source)}|{_m(ep)}", "jsanalyzer")
-        if ep.startswith("/") and (ep, source) in F.get("joined", ()):
+        if ep.startswith("/") and (_host_of(source), ep) in joined:
             ds.add("meta", f"js_joined={_m(source)}|{_m(ep)}", "jsanalyzer")
 
     seen_f = set()
@@ -2449,6 +2633,14 @@ def _store(F, ds, domain=None):
         bh = _host_of(base) if base.startswith("http") else ""
         if not bh or ds._host_in_scope(bh):
             ds.add("meta", f"js_apibase={_m(base)}|{_m(page)}", "jsanalyzer")
+
+    _files = {f: f for f in F["files"] | F["moved"]}
+    _files.update((map_url, src_js) for map_url, src_js, _has in F.get("sourcemap", []))
+    for _file, _of in _files.items():       # the pages that load a file say which server its relative addresses mean
+        _on = {o for o in F.get("pages", {}).get(_canon_js_url(_of), ()) if o and ds._host_in_scope(safe_host(o))}
+        if _on - {origin_of(_file)}:
+            for o in sorted(_on, key=lambda o: (o != origin_of(_file), len(o), o))[:MAX_PAGE_ORIGINS]:
+                ds.add("meta", f"js_page={_m(_file)}|{_m(o)}", "jsanalyzer")
 
     for jsurl, h in (F.get("hashes") or {}).items():
         ds.add("meta", f"js_hash={_m(jsurl)}|{_m(h)}", "jsanalyzer")

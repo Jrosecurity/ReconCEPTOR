@@ -1,12 +1,24 @@
 
+"""Is this address a server of the target behind its CDN?
+
+Three answers are compared: what the CDN shows for the host, what the address shows for the same host, and what the
+address shows for a name that has nothing to do with the target. Without the third one every server with a wildcard
+certificate of the target (mail, Jenkins, ...) looks like the origin of its web site.
+"""
+import errno
 import http.client
+import re
+import selectors
 import socket
 import ssl
-import hashlib
-import re
-from core.i18n import t
+import time
+from urllib.parse import urljoin, urlsplit
 
-_TITLE_RE = re.compile(r"<title[^>]*>([^<]+)", re.I)
+from modules.active.origin import page as _page
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+PORTS = (443, 80, 8443, 8080)
+STRANGER = "www.example.com"            # a name that no server of the target knows
 
 _CDN_HEADER_NAME_RE = re.compile(
     r"(?im)^(?:"
@@ -36,8 +48,6 @@ _PARKING_RE = re.compile(
     r"godaddy|namecheap parking|cpanel default|plesk default|sedo\b|dan\.com|afternic",
     re.I)
 
-_EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
-
 def _domain_matches(domain, cert_name):
     d = (domain or "").lower().strip(".")
     c = (cert_name or "").lower().strip(".")
@@ -55,6 +65,11 @@ def _ssl_ctx():
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    try:                                # an old server behind a CDN often speaks nothing newer
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except Exception:
+        pass
     return ctx
 
 def _maybe_decompress(data, enc):
@@ -81,91 +96,97 @@ def _maybe_decompress(data, enc):
         return data
     return data
 
-def _follow_one_redirect(r, ip, host, proto, timeout, ua):
-    try:
-        if not r or r.get("status", 0) not in (301, 302, 303, 307, 308):
-            return r
-        loc = (r.get("headers", {}) or {}).get("location", "")
-        if not loc:
-            return r
-        new_path = None
-        new_host = host
-        if loc.startswith("/") and not loc.startswith("//"):
-            new_path = loc
-        else:
-            from urllib.parse import urlparse
-            lu = loc if not loc.startswith("//") else ("https:" + loc)
-            u = urlparse(lu)
-            hn = (u.hostname or "").lower()
-            h = host.lower()
+def open_ports(ips, ports=PORTS, timeout=2.5, batch=200):
+    """{ip: [open ports]}: one round of connections side by side, so that dead addresses cost almost nothing."""
+    todo = [(ip, p) for ip in ips for p in ports]
+    found = {}
+    for i in range(0, len(todo), batch):
+        sel, end = selectors.DefaultSelector(), time.time() + timeout
+        try:
+            for ip, port in todo[i:i + batch]:
+                s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                try:
+                    if s.connect_ex((ip, port)) not in (0, errno.EINPROGRESS):
+                        raise OSError
+                    sel.register(s, selectors.EVENT_WRITE, (ip, port))
+                except (OSError, ValueError):
+                    s.close()
+            while sel.get_map() and time.time() < end:
+                for key, _ in sel.select(max(0.01, end - time.time())):
+                    if key.fileobj.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        found.setdefault(key.data[0], []).append(key.data[1])
+                    sel.unregister(key.fileobj)
+                    key.fileobj.close()
+        finally:
+            for key in list(sel.get_map().values()):
+                key.fileobj.close()
+            sel.close()
+    return {ip: [p for p in ports if p in got] for ip, got in found.items()}
 
-            allowed = {h, "www." + h}
-            if h.startswith("www."):
-                allowed.add(h[4:])
-            if hn and hn in allowed:
-                new_host = hn
-                new_path = (u.path or "/") + (("?" + u.query) if u.query else "")
-        if not new_path:
-            return r
-        r2 = _probe_ip(ip, new_host, proto, path=new_path, timeout=timeout, ua=ua)
-        if r2 and r2.get("body") is not None and len(r2["body"]) > 0:
-            return r2
-        return r
-    except Exception:
-        return r
-
-def _probe_ip(ip, host, proto, path="/", timeout=8, ua="Mozilla/5.0", raw=False):
-    conn = None
-    raw_sock = None
+def _probe_ip(ip, host, proto, path="/", timeout=8, ua=UA, raw=False, port=None, sni=True):
+    """GET `path` of `host` at this address -> {"status", "body", "headers", "raw_headers", "server", "cert"} or None."""
+    port, sock, cert = port or (443 if proto == "https" else 80), None, None
+    end = time.time() + 2 * timeout
     try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
         if proto == "https":
-            ctx = _ssl_ctx()
-            raw_sock = socket.create_connection((ip, 443), timeout=timeout)
-            ssock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            conn = http.client.HTTPSConnection(host, 443, timeout=timeout, context=ctx)
-            conn.sock = ssock
-        else:
-            conn = http.client.HTTPConnection(ip, 80, timeout=timeout)
-        conn.request("GET", path, headers={"Host": host, "User-Agent": ua,
-                                           "Accept": "text/html,*/*"})
+            sock = _ssl_ctx().wrap_socket(sock, server_hostname=host if sni else None)
+            der = sock.getpeercert(binary_form=True)
+            cert = {"cn": _cn_from_der(der), "sans": _sans_from_der(der)} if der else None
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.sock = sock
+        conn.request("GET", path, headers={"Host": host if port in (80, 443) else f"{host}:{port}", "User-Agent": ua, "Accept": "text/html,*/*",
+                                           "Accept-Encoding": "identity", "Connection": "close"})
         resp = conn.getresponse()
-        rawbytes = resp.read(200000)
-        _gh = resp.getheaders()
-        headers = {k.lower(): v for k, v in _gh}
-        raw_headers = [(k.lower(), v) for k, v in _gh]
+        data = b""
+        while len(data) < 200000 and time.time() < end:
+            part = resp.read1(65536)
+            if not part:
+                break
+            data += part
+        raw_headers = [(k.lower(), v) for k, v in resp.getheaders()]
+        headers = dict(raw_headers)
         if not raw:
-            rawbytes = _maybe_decompress(rawbytes, headers.get("content-encoding", ""))
-        body = rawbytes if raw else rawbytes.decode("utf-8", "replace")
-        return {"status": resp.status, "body": body, "headers": headers,
-                "raw_headers": raw_headers, "server": headers.get("server", "")}
+            data = _maybe_decompress(data, headers.get("content-encoding", ""))
+        return {"status": resp.status, "body": data if raw else data.decode("utf-8", "replace"), "headers": headers,
+                "raw_headers": raw_headers, "server": headers.get("server", ""), "cert": cert}
     except Exception:
         return None
     finally:
-        if conn is not None:
+        if sock is not None:
             try:
-                conn.close()
-            except Exception:
-                pass
-        if raw_sock is not None:
-            try:
-                raw_sock.close()
+                sock.close()
             except Exception:
                 pass
 
-def _cert_cn(ip, host, timeout=6):
-    info = _cert_info(ip, host, timeout=timeout, use_sni=True)
-    return info.get("cn", "") if info else ""
+def _family(host):
+    return {host, host[4:] if host.startswith("www.") else "www." + host}
 
-def _cert_info(ip, host, timeout=6, use_sni=True):
-    try:
-        ctx = _ssl_ctx()
-        with socket.create_connection((ip, 443), timeout=timeout) as sock:
-            server_name = host if use_sni else None
-            with ctx.wrap_socket(sock, server_hostname=server_name) as ssock:
-                der = ssock.getpeercert(binary_form=True)
-        return {"cn": _cn_from_der(der), "sans": _sans_from_der(der)}
-    except Exception:
-        return None
+def walk(get, proto, host, path="/"):
+    """Follow redirects between http/https and with/without www. `get(proto, host, path)` asks.
+
+    The answer gets "to" when it leads to another site, and "moved" when the next step was not possible."""
+    r = get(proto, host, path)
+    for _ in range(3):
+        to = (r or {}).get("headers", {}).get("location", "") if r and 300 <= r["status"] < 400 else ""
+        if not to:
+            return r
+        u = urlsplit(urljoin(f"{proto}://{host}{path}", to))
+        name = (u.hostname or "").lower()
+        if name not in _family(host):
+            return {**r, "to": u.geturl()}
+        step = (u.scheme, name, (u.path or "/") + ("?" + u.query if u.query else ""))
+        nxt = get(*step) if step != (proto, host, path) and step[0] in ("http", "https") else None
+        if not nxt:
+            return {**r, "moved": True}
+        (proto, host, path), r = step, nxt
+    return r
+
+def is_edge(answer):
+    """The CDN itself, or a server that hands the request on to it."""
+    blob = "\n".join(f"{k}: {v}" for k, v in (answer.get("raw_headers") or []))
+    return bool(_CDN_HEADER_NAME_RE.search(blob) or _CDN_HEADER_VALUE_RE.search(blob) or _page.INJECTED.search(answer.get("body") or ""))
 
 def _der_tlv(buf, p):
     l = buf[p + 1]
@@ -290,174 +311,104 @@ def _cn_from_der(der):
     except Exception:
         return ""
 
-def _title(body):
-    m = _TITLE_RE.search(body or "")
-    return m.group(1).strip()[:200] if m else ""
+def _covers(host, cert):
+    """"exact": the certificate names this host, "wildcard": only *.parent, "": another name."""
+    names = [n for n in [(cert or {}).get("cn", "")] + ((cert or {}).get("sans") or []) if n]
+    if any(n.lower().strip(".") in _family(host) for n in names):
+        return "exact"
+    return "wildcard" if any(_domain_matches(host, n) for n in names) else ""
 
-def verify_candidate(ip, fp, ports_open=None, source_count=1, timeout=8, ua="Mozilla/5.0"):
-    score = 0
-    penalty = 0
-    details = []
-    domain = fp.get("domain", "")
+_RANK = {"confirmed": 3, "likely": 2, "other-content": 1}
 
-    p443 = p80 = False
-    if ports_open:
-        p443 = 443 in ports_open
-        p80 = 80 in ports_open
+def judge(ref, ans, ctl, second=None):
+    """(verdict, score, details) of one answer. `ctl`: the answer for a foreign name, `second()`: for a made-up name of the target."""
+    host = ref["host"]
+    if not ans or ans.get("moved"):
+        return "", 0, []
+    sig = _page.signature(ans, host)
+    ctl_sig = _page.signature(ctl, STRANGER) if ctl else None
+    own = ctl_sig is None or not _page.same(sig, ctl_sig)       # this server treats the name in a special way
+    cert = _covers(host, ans.get("cert"))
+    marks = {"exact": ["SSL-SAN-ESLESTI"], "wildcard": ["SSL-WILDCARD"]}.get(cert, []) + (["HOST-SPECIFIC"] if own and ctl_sig else [])
+    weak = _page.why_unusable(sig, ans.get("body") or "")
+    parked = bool(_PARKING_RE.search((ans.get("body") or "")[:4000]))
+    if ref.get("sig"):
+        like = _page.similarity(ref["sig"], sig)
+        if _page.same(ref["sig"], sig):
+            small = not sig["html"] and not sig["to"] and len(sig["marks"]) < 40       # {"error": "not found"} is not a proof by itself
+            if small and not (own and ctl_sig) and cert != "exact":
+                return "", 0, []
+            details = [f"PAGE-SAME(%{round(like * 100)})"] + (["TITLE-TAM"] if sig["title"] and sig["title"] == ref["sig"]["title"] else []) + marks
+            if own and ctl_sig or cert:
+                return "confirmed", 85 + 5 * len(marks), details
+            return "likely", 60, details + ["CERT-KANITI-YOK(kopya-olabilir)"]           # the same page for every name, no certificate
+        if parked:
+            return "", 0, []
+        name = sig["title"]
+        if name and name == ref["sig"]["title"] and not _page.GENERIC_TITLE.match(name) and (cert or own):
+            return "likely", 55, ["TITLE-TAM", f"PAGE-PARTLY(%{round(like * 100)})"] + marks
+        if cert == "exact" and own and ctl_sig:
+            if sig["status"] in (401, 403):
+                return "likely", 50, [f"HTTP-{sig['status']}", "DIRECT-ACCESS-DENIED"] + marks
+            if not weak:
+                return "other-content", 30, [f"PAGE-DIFFERENT(%{round(like * 100)})"] + marks
+        return "", 0, []
+    if weak or parked or sig["status"] >= 500:
+        return "", 0, []
+    if cert != "exact":
+        if not (own and ctl_sig):
+            return "", 0, []
+        other = second() if second else None            # a server that shows one page for every name of the domain
+        if not other or _page.same(sig, _page.signature(other[1], other[0])):
+            return "", 0, []
+    return "likely", 60 if cert == "exact" else 50, [f"NO-REFERENCE({ref.get('why') or 'no-answer'})"] + marks
 
-    resp = None
-    https_connected = False
-    empty_https_resp = None
-    for proto in ("https", "http"):
-        r = _probe_ip(ip, domain, proto, timeout=timeout, ua=ua)
-        r = _follow_one_redirect(r, ip, domain, proto, timeout, ua)
-        if r is None:
-            continue
-        if proto == "https":
-            https_connected = True
-        if r.get("body") is not None and len(r["body"]) > 0:
-            resp = r
-            if proto == "https":
-                p443 = True
-            else:
-                p80 = True
+def examine(ip, refs, ports, timeout=8, stop=None):
+    """What this address is for the given hosts -> {"ip", "verdict", "score", "details", "hosts", "names"}.
+
+    verdict: confirmed | likely | other-content | edge (the CDN or a proxy to it) | unlikely"""
+    out = {"ip": ip, "verdict": "unlikely", "score": 0, "details": [], "hosts": [], "names": []}
+    ways = [("https" if p in (443, 8443) else "http", p) for p in ports]
+    default = {}
+    for proto, port in ways:
+        r = default[port] = _probe_ip(ip, STRANGER, proto, port=port, sni=False, timeout=timeout) or \
+            (_probe_ip(ip, STRANGER, proto, port=port, timeout=timeout) if proto == "https" else None)
+        if r and is_edge(r):
+            return {**out, "verdict": "edge"}
+        if r and r.get("cert"):
+            out["names"] += [n for n in [r["cert"]["cn"], *r["cert"]["sans"]] if n and n not in out["names"]]
+    refs = refs(out["names"]) if callable(refs) else refs
+    for ref in refs:
+        if stop and stop():
             break
-        elif proto == "https":
-            p443 = True
-            empty_https_resp = r
+        best = ("", 0, [])
+        for proto, port in ways:
+            def get(pr, host, path, base=(proto, port)):
+                pt = base[1] if pr == base[0] else next((p for w, p in ways if w == pr), None)
+                return _probe_ip(ip, host, pr, path=path, port=pt, timeout=timeout) if pt else None
+            ans = walk(get, proto, ref["host"], ref.get("path") or "/")
+            if ans and is_edge(ans):
+                return {**out, "verdict": "edge"}
 
-    if resp is None:
-
-        if https_connected:
-            resp = empty_https_resp if empty_https_resp is not None else \
-                {"status": 0, "body": "", "headers": {}, "server": ""}
-            p443 = True
-        else:
-            return {"ip": ip, "score": 0, "verdict": "unlikely",
-                    "details": [t("baglanti-yok", "no-connection")], "signals": {}}
-
-    body = resp["body"] or ""
-    headers = resp["headers"]
-    status = resp["status"]
-
-    hdr_blob = "\n".join(f"{k}: {v}" for k, v in (resp.get("raw_headers") or list(headers.items())))
-
-    _cdn_header_hit = bool(_CDN_HEADER_NAME_RE.search(hdr_blob) or
-                           _CDN_HEADER_VALUE_RE.search(hdr_blob))
-    if _cdn_header_hit:
-        penalty += 50
-        details.append("CDN-HEADER")
-
-    if _PARKING_RE.search(body[:4000]):
-        penalty += 40
-        details.append("PARKING-SAYFA")
-
-    if p443:
-        score += 5; details.append("443")
-    if p80:
-        score += 3; details.append("80")
-
-    if status == 200:
-        score += 10; details.append("HTTP-200")
-    elif 300 <= status < 400:
-        score += 3; details.append(f"HTTP-{status}")
-    elif status in (401, 403):
-        score += 5; details.append(f"HTTP-{status}")
-    elif status == 404:
-        score += 2; details.append("HTTP-404")
-
-    ip_title = _title(body)
-    tt = fp.get("title", "")
-    if tt and ip_title:
-        if ip_title == tt:
-            score += 25; details.append("TITLE-TAM")
-        elif tt[:25] and (ip_title.startswith(tt[:25]) or tt.startswith(ip_title[:25])):
-            score += 12; details.append("TITLE-KISMEN")
-
-    ip_body_hash = hashlib.md5(body[:10000].encode("utf-8", "replace")).hexdigest()
-    if fp.get("body_hash") and ip_body_hash == fp["body_hash"]:
-        score += 30; details.append("BODY-TAM")
-
-    tcl = fp.get("content_length", 0) or 0
-    if tcl > 0 and len(body) > 0:
-        diff = abs(tcl - len(body))
-        pct = diff * 100 // tcl if tcl else 100
-        if pct < 5:
-            score += 10; details.append(f"SIZE-AYNI(%{pct})")
-        elif pct < 15:
-            score += 5; details.append(f"SIZE-YAKIN(%{pct})")
-
-    if domain and domain.lower() in body.lower():
-        score += 5; details.append("DOMAIN-REF")
-
-    ts = fp.get("server", "")
-    if ts and resp.get("server") and resp["server"].strip() == ts.strip():
-        score += 5; details.append("SERVER-ESLESTI")
-
-    tfav = fp.get("favicon_md5", "")
-    if tfav and tfav != _EMPTY_MD5 and (p443 or p80):
-        proto = "https" if p443 else "http"
-        fr = _probe_ip(ip, domain, proto, path="/favicon.ico", timeout=timeout, ua=ua, raw=True)
-        if fr and fr.get("body"):
-
-            ip_fav_md5 = hashlib.md5(fr["body"]).hexdigest()
-            if ip_fav_md5 == tfav:
-                score += 15; details.append("FAVICON-ESLESTI")
-
-    trob = fp.get("robots_hash", "")
-    if trob and trob != _EMPTY_MD5 and (p443 or p80):
-        proto = "https" if p443 else "http"
-        rr = _probe_ip(ip, domain, proto, path="/robots.txt", timeout=timeout, ua=ua)
-        if rr and rr.get("body") and "<html" not in rr["body"].lower():
-            ip_rob_hash = hashlib.md5(rr["body"].encode("utf-8", "replace")).hexdigest()
-            if ip_rob_hash == trob:
-                score += 10; details.append("ROBOTS-ESLESTI")
-
-    tcn = fp.get("cert_cn", "")
-    if p443 and (tcn or domain):
-
-        info = _cert_info(ip, domain, timeout=6, use_sni=True)
-        if info:
-            ip_cn = info.get("cn", "")
-            sans = info.get("sans", [])
-
-            san_match = any(_domain_matches(domain, s) for s in sans)
-            if san_match:
-                score += 40; details.append("SSL-SAN-ESLESTI")
-            elif tcn and ip_cn == tcn and _domain_matches(domain, ip_cn):
-                score += 15; details.append("SSL-CN-TAM")
-            elif _domain_matches(domain, ip_cn):
-                score += 8; details.append("SSL-CN-DOMAIN")
-
-        info_nosni = _cert_info(ip, domain, timeout=6, use_sni=False)
-        if info_nosni:
-            leak = _domain_matches(domain, info_nosni.get("cn", "")) or \
-                   any(_domain_matches(domain, s) for s in info_nosni.get("sans", []))
-            if leak:
-                score += 25; details.append("NO-SNI-DEFAULT-VHOST-SIZINTISI")
-
-    if source_count >= 3:
-        score += 7; details.append(f"x{source_count}-KAYNAK")
-    elif source_count >= 2:
-        score += 3; details.append(f"x{source_count}-KAYNAK")
-
-    score = max(0, score - penalty)
-
-    _CERT_PROOF = ("SSL-SAN-ESLESTI", "SSL-CN-TAM", "SSL-CN-DOMAIN",
-                   "NO-SNI-DEFAULT-VHOST-SIZINTISI")
-    _has_cert_proof = any(d in _CERT_PROOF for d in details)
-    if _cdn_header_hit:
-
-        verdict = "unlikely"
-        details.append(t("CDN-HEADER-VETO(edge→origin-değil)", "CDN-HEADER-VETO(edge→not-origin)"))
-    elif score >= 60 and _has_cert_proof:
-        verdict = "confirmed"
-    elif score >= 60 and not _has_cert_proof:
-        verdict = "likely"
-        details.append("CERT-KANITI-YOK(CDN-edge-olabilir)")
-    elif score >= 35:
-        verdict = "likely"
-    else:
-        verdict = "unlikely"
-    return {"ip": ip, "score": score, "verdict": verdict, "details": details,
-            "signals": {"status": status, "title": ip_title[:80]}}
+            def second(proto=proto, port=port):
+                import secrets
+                name = f"{secrets.token_hex(6)}.{ref['host'].split('.', 1)[1]}"
+                r = _probe_ip(ip, name, proto, path=ref.get("path") or "/", port=port, timeout=timeout)
+                return (name, r) if r else None
+            ctl = default[port]
+            if ctl and (ref.get("path") or "/") != "/":
+                ctl = _probe_ip(ip, STRANGER, proto, path=ref["path"], port=port, sni=False, timeout=timeout)
+            got = judge(ref, ans, ctl, second)
+            if port not in (443, 80) and got[0]:
+                got[2].append(f"PORT-{port}")
+            if _RANK.get(got[0], 0) > _RANK.get(best[0], 0):
+                best = got
+            if best[0] == "confirmed":
+                break
+        if best[0]:
+            out["hosts"].append((ref["host"], *best))
+    if out["hosts"]:
+        out["hosts"].sort(key=lambda h: (-_RANK[h[1]], -h[2]))
+        _, out["verdict"], out["score"], out["details"] = out["hosts"][0]
+        out["hosts"] = [h for h in out["hosts"] if h[1] == out["verdict"]]
+    return out

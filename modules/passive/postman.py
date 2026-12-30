@@ -350,7 +350,7 @@ _AUTH_SECRET_KEYS = {
     "basic":    {"password", "username"},
     "apikey":   {"value"},
     "oauth1":   {"consumersecret", "consumerkey", "token", "tokensecret", "verifier"},
-    "oauth2":   {"accesstoken", "refreshtoken"},
+    "oauth2":   {"accesstoken", "refreshtoken", "clientsecret", "password"},
     "awsv4":    {"secretkey", "accesskey", "sessiontoken"},
     "digest":   {"password"},
     "ntlm":     {"password"},
@@ -483,6 +483,21 @@ def _extract_body_secrets(body, varmap: dict, coll: str, req_secrets: list):
         except (ValueError, TypeError):
             return
         _walk_json_secrets(parsed, 0, coll, req_secrets, "body")
+    elif mode == "graphql":
+        gq = body.get("graphql")
+        if not isinstance(gq, dict):
+            return
+        variables = gq.get("variables")
+        if isinstance(variables, str) and variables.strip():
+            try:
+                variables = json.loads(_resolve_templates(variables, varmap))
+            except (ValueError, TypeError):
+                variables = None
+        _walk_json_secrets(variables, 0, coll, req_secrets, "graphql")
+        # login(password: "...") written into the query itself
+        for k, v in re.findall(r'(\w{3,40})\s*:\s*"([^"\\\n]{6,300})"', _resolve_templates(str(gq.get("query") or ""), varmap)):
+            if _key_is_secret(k) and not _is_placeholder(v) and _looks_secretish(v):
+                req_secrets.append(f"secret:{_sanitize_label(f'postman[{coll}] graphql.{k}')}:{_clean_secret_value(v)}")
     elif mode in ("urlencoded", "formdata"):
         arr = body.get(mode)
         if not isinstance(arr, list):
@@ -531,6 +546,9 @@ def _items_of(coll: dict) -> list:
         elif mode in ("params", "urlencoded"):
             mode = "formdata" if mode == "params" else mode
             body = {"mode": mode, mode: rows(data)}
+        elif mode == "graphql":
+            gq = r.get("graphqlModeData") or data
+            body = {"mode": "graphql", "graphql": gq if isinstance(gq, dict) else {"query": gq}}
         else:
             body = None
         items.append({"request": {"url": {"raw": r.get("url"), "query": rows(r.get("queryParams"))},

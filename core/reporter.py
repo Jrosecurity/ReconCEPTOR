@@ -3,7 +3,9 @@ import json
 import os
 import re
 import time
+from core.version import VERSION
 from core.i18n import t as _L
+from core.logger import log_exception
 
 C = {"red": "\033[91m", "yellow": "\033[93m", "green": "\033[92m",
      "blue": "\033[94m", "cyan": "\033[96m", "white": "\033[97m",
@@ -245,7 +247,7 @@ def print_report(analysis):
 
     uinfo = analysis["urls"]
     iu = uinfo.get("interesting", [])
-    if iu or uinfo.get("dead_count") or uinfo.get("blocked_count"):
+    if iu or any(uinfo.get(k) for k in ("same_answer_count", "unprobed_count", "dead_count", "blocked_count")):
         _sep(); _header(_L(f"İLGİNÇ URL'LER (canlı: {len(iu)}, {uinfo['total']} URL'den)", f"INTERESTING URLs (live: {len(iu)}, of {uinfo['total']})"))
         sc = {3: (C["red"], "🔴"), 2: (C["yellow"], "🟡"), 1: (C["blue"], "🔵")}
         cur = None
@@ -262,6 +264,12 @@ def print_report(analysis):
         if _hl:
             extra.append(_L(f"{len(_hl)} geçmiş+CANLI (unutulmuş yüzey) → raw/_urls_historical_live.txt",
                             f"{len(_hl)} historical+LIVE (forgotten surface) → raw/_urls_historical_live.txt"))
+        if uinfo.get("same_answer_count"):
+            extra.append(_L(f"{uinfo['same_answer_count']} uydurma adla aynı yanıt (login duvarı/SPA) → raw/_urls_same_answer.txt",
+                            f"{uinfo['same_answer_count']} answered like a made-up name (login wall/SPA) → raw/_urls_same_answer.txt"))
+        if uinfo.get("unprobed_count"):
+            extra.append(_L(f"{uinfo['unprobed_count']} istek atılmadı → raw/_urls_unprobed.txt",
+                            f"{uinfo['unprobed_count']} not requested → raw/_urls_unprobed.txt"))
         if uinfo.get("dead_count"):
             extra.append(_L(f"{uinfo['dead_count']} ölü (404 vb) → raw/_urls_dead.txt", f"{uinfo['dead_count']} dead (404 etc.) → raw/_urls_dead.txt"))
         if uinfo.get("blocked_count"):
@@ -422,6 +430,9 @@ def print_report(analysis):
             pp = m["value"].split("=", 1)[1].split("|", 4)
             verb = pp[0] if pp else ""; opth = pp[1] if len(pp) > 1 else ""
             prm = pp[2] if len(pp) > 2 else ""
+            _ost = pp[4].partition("|")[2] if len(pp) > 4 else ""
+            if _ost:
+                verb = f"[{_ost}] {verb}"
             mark = f"{C['red']}⚠️ " if _osens.search(opth) else f"{C['green']}"
             print(f"    {mark}{verb:6} {opth}{C['reset']}  {(C['gray'] + 'param: ' + prm + C['reset']) if prm else ''}")
         if len(oapi) > 60:
@@ -492,11 +503,13 @@ def print_report(analysis):
 
     oob = [m for m in metas if m["kind"] == "oob_ssrf"]
     if oob:
-        _sep(); _header(_L(f"🎯 DOĞRULANMIŞ BLIND SSRF ({len(oob)})", f"🎯 CONFIRMED BLIND SSRF ({len(oob)})"))
-        print(f"  {C['gray']}" + _L("interactsh callback ile DOĞRULANDI (sunucu OAST host'una istek attı). "
-                                     "Callback = kesin kanıt, FP imkansız. En yüksek öncelik — hemen bildir.",
-                                     "CONFIRMED via interactsh callback (server reached the OAST host). "
-                                     "Callback = definitive proof, no FP possible. Top priority — report now.") + f"{C['reset']}")
+        _nd = sum("|dns|" in m["value"] for m in oob)
+        _sep(); _header(_L(f"🎯 BLIND SSRF — {len(oob) - _nd} doğrulanmış, {_nd} yalnızca DNS",
+                           f"🎯 BLIND SSRF — {len(oob) - _nd} confirmed, {_nd} DNS only"))
+        print(f"  {C['gray']}" + _L("http/https/smtp… = sunucu OAST host'una istek attı (kesin kanıt, hemen bildir). "
+                                     "dns = ad yalnızca çözüldü, log/WAF ürünü de olabilir → elle doğrula.",
+                                     "http/https/smtp… = the server reached the OAST host (definitive proof, report now). "
+                                     "dns = the name was only resolved, may be a log/WAF product → verify by hand.") + f"{C['reset']}")
         for m in oob:
             pp = m["value"].split("=",1)[1].split("|",3)
             prm = pp[0] if pp else ""; u = pp[1] if len(pp)>1 else ""
@@ -506,13 +519,14 @@ def print_report(analysis):
 
     vorigins = [m for m in metas if m["kind"] == "origin_verified"]
     if vorigins:
-        _sep(); _header(_L(f"🎯 ORIGIN IP — DOĞRULANMIŞ (CDN/WAF BYPASS) ({len(vorigins)})",
-                           f"🎯 ORIGIN IP — VERIFIED (CDN/WAF BYPASS) ({len(vorigins)})"))
+        _nc = sum("|confirmed|" in m["value"] for m in vorigins)
+        _sep(); _header(_L(f"🎯 ORIGIN IP (CDN/WAF BYPASS) — {_nc} doğrulanmış, {len(vorigins) - _nc} olası",
+                           f"🎯 ORIGIN IP (CDN/WAF BYPASS) — {_nc} verified, {len(vorigins) - _nc} likely"))
         print(f"  {C['gray']}" + _L(
-            "Aday IP'ler hedef fingerprint'le (SAN/no-SNI/title/body/favicon) doğrulandı. "
-            "CONFIRMED = güçlü kanıt, LIKELY = manuel doğrula.",
-            "Candidate IPs verified against the target fingerprint (SAN/no-SNI/title/body/favicon). "
-            "CONFIRMED = strong proof, LIKELY = verify manually.") + f"{C['reset']}")
+            "Sunucu, CDN'in gösterdiği sayfanın aynısını veriyor (yabancı bir ada verdiği cevapla da karşılaştırıldı). "
+            "DOĞRULANDI = aynı sayfa + bu ada özel cevap ya da sertifika, OLASI = elle doğrula.",
+            "The server sends the same page as the CDN (its answer for a foreign name was compared, too). "
+            "CONFIRMED = same page + an answer or certificate for this name, LIKELY = verify by hand.") + f"{C['reset']}")
 
         def _score(m):
             try:
@@ -528,12 +542,19 @@ def print_report(analysis):
             srcs = parts[4] if len(parts) > 4 else ""
             tag = _L("DOĞRULANDI", "CONFIRMED") if verdict == "confirmed" else _L("OLASI", "LIKELY")
             col = C['red'] if verdict == "confirmed" else C['yellow']
-            print(f"    {col}[{tag}]{C['reset']} {C['red']}{ip}{C['reset']} "
-                  f"{C['gray']}(skor {score}){C['reset']}")
+            _for, details = _origin_hosts(details)
+            print(f"    {col}[{tag}]{C['reset']} {C['red']}{ip}{C['reset']} {'→ ' + _for if _for else ''} "
+                  f"{C['gray']}({_L('skor', 'score')} {score}){C['reset']}")
             if details:
                 print(f"        {C['gray']}" + _L("sinyaller: ", "signals: ") + f"{_origin_signals_disp(details)}{C['reset']}")
             if srcs:
                 print(f"        {C['gray']}" + _L("kaynaklar: ", "sources: ") + f"{srcs}{C['reset']}")
+
+    oldips = [m["value"].split("=", 1)[1].split("|") for m in metas if m["kind"] == "origin_unverified"]
+    if oldips:
+        _sep(); _header(_L(f"ORIGIN — doğrulanamayan eski adresler ({len(oldips)})", f"ORIGIN — old addresses that could not be verified ({len(oldips)})"))
+        for p in oldips:
+            print(f"    {C['yellow']}{p[0]}{C['reset']}  {p[1]}  {C['gray']}{_origin_why(p)}{C['reset']}")
 
     _ver_ips = set()
     for _m in vorigins:
@@ -712,7 +733,7 @@ def print_report(analysis):
             "aç, client-side yetki/IDOR test et. Nested olabilir (üst-route ön-eki). Tümü → HTML rapor.",
             "Navigable pages from the frontend router (NOT APIs). Hidden/sensitive page map → open in browser, "
             "test client-side authz/IDOR. May be nested (parent-route prefix). All → HTML report.") + f"{C['reset']}")
-        _rseen = set(); _rshown = 0
+        _rseen = set(); _rshown = 0; _rt_hosts = _hosts_by_path(js_routes, 0, 1)
         for _rp, _fw in _rparsed:
             if _rp in _rseen:
                 continue
@@ -720,7 +741,7 @@ def print_report(analysis):
             if _rshown >= 40:
                 continue
             _rshown += 1
-            print(f"    {C['cyan']}{_rp}{C['reset']}")
+            print(f"    {C['cyan']}{_rp}{C['reset']}  {C['gray']}{', '.join(_rt_hosts.get(_rp, []))}{C['reset']}")
         if len(_rseen) > 40:
             print(f"  {C['gray']}  + {len(_rseen)-40} " +
                   _L("daha → HTML rapordaki '🧭 SPA Sayfa Route' kategorisi",
@@ -739,7 +760,7 @@ def print_report(analysis):
             _pseen.add(_ep)
             _pp.append((p[0] == "1", _ep))
         if _pp:
-            _pp.sort(key=lambda x: (not x[0], x[1]))
+            _pp.sort(key=lambda x: (not x[0], x[1])); _ep_hosts = _hosts_by_path(js_param_eps, 2, 1)
             _sep(); _header(_L(
                 f"🔑 PARAMETRİK ENDPOINT'LER ({len(_pp)} · IDOR/BOLA adayı)",
                 f"🔑 PARAMETRIC ENDPOINTS ({len(_pp)} · IDOR/BOLA candidate)"))
@@ -754,7 +775,7 @@ def print_report(analysis):
                           _L("daha → HTML rapor", "more → HTML report") + f"{C['reset']}")
                     break
                 _flag = (" ⚠️" if _intr else "")
-                print(f"    {C['cyan']}{_ep}{C['reset']}{_flag}")
+                print(f"    {C['cyan']}{_ep}{C['reset']}{_flag}  {C['gray']}{', '.join(_ep_hosts.get(_ep, [])) if _ep[:1] == '/' else ''}{C['reset']}")
 
     js_candidates = [m for m in metas if m["kind"] == "js_candidate"]
     if js_candidates:
@@ -875,6 +896,7 @@ def print_report(analysis):
         "dnsintel":            _L("📧 DNS / E-POSTA GÜVENLİĞİ", "📧 DNS / EMAIL SECURITY"),
         "js_blocked_host":     _L("🚫 JS ÇEKİLEMEYEN HOST (WAF/bloklu)", "🚫 JS UNFETCHABLE HOST (WAF/blocked)"),
         "js_blocked_endpoint": _L("🚫 WAF-BLOKLU ENDPOINT (doğrulanamadı)", "🚫 WAF-BLOCKED ENDPOINT (undetermined)"),
+        "js_unreadable":       _L("🔒 ÇÖZÜLEMEYEN JS (içinde kaçan adres olabilir)", "🔒 UNDECODED JS (may hide addresses)"),
     }
     _extra_by_type = {}
     for _r in _trows:
@@ -974,8 +996,17 @@ def _conf(sources):
         return f"{C['yellow']}" + _L('orta', 'medium') + f" ({n}){C['reset']}"
     return f"{C['gray']}" + _L('düşük', 'low') + f" ({n}){C['reset']}"
 
-def _secret_crit_label(label):
+_JWT_LEVEL = {"kritik": "critical", "yüksek": "high", "orta": "medium", "düşük": "low"}
+
+def _secret_severity(label):
+    """The severity of a js_secret, the same in every report: a key that is public by design is no leak."""
+    if label.startswith("PUBLIC["):
+        return "info"
+    if label.startswith("JWT["):
+        return _JWT_LEVEL.get(label[4:].partition("]")[0], "info")
     l = (label or "").lower()
+    if "twilio sid" in l or "test key" in l:        # names an account; works in a sandbox only
+        return "medium"
 
     crit = ("aws", "gcp", "azure", "private key", "connection string", "service account",
             "digitalocean", "cloudflare", "openai", "anthropic", "npm", "basic-auth",
@@ -983,12 +1014,28 @@ def _secret_crit_label(label):
             "sentry secret",
             "planetscale", "databricks", "airtable")
     if any(k in l for k in crit):
-        return _L("🔴 **KRİTİK**", "🔴 **CRITICAL**")
+        return "critical"
 
     high = ("token", "jwt", "oauth", "webhook", "authorization", "firebase", "square", "key")
-    if any(k in l for k in high):
-        return _L("🟠 **YÜKSEK**", "🟠 **HIGH**")
-    return _L("🟡 ORTA", "🟡 MEDIUM")
+    return "high" if any(k in l for k in high) else "medium"
+
+def _secret_crit_label(label):
+    if label.startswith("PUBLIC["):
+        return "ℹ️ PUBLIC"
+    return {"critical": _L("🔴 **KRİTİK**", "🔴 **CRITICAL**"), "high": _L("🟠 **YÜKSEK**", "🟠 **HIGH**"),
+            "medium": _L("🟡 ORTA", "🟡 MEDIUM"), "low": _L("🔵 DÜŞÜK", "🔵 LOW"), "info": _L("ℹ️ BİLGİ", "ℹ️ INFO")}[_secret_severity(label)]
+
+def _hosts_by_path(metas, path_at, src_at):
+    """{route or path: [hosts of the JS files it stands in]}"""
+    out = {}
+    for m in metas:
+        p = m["value"].split("=", 1)[1].split("|", 2)
+        if len(p) > max(path_at, src_at):
+            hosts = out.setdefault(p[path_at], [])
+            h = _host_url(p[src_at])
+            if h != "?" and h not in hosts:
+                hosts.append(h)
+    return out
 
 def _jwt_disp_label(label):
     if label.startswith("JWT["):
@@ -1000,7 +1047,7 @@ def _jwt_disp_label(label):
 
 def _dnsintel_detail(cat, f1, f2, f3=""):
     if cat == "saas":
-        svc = f1
+        svc = f1.strip() or "?"
         tr = (f"🔎 SaaS PARMAK İZİ — hedef '{svc}' kullanıyor (DNS TXT doğrulama token'ından tespit). "
               f"SALDIRI DEĞERİ: bu, hedefin 3. parti entegrasyon yüzeyini açığa çıkarır. NE YAPILIR (yetkili): "
               f"1) Bu servise ait subdomain/tenant ara ({svc.split()[0].lower()} portalı, SSO giriş sayfası). "
@@ -1232,6 +1279,18 @@ def _dnsintel_detail(cat, f1, f2, f3=""):
         return "info", "🔎", f"NS: {provider}", tr, en
     return "info", "🔎", f"DNS intel: {cat}", f"DNS intel: {cat} {f1} {f2}", f"DNS intel: {cat} {f1} {f2}"
 
+def _origin_hosts(details):
+    """(hosts, other signals) of an origin result."""
+    first, _, rest = (details or "").partition(",")
+    return (first[5:].replace(";", ", "), rest) if first.startswith("HOST=") else ("", details)
+
+def _origin_why(p):
+    """Text for `origin_unverified=ip|host|why|first-last`."""
+    seen = f" ({p[3]})" if len(p) > 3 and p[3].strip("-") else ""
+    if len(p) > 2 and p[2] == "other-content":
+        return _L("bu ad için sertifikası ve özel cevabı var ama sayfası farklı", "has a certificate and an own answer for this name, but another page")
+    return _L(f"DNS geçmişinde{seen}; bize bağlantı vermiyor: kapalı ya da yalnız CDN'e açık", f"from DNS history{seen}; lets us not connect: gone, or open to the CDN only")
+
 def _origin_signals_disp(details):
     if not details:
         return details
@@ -1243,7 +1302,7 @@ def _origin_signals_disp(details):
         ("SSL-SAN-ESLESTI", "SSL-SAN-MATCHED"),
         ("SSL-CN-TAM", "SSL-CN-FULL"),
         ("NO-SNI-DEFAULT-VHOST-SIZINTISI", "NO-SNI-DEFAULT-VHOST-LEAK"),
-        ("CERT-KANITI-YOK(CDN-edge-olabilir)", "NO-CERT-PROOF(may-be-CDN-edge)"),
+        ("CERT-KANITI-YOK(kopya-olabilir)", "NO-CERT-PROOF(may-be-a-copy)"),
     ):
         _en = _en.replace(_tr_tok, _en_tok)
     _en = re.sub(r"(x\d+)-KAYNAK", r"\1-SOURCE", _en)
@@ -1432,11 +1491,11 @@ def save_markdown(analysis, path):
     if surf.get("hosts"):
         L.append("## 🎯 Bug Hunting Queue — " + _L("Önce Buraya Bak (Hunter Brain)","Start Here (Hunter Brain)") + "\n")
         for i, h in enumerate(surf["hosts"][:12], 1):
-            L.append(f"### {i}. {h['host']} — {h['score']}/100 ({h['priority'].upper()}, ~{h.get('est_minutes','?')}dk)\n")
+            L.append(f"### {i}. {h['host']} — {h['score']}/100 ({h['priority'].upper()}, ~{h.get('est_minutes','?')} {_L('dk', 'min')})\n")
             if h["features"]:
                 L.append("**" + _L("Yüzey","Surface") + f":** {', '.join(h['features'])}\n")
             if h.get("roles"):
-                L.append(f"**RBAC rolleri:** {', '.join(h['roles'])} → role escalation dene\n")
+                L.append("**" + _L("RBAC rolleri", "RBAC roles") + f":** {', '.join(h['roles'])} → " + _L("yetki yükseltmeyi dene", "try privilege escalation") + "\n")
             L.append("**Neden:**")
             for r in h["reasons"][:8]:
                 L.append(f"- {r}")
@@ -1499,7 +1558,7 @@ def save_markdown(analysis, path):
 
     uinfo = analysis["urls"]
     iu = uinfo.get("interesting", [])
-    if iu:
+    if iu or any(uinfo.get(k) for k in ("same_answer_count", "unprobed_count", "dead_count", "blocked_count")):
         L.append("## " + _L("İlginç URL'ler","Interesting URLs") + f" ({_L('canlı','live')}: {len(iu)} / {uinfo['total']})\n")
         L.append("| " + _L("Öncelik","Priority") + " | " + _L("Bulgu","Finding") + " | Status | URL |\n|---|---|---|---|")
         pr = {3: _L("YÜKSEK","HIGH"), 2: _L("ORTA","MEDIUM"), 1: _L("DÜŞÜK","LOW")}
@@ -1508,10 +1567,15 @@ def save_markdown(analysis, path):
                      f"{u.get('status', '')} | `{u['url']}` |")
         L.append("")
         notes = []
+        if uinfo.get("same_answer_count"):
+            notes.append(f"{uinfo['same_answer_count']} " + _L("uydurma adla aynı yanıt (login duvarı/SPA)",
+                                                               "answered like a made-up name (login wall/SPA)") + " → `raw/_urls_same_answer.txt`")
+        if uinfo.get("unprobed_count"):
+            notes.append(f"{uinfo['unprobed_count']} " + _L("istek atılmadı", "not requested") + " → `raw/_urls_unprobed.txt`")
         if uinfo.get("dead_count"):
             notes.append(f"{uinfo['dead_count']} " + _L("ölü URL (404 vb)","dead URLs (404 etc)") + " → `raw/_urls_dead.txt`")
         if uinfo.get("blocked_count"):
-            notes.append(f"{uinfo['blocked_count']} CF/WAF bloklu → `raw/_urls_blocked.txt`")
+            notes.append(f"{uinfo['blocked_count']} " + _L("CF/WAF bloklu", "CF/WAF blocked") + " → `raw/_urls_blocked.txt`")
         if notes:
             L.append("_" + _L("Gösterilmedi","Not shown") + ": " + " | ".join(notes) + "_\n")
 
@@ -1541,8 +1605,7 @@ def save_markdown(analysis, path):
             if data["secrets"]:
                 L.append("**" + _L("🔴 SIZAN SECRET'LAR (tam değer)", "🔴 LEAKED SECRETS (full value)") + ":**\n")
                 for label, src, val in data["secrets"]:
-                    _crit = _secret_crit_label(label)
-                    L.append(f"- {_crit} `{label}` = `{val}`  — {src}")
+                    L.append(f"- {label} = `{val}`  — {src}")
                 L.append("")
             for cat in ("warning", "sink", "logic", "hidden", "infra", "comment", "dev"):
                 items = data["findings"].get(cat, [])
@@ -1603,7 +1666,7 @@ def save_markdown(analysis, path):
             _pmseen.add(p[2])
             _pmrows.append((p[0] == "1", p[2], p[1]))
         if _pmrows:
-            _pmrows.sort(key=lambda x: (not x[0], x[1]))
+            _pmrows.sort(key=lambda x: (not x[0], x[1])); _pm_hosts = _hosts_by_path(js_param_md, 2, 1)
             L.append("## 🔑 " + _L("Parametrik Endpoint'ler (IDOR/BOLA adayı)",
                                    "Parametric Endpoints (IDOR/BOLA candidate)") + "\n")
             L.append("_" + _L(
@@ -1613,7 +1676,8 @@ def save_markdown(analysis, path):
                 "test unauthorized access.") + "_\n")
             L.append("| Endpoint | " + _L("İlginç","Interesting") + " | " + _L("Kaynak JS","Source JS") + " |\n|---|---|---|")
             for _intr, _ep, _src in _pmrows:
-                L.append(f"| `{_ep}` | {'⚠️' if _intr else ''} | {_src} |")
+                _more = [h for h in _pm_hosts.get(_ep, []) if h != _host_url(_src)] if _ep[:1] == "/" else []
+                L.append(f"| `{_ep}` | {'⚠️' if _intr else ''} | {_src}{' (+ ' + ', '.join(_more) + ')' if _more else ''} |")
             L.append("")
 
     js_live_md = [m for m in analysis.get("meta_findings", []) if m["kind"] == "js_candidate_live"]
@@ -1670,9 +1734,9 @@ def save_markdown(analysis, path):
         L.append("_" + _L(
             "Frontend router'dan gezinilebilir sayfalar (API DEĞİL). Gizli/hassas sayfa haritası → tarayıcıda aç, client-side yetki/IDOR test et. Nested olabilir.",
             "Navigable pages from the frontend router (NOT APIs). Hidden/sensitive page map → open in browser, test client-side authz/IDOR. May be nested.") + "_\n")
-        L.append("| Route | Framework |")
-        L.append("|---|---|")
-        _seen_rt = set()
+        L.append("| Route | Framework | " + _L("JS'in hostu", "Host of the JS") + " |")
+        L.append("|---|---|---|")
+        _seen_rt, _rt_hosts = set(), _hosts_by_path(js_routes_md, 0, 1)
         for m in sorted(js_routes_md, key=lambda x: x["value"]):
             p = m["value"].split("=", 1)[1].split("|", 2)
             _rt = p[0] if p else ""
@@ -1680,7 +1744,7 @@ def save_markdown(analysis, path):
             if _rt in _seen_rt:
                 continue
             _seen_rt.add(_rt)
-            L.append(f"| `{_rt}` | {_fw} |")
+            L.append(f"| `{_rt}` | {_fw} | {', '.join(_rt_hosts.get(_rt, []))} |")
         L.append("")
 
     js_cands = [m for m in analysis.get("meta_findings", []) if m["kind"] == "js_candidate"]
@@ -1738,6 +1802,8 @@ def save_markdown(analysis, path):
     except Exception:
         _vrows = []
     _VULN_LABELS = {
+        "secret_verified": _L("Secret Doğrulama (canlı mı?)", "Secret Verification (live?)"),
+        "asn_prefix": _L("Hedefin IP Blokları (ASN)", "Target IP Blocks (ASN)"),
         "takeover": _L("Subdomain Takeover", "Subdomain Takeover"),
         "exposure": _L("Hassas Dosya İfşası", "Sensitive File Exposure"),
         "exposure_info": _L("Public Build Dosyası (recon)", "Public Build File (recon)"),
@@ -1754,11 +1820,13 @@ def save_markdown(analysis, path):
         "openapi_op": _L("OpenAPI/Swagger Endpoint", "OpenAPI/Swagger Endpoint"),
         "auth_surface": _L("OIDC/OAuth Kimlik Yüzeyi", "OIDC/OAuth Identity Surface"),
         "origin_verified": _L("Origin IP (CDN arkası)", "Origin IP (behind CDN)"),
+        "origin_unverified": _L("Origin: doğrulanamayan eski adres", "Origin: old address, not verifiable"),
         "favicon_origin": _L("Favicon Origin Eşleşmesi", "Favicon Origin Match"),
         "dalfox": "XSS (dalfox)",
         "fuzz": "Fuzzing",
         "js_blocked_host": _L("JS Çekilemeyen Host (WAF/bloklu)", "JS Unfetchable Host (WAF/blocked)"),
         "js_blocked_endpoint": _L("JS Bloklu Endpoint (WAF)", "JS Blocked Endpoint (WAF)"),
+        "js_unreadable": _L("Çözülemeyen JS", "Undecoded JS"),
         "js_sourcemap": _L("JS Source Map", "JS Source Map"),
         "js_library": _L("JS Kütüphane (sürüm)", "JS Library (version)"),
     }
@@ -1816,7 +1884,7 @@ def save_markdown(analysis, path):
             L.append(f"- {t['technology']} ({', '.join(t['sources'])})")
         L.append("")
 
-    L.append("---\n*ReconCEPTOR v1.3.4 — created by JRosecurity*")
+    L.append(f"---\n*ReconCEPTOR v{VERSION} — created by JRosecurity*")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
@@ -1909,7 +1977,7 @@ def save_findings_jsonl(analysis, path):
         elif m["kind"] == "js_secret":
             p = m["value"].split("=", 1)[1].split("|", 2)
             lines.append(json.dumps({"type": "js_secret", "domain": domain,
-                "label": p[0] if p else "", "source": p[1] if len(p) > 1 else "",
+                "label": p[0] if p else "", "severity": _secret_severity(p[0]), "source": p[1] if len(p) > 1 else "",
                 "value": p[2] if len(p) > 2 else "", "ts": ts}, ensure_ascii=False))
         elif m["kind"] == "js_finding":
             p = m["value"].split("=", 1)[1].split("|", 3)
@@ -1999,7 +2067,9 @@ def _mark_new_rows(rows, new_findings):
             if x:
                 exact.add(str(x).lower())
 
-    for k in ("exposures", "cors", "bypasses", "graphql", "js_secrets", "oob_ssrf",
+    for x in new_findings.get("js_secrets", []):        # "file|value": the file itself is not new
+        exact.add(str(x).lower().split("|", 1)[-1])
+    for k in ("exposures", "cors", "bypasses", "graphql", "oob_ssrf",
               "cloud_buckets", "nuclei", "supplychain", "js_verified"):
         for x in new_findings.get(k, []):
             if not x:
@@ -2016,7 +2086,7 @@ def _mark_new_rows(rows, new_findings):
         v = str(r.get("value", "")).lower()
         link = str(r.get("link", "")).lower()
         is_new = False
-        if v and v in exact:
+        if v and (v in exact or v.lstrip("🔴🟡🟢⚪ ") in exact):
             is_new = True
         elif link and link in exact:
             is_new = True
@@ -2027,14 +2097,14 @@ def _mark_new_rows(rows, new_findings):
                 try:
                     from core.normalizer import safe_host as _sh
                     pr = _up(cand if cand.startswith(("http", "ws")) else "https://" + cand)
-                    path = pr.path or ""
+                    path = (pr.path or "") + (f"?{pr.query}" if pr.query else "")
                     host = _sh(cand)
                 except Exception:
                     path, host = "", ""
-                if path and path in paths:
+                if path and path in paths and str(r.get("type", "")).startswith("js_"):
                     is_new = True
                     break
-                if host and path and f"{host}|{path}" in hostpath:
+                if path and {f"{host}|{path}", f"{str(r.get('host', '')).lower()}|{path}"} & hostpath:
                     is_new = True
                     break
             if not is_new and v in paths:
@@ -2108,6 +2178,30 @@ def _html_dataset(analysis):
                 return False
         return False
 
+    # http:// for a host that answers only there; a path of a script belongs to the page that loads it.
+    from core.normalizer import origin_of, page_origins, plain_http_hosts, source_file
+    from core.url_constructor import fill_placeholders
+    _base_of = {s.get("subdomain"): s["base"] for s in analysis.get("subdomains", []) if s.get("base")}
+    _plain, _pages_of = set(), {}
+    if _ds_rep is not None:
+        try:
+            _plain, _pages_of = plain_http_hosts(_ds_rep), page_origins(_ds_rep.get_values("meta"))
+        except Exception:
+            log_exception("report: the addresses of the hosts could not be read")
+
+    def _at(host):
+        return _base_of.get(host) or ("http://" if host in _plain else "https://") + str(host)
+
+    def _sites(src):
+        """Origins on which a path from this source is asked for."""
+        f = source_file(src)
+        on = [o for o in _pages_of.get(f) or [origin_of(f)] if o and _ep_in_scope(_sub_host(o))]
+        return on or [_at(domain)]
+
+    def _links(src, path):
+        path = fill_placeholders(path) if path.startswith("/") else ""
+        return [o + path for o in _sites(src)] if path else []
+
     def add(**kw):
         kw.setdefault("priority", "")
         kw.setdefault("severity", "")
@@ -2120,7 +2214,7 @@ def _html_dataset(analysis):
 
     for h in analysis.get("attack_surface", {}).get("hosts", []):
         add(type="attack_surface", value=h.get("host", ""), priority=h.get("priority", ""),
-            link=f"https://{h.get('host', '')}",
+            link=_at(h.get("host", "")),
             detail=_L("saldırı yüzeyi skoru","attack surface score") + f" {h.get('score', '')} · "
                    f"{', '.join(h.get('features', [])[:6])}",
             extra=" | ".join(h.get("tests", [])[:4]))
@@ -2138,7 +2232,7 @@ def _html_dataset(analysis):
         if s.get("title"):
             det.append(str(s["title"])[:70])
         add(type="subdomain", value=s.get("subdomain", ""), priority=s.get("priority", ""),
-            link=f"https://{s.get('subdomain', '')}",
+            link=_at(s.get("subdomain", "")),
             detail=" · ".join(det),
             extra=_L("kaynak: ", "source: ") + ", ".join(s.get("sources", [])[:6]))
 
@@ -2171,7 +2265,7 @@ def _html_dataset(analysis):
             add(type="technology", value=t.get("technology", ""),
                 detail=_L("dikkat çekici · nerede","notable · where") + f": {where}",
                 extra=_L("kaynak: ", "source: ") + ", ".join(srcs[:4]),
-                links=[f"https://{h}" for h in hosts[:12]])
+                links=[_at(h) for h in hosts[:12]])
 
     for s in analysis.get("secrets", []):
         add(type="secret", value=s.get("value", ""),
@@ -2210,7 +2304,7 @@ def _html_dataset(analysis):
     _recon_paths, _recon_hostpaths = _verified_recon_keys(analysis.get("meta_findings", []))
     _js_live_seen = {}
 
-    for m in analysis.get("meta_findings", []):
+    def _add_finding(m):
         k = m.get("kind"); v = m.get("value", "")
         try:
             body = v.split("=", 1)[1] if "=" in v else v
@@ -2231,7 +2325,7 @@ def _html_dataset(analysis):
                 _is_dyn = js_url_raw.startswith("[dyn] ")
                 js_url = js_url_raw[6:] if _is_dyn else js_url_raw
                 _dyn_badge = _L("🧩 dinamik-kurulum · ", "🧩 dynamic-build · ") if _is_dyn else ""
-                lnk = f"https://{host}{ep}" if ep.startswith("/") else ep
+                lnk = _at(host) + ep if ep.startswith("/") else ep
 
                 _ep_low = ep.lower()
                 _crit_pats = [
@@ -2245,7 +2339,7 @@ def _html_dataset(analysis):
                     ("/.env", _L("🔴 .env config dışa açık — API key/DB cred sızıntısı", "🔴 .env config exposed — API key/DB cred leak")),
                     ("/.git/", _L("🔴 .git ifşası — kaynak kodu çekilebilir", "🔴 .git exposure — source code retrievable")),
                     ("wp-config", _L("🔴 wp-config sızıntısı — DB kimlik bilgileri", "🔴 wp-config leak — DB credentials")),
-                    ("credentials", _L("🔴 Credentials dosyası — API/AWS key sızıntısı", "🔴 Credentials file — API/AWS key leak")),
+                    (".aws/credentials", _L("🔴 Credentials dosyası — API/AWS key sızıntısı", "🔴 Credentials file — API/AWS key leak")),
                     ("/backup/", _L("🟠 Backup dizini — dump içerebilir", "🟠 Backup directory — may contain dumps")),
                     ("phpinfo", _L("🟠 phpinfo — sistem bilgi ifşası", "🟠 phpinfo — system info disclosure")),
                     ("swagger", _L("🟡 Swagger docs — API endpoint listesi", "🟡 Swagger docs — API endpoint list")),
@@ -2305,7 +2399,7 @@ def _html_dataset(analysis):
                         if len(_srcs) > 4:
                             _shown += "  (+%d JS)" % (len(_srcs) - 4)
                         rows[_ri]["extra"] = _shown
-                    continue
+                    return
                 add(type="js_live", value=ep, host=host, link=lnk,
                     detail=_detail,
                     extra=(("JS: " + js_url) if js_url else ""),
@@ -2331,10 +2425,19 @@ def _html_dataset(analysis):
                     "UNFETCHED": _L("ÇEKİLEMEDİ", "UNFETCHED"),
                     "PARTIAL": _L("KISMİ", "PARTIAL"),
                 }.get(_tag, _tag)
-                add(type="js_blocked_host", value=_bhost, link=f"https://{_bhost}",
+                add(type="js_blocked_host", value=_bhost, link=_at(_bhost),
                     detail=f"[{_tagL}] " + _dt, priority=_sev, severity=_sev,
                     extra=_L("→ raw/_js_files_blocked.txt (tam JS URL listesi)",
                              "→ raw/_js_files_blocked.txt (full JS URL list)"))
+        elif k == "js_unreadable":
+            _why, _, _usrc = body.partition("|")
+            _whyL = {"symbols": _L("kod yalnızca simgelerden oluşuyor (JSFuck/AAEncode benzeri)", "the code is written in symbols only (like JSFuck/AAEncode)"),
+                     "strings": _L("metinler tanınmayan bir çözücüden geliyor", "its strings come from an unknown decoder"),
+                     "packed": _L("kodun kendisi şifreli bir metin, eval ile çalışıyor", "the code itself is a coded text that runs through eval")}.get(_why, _why)
+            add(type="js_unreadable", value=_usrc, link=_usrc if _usrc.startswith("http") else "", priority="low", severity="info",
+                detail=_L(f"🔒 Çözülemedi: {_whyL}. İçindeki adresler bu raporda eksik olabilir (bulgu değil, kapsam uyarısı)",
+                          f"🔒 Not decoded: {_whyL}. Addresses in it may be missing from this report (a note on coverage, not a finding)"),
+                extra=_L("→ elle incele veya --headless ile tara", "→ look at it by hand or scan with --headless"))
         elif k == "js_blocked_endpoint":
 
             p = body.split("|", 2)
@@ -2342,7 +2445,7 @@ def _html_dataset(analysis):
             _bh = p[1] if len(p) > 1 else ""
             _bsrc = p[2] if len(p) > 2 else ""
 
-            _lnk = f"https://{_bh}{_bep}" if _bep.startswith("/") and _bh else \
+            _lnk = _at(_bh) + _bep if _bep.startswith("/") and _bh else \
                    (_bep if _bep.startswith(("http", "ws")) else "")
             add(type="js_blocked_endpoint", value=_bep, host=_bh, link=_lnk, priority="high", severity="high",
                 detail=_L(f"🚫 WAF/CF-bloklu (denendi, canlı/ölü belirlenemedi){' · host: ' + _bh if _bh else ''} "
@@ -2386,12 +2489,8 @@ def _html_dataset(analysis):
                             extra="JS: " + js_host)
                 elif ep.startswith("/"):
 
-                    _js_in_scope = _ep_in_scope(js_host)
-                    if _js_in_scope:
-                        link_url = f"https://{js_host}{ep}"
-                    else:
-                        link_url = f"https://{domain}{ep}"
-                    add(type="js_endpoint", value=ep, link=link_url, priority=_dyn_pri,
+                    _on = _links(_src_raw, ep)
+                    add(type="js_endpoint", value=ep, link=_on[0] if _on else "", links=_on[1:], priority=_dyn_pri,
                         detail=_dyn_badge + (_L("ilginç", "interesting") if interesting else ""),
                         extra="JS: " + js_host + _dyn_extra)
                 else:
@@ -2412,7 +2511,7 @@ def _html_dataset(analysis):
                 _dyn_pri_pe = "high" if _is_dyn else ""
 
                 sample = re.sub(r"\[\[?\.\.\.[^\]]*\]\]?", "test", ep)
-                sample = re.sub(r"/:[A-Za-z_]\w*\(([^|)]+)[^)]*\)", r"/\1", sample)
+                sample = re.sub(r"/:[A-Za-z_]\w*\(([^|)]+)[^)]*\)", lambda m: "/" + (m.group(1) if re.fullmatch(r"[\w\-]+", m.group(1)) else "1"), sample)
                 sample = re.sub(r"/:[A-Za-z_]\w*\??", "/1", sample)
                 sample = re.sub(r":[A-Za-z_]\w*", "1", sample)
                 sample = re.sub(r"\[[^\]]+\]|<[^>]+>|\{[^}]+\}", "1", sample)
@@ -2421,14 +2520,7 @@ def _html_dataset(analysis):
                 extra_links = []
                 if sample.startswith("/"):
 
-                    _js_in_scope = _ep_in_scope(js_host)
-                    if _js_in_scope and js_host != domain:
-                        link = f"https://{js_host}{sample}"
-
-                        if js_host == domain or js_host.endswith("." + domain):
-                            extra_links = [f"https://{domain}{sample}"]
-                    else:
-                        link = f"https://{domain}{sample}"
+                    link, *extra_links = [o + sample for o in _sites(_src_raw)]
                 elif sample.startswith("http"):
                     link = sample
                 add(type="js_param_endpoint", value=ep, link=link, links=extra_links, priority=_dyn_pri_pe,
@@ -2455,25 +2547,7 @@ def _html_dataset(analysis):
             src_js = p[1] if len(p) > 1 else ""
             val = p[2] if len(p) > 2 else ""
 
-            _csev = None
-            if label.startswith("JWT["):
-
-                if "[kritik]" in label:
-                    _csev = "critical"
-                elif "[yüksek]" in label:
-                    _csev = "high"
-                elif "[orta]" in label:
-                    _csev = "medium"
-                elif "[düşük]" in label:
-                    _csev = "low"
-                else:
-                    _csev = "info"
-            elif label.startswith("PUBLIC["):
-                _csev = "info"
-
-            _crit = "ℹ️ PUBLIC" if label.startswith("PUBLIC[") else _secret_crit_label(label)
-            if _csev is None:
-                _csev = "critical" if ("KRİTİK" in _crit or "CRITICAL" in _crit) else ("high" if ("YÜKSEK" in _crit or "HIGH" in _crit) else "medium")
+            _csev, _crit = _secret_severity(label), _secret_crit_label(label)
             _disp_label = _jwt_disp_label(label)
             add(type="js_secret", value=val, severity=_csev,
                 detail=_L(f"{_crit} {_disp_label} — bulunduğu JS: {src_js}",
@@ -2535,16 +2609,9 @@ def _html_dataset(analysis):
             _fw = p[2] if len(p) > 2 else "router"
             _rsrc = _sub_host(_src) if _src and _src.startswith("http") else "-"
             _rpath = _route if _route.startswith("/") else ("/" + _route)
-            _rhost = ""
-            if _src.startswith("http"):
-                try:
-                    from urllib.parse import urlparse as _up
-                    _rhost = _up(_src).netloc
-                except Exception:
-                    _rhost = ""
-            _rlink = (f"https://{_rhost}{_rpath}") if _rhost else ((f"https://{domain}{_rpath}") if domain else "")
+            _rlink, *_rmore = [o + _rpath for o in _sites(_src)]
             add(type="js_route", value=_route, severity="low", priority="low",
-                link=_rlink,
+                link=_rlink, links=_rmore,
                 detail=_L(
                     f"🧭 SPA SAYFA-ROUTE'U ({_fw}) — frontend router'dan · kaynak JS: {_rsrc} · "
                     f"YAP: API endpoint DEĞİL, gezinilebilir sayfa. Tarayıcıda aç → client-side yetki/IDOR test et "
@@ -2563,7 +2630,7 @@ def _html_dataset(analysis):
             hint = p[4] if len(p) > 4 else ""
 
             if _is_recon_dup(url_or_path, _recon_paths, _recon_hostpaths):
-                continue
+                return
 
             _sev_map = {"high": "high", "medium": "medium", "low": "low", "info": "info"}
             _sev = _sev_map.get(conf, "low")
@@ -2688,17 +2755,24 @@ def _html_dataset(analysis):
             ip = p[2] if len(p) > 2 else ""
             details = p[3] if len(p) > 3 else ""
             srcs = p[4] if len(p) > 4 else ""
-            sev = "critical" if verdict == "confirmed" else "high"
+            sev = "critical" if verdict == "confirmed" else "medium"
             tag = _L("DOĞRULANDI", "CONFIRMED") if verdict == "confirmed" else _L("OLASI", "LIKELY")
+            _for, details = _origin_hosts(details)
             _sig = _origin_signals_disp(details)
+            _for = f"{_for}: " if _for else ""
+            _how = (("CDN/WAF arkasındaki GERÇEK sunucu: CDN'in gösterdiği sayfanın aynısını doğrudan veriyor", "the REAL server behind CDN/WAF: "
+                     "it directly sends the same page as the CDN") if verdict == "confirmed" else
+                    ("OLASI origin: bu ada özel cevap veriyor ama sayfa tam karşılaştırılamadı → elle doğrula", "LIKELY origin: it has an own answer "
+                     "for this name, but the page could not be compared completely → verify by hand"))
             add(type="origin_verified", value=ip, severity=sev,
-                detail=_L(f"🎯 ORIGIN IP [{tag}] (skor {score}) — CDN/WAF arkasındaki GERÇEK sunucu, "
-                          f"hedef fingerprint'le doğrulandı. Sinyaller: {_sig}. Kaynaklar: {srcs}. "
+                detail=_L(f"🎯 ORIGIN IP [{tag}] {_for}(skor {score}) — {_how[0]}. Sinyaller: {_sig}. Kaynaklar: {srcs}. "
                           f"Doğrudan bağlanıp WAF'ı bypass etmeyi dene.",
-                          f"🎯 ORIGIN IP [{tag}] (score {score}) — the REAL server behind CDN/WAF, "
-                          f"verified against the target fingerprint. Signals: {_sig}. Sources: {srcs}. "
+                          f"🎯 ORIGIN IP [{tag}] {_for}(score {score}) — {_how[1]}. Signals: {_sig}. Sources: {srcs}. "
                           f"Try connecting directly to bypass the WAF."),
                 source="origin")
+        elif k == "origin_unverified":
+            p = body.split("|")
+            add(type="origin_unverified", value=p[0], severity="info", detail=f"{p[1] if len(p) > 1 else ''}: {_origin_why(p)}", source="origin")
         elif k == "favicon_origin":
             p = body.split("|", 1)
             ip = (p[0] if p else "").strip()
@@ -2743,15 +2817,19 @@ def _html_dataset(analysis):
                 source="discovery")
         elif k == "openapi_op":
 
-            p = body.split("|", 4)
+            p = body.split("|", 5)
             verb = p[0] if p else ""
             opath = p[1] if len(p) > 1 else ""
             prm = p[2] if len(p) > 2 else ""
             oauth = p[3] if len(p) > 3 else ""
             spec = p[4] if len(p) > 4 else ""
+            _ostate = p[5] if len(p) > 5 else ""
             _sens = re.search(r"admin|internal|debug|token|secret|password|account|payment|invoice|"
                               r"refund|delete|export|impersonat|privilege|role|config", opath, re.I)
-            add(type="openapi_op", value=f"{verb} {opath}",
+            _on = {"live": _L("CANLI", "LIVE"), "dead": _L("bu sunucuda yok", "not on this server"),
+                   "same": _L("uydurma adla aynı yanıt", "answers like a made-up name")}
+            _ostate = " ".join(_on.get(x, x) for x in _ostate.split(":"))
+            add(type="openapi_op", value=f"{verb} {opath}" + (f"  [{_ostate}]" if _ostate else ""),
                 severity=("medium" if _sens else "info"),
                 link=(spec if spec.startswith("http") else ""),
                 detail=_L(f"OpenAPI dokümante endpoint"
@@ -2852,12 +2930,12 @@ def _html_dataset(analysis):
                 _access_label = "public — HEDEFE AİT OLMAYABİLİR (isim çakışması)"
                 _access_label_en = "public — MAY NOT BELONG TO TARGET (name collision)"
                 _detail_tr = (f"☁️ Cloud bucket ({provider.upper()}) — {_src}. "
-                              f"⚠️ PUBLIC ama içerikte hedefin ({url.split('/')[2] if '://' in url else '?'}) domain/apex izi YOK. "
+                              f"⚠️ PUBLIC ama içerikte hedefin ({domain}) domain/apex izi YOK. "
                               f"Yaygın isim çakışması ihtimali yüksek — bu bucket başka bir şirkete ait olabilir. "
                               f"Doğrulama: bucket'a manuel bak (JS/apps referansı, dosya adları, policy owner). "
                               f"Hedefinse yine PUBLIC bulgu (kritik). Değilse yoksay.")
                 _detail_en = (f"☁️ Cloud bucket ({provider.upper()}) — {_src_en}. "
-                              f"⚠️ PUBLIC but content lacks target ({url.split('/')[2] if '://' in url else '?'}) domain/apex trace. "
+                              f"⚠️ PUBLIC but content lacks target ({domain}) domain/apex trace. "
                               f"Likely a common-name collision — bucket may belong to another company. "
                               f"Verify: inspect manually (JS/app references, file names, policy owner). "
                               f"If actually target's, still a PUBLIC finding (critical). Otherwise ignore.")
@@ -2884,6 +2962,14 @@ def _html_dataset(analysis):
             proto = p[2] if len(p) > 2 else "oob"
             variant = p[3] if len(p) > 3 else ""
             vtxt = f", {variant}" if variant else ""
+            if proto == "dns":          # a log analyser or a mail filter also looks names up
+                add(type="oob_ssrf", value=f"{param} @ {url}", severity="medium", link=(url if url.startswith("http") else ""),
+                    detail=_L(f"🟠 YALNIZCA DNS SORGUSU ({variant}) — '{param}' içindeki alan adı çözüldü ama sunucudan istek gelmedi. "
+                              f"SSRF olabilir (çıkış filtreli) ya da yalnızca bir log/WAF ürünü adı çözmüştür. Elle doğrula.",
+                              f"🟠 DNS QUERY ONLY ({variant}) — the name in '{param}' was resolved, but no request came from the server. "
+                              f"May be SSRF with filtered egress, or only a log/WAF product resolving names. Verify by hand."),
+                    source="oob")
+                return
             add(type="oob_ssrf", value=f"{param} @ {url}", severity="critical",
                 link=(url if url.startswith("http") else ""),
                 detail=_L(f"🎯 DOĞRULANMIŞ Blind SSRF ({proto} callback{vtxt}) — '{param}' parametresi "
@@ -2935,7 +3021,7 @@ def _html_dataset(analysis):
                 detail=_L(f"⚠ OLASI SUBDOMAIN TAKEOVER — {service} (CNAME + parmak izi eşleşti)", f"⚠ POSSIBLE SUBDOMAIN TAKEOVER — {service} (CNAME + fingerprint matched)"),
                 extra=f"CNAME: {cname}",
                 source=service,
-                link=(f"https://{sub}" if sub else ""))
+                link=(_at(sub) if sub else ""))
         elif k == "js_sourcemap":
             p = body.split("|", 2)
             has_src = p[0] == "1" if p else False
@@ -2989,6 +3075,13 @@ def _html_dataset(analysis):
                 source="asn")
         elif k in ("favicon", "asn", "org", "favicon_query"):
             add(type=k, value=v, extra=_L("kaynak: ", "source: ") + ", ".join(m.get("sources", [])[:4]))
+
+    for m in analysis.get("meta_findings", []):
+        try:
+            _add_finding(m)
+        except Exception:       # one odd value must not cost the whole report
+            log_exception(f"report: finding of the kind {m.get('kind')} could not be formatted")
+            add(type=str(m.get("kind") or "other"), value=str(m.get("value", "")), source=", ".join(m.get("sources", [])[:4]))
 
     _mark_new_rows(rows, analysis.get("new_findings"))
     stats = analysis.get("stats", {})
@@ -3153,6 +3246,7 @@ def _js_group_by_host(domain, js_secrets, js_eps, js_finds):
 
             label = f"{_secret_crit_label(label)} {_jwt_disp_label(label)}"
             _h(_host_url(src))["secrets"].append((label, src, val))
+            _h(_host_url(src))["secrets"].sort(key=lambda x: next((n for n, i in enumerate("🔴🟠🟡🔵") if x[0].startswith(i)), 9))     # the worst first
     for m in js_finds:
         p = m["value"].split("=", 1)[1].split("|", 3)
         if len(p) >= 3:

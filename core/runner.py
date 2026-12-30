@@ -56,8 +56,10 @@ def _read_capped(path, cap):
         return ""
 
 def _signal_group(proc, sig):
+    # Started with start_new_session: the group has the number of the process and lives on in its children when the
+    # process itself is gone; getpgid() would fail then and leave a browser or a scanner running.
     try:
-        os.killpg(os.getpgid(proc.pid), sig)
+        os.killpg(proc.pid, sig)
     except Exception:
         try:
             proc.send_signal(sig)
@@ -306,6 +308,8 @@ def run_tool(
             try:
                 if proc.poll() is None:
                     _signal_group(proc, signal.SIGKILL)
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)         # helpers it left behind
             except Exception:
                 pass
             _unregister_proc(proc)

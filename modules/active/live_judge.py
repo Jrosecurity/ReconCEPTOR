@@ -10,12 +10,14 @@ import time
 from collections import deque
 from urllib.parse import unquote, urlsplit
 
+from core import cf_gate
 from core.url_constructor import FILL_ID
 
 DEAD = (404, 410)
 BUSY = frozenset({429, 502, 503, 504, *range(520, 531)})
+SLOW_FROM = 3.5         # seconds for one answer; such a host gets fewer requests and a longer timeout
 _CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
-_EXT = re.compile(r"\.(?:json|xml|php\d?|aspx?|ashx|asmx|svc|jspx?|do|action|html?|pdf|csv|xlsx?|docx?|zip|txt|cgi|cfm|"
+_EXT = re.compile(r"\.(?:json|xml|php\d?|aspx?|ashx|asmx|svc|jspx?|do|action|html?|pdf|csv|xlsx?|docx?|zip|gz|tar|rar|7z|txt|cgi|cfm|"
                   r"png|jpe?g|gif|svg)$", re.I)
 _VOLATILE = re.compile(r"[0-9a-fA-F]{8,}|[A-Za-z0-9+/_=\-]{24,}|\d+")
 _ERROR_PAGE = re.compile(r"/(?:404|not-?found|errors?)(?:\b|/|\.|$)", re.I)
@@ -113,6 +115,8 @@ class _Host:
         self.silent, self.answered, self.refusing = 0, False, 0.0
         self.control = self.refusal = None      # an address answered normally; the last refusal
         self.lost = 0
+        self.slow = self.measured = False       # needs more than the usual timeout for its answers, see is_slow()
+        self.kept, self.made = {}, {}           # answers of a slow host, for the stages that ask the same again
 
     def dead(self):
         return self.lost >= self.LOST or self.silent >= (self.SILENCE if self.answered else self.SILENCE_NEW)
@@ -129,6 +133,18 @@ class _Host:
                 return
             self.answered, self.control, self.refusing, self.lost, self.refusal = True, url, 0.0, 0, None
         self.rate.answered()
+
+    def is_slow(self, base, ask):
+        """After an answer that took seconds: is it the whole host, or only that address (a report, a start page, the
+        first start of a server)? A made-up name tells; asked once. On a slow host many checks are left out."""
+        with self.lock:
+            if self.measured:
+                return self.slow
+            self.measured = True
+        began = cf_gate.clock()
+        ask(f"{base}/zz9{os.urandom(6).hex()}-notfound", timeout=Judge.SLOW)
+        self.slow = cf_gate.clock() - began > SLOW_FROM
+        return self.slow
 
     def slow_down(self, sig, began):
         with self.lock:
@@ -155,6 +171,11 @@ def hosts_of(datastore):
     return hosts
 
 
+def host_state(datastore, base):
+    """The _Host of an address like https://h, shared by all stages."""
+    return datastore.__dict__.setdefault("_judge_hosts", {}).setdefault(urlsplit(base).netloc, _Host())
+
+
 def _methods(sig):
     return {m.strip().upper() for k in ("allow", "acam") for m in (sig.get(k) or "").split(",")} & _CHANGING
 
@@ -164,7 +185,8 @@ class Judge:
 
     def __init__(self, probe, once, hosts=None):
         self._cache, self._lock, self._hosts = {}, threading.Lock(), {} if hosts is None else hosts
-        self.probe, self.once = self._paced(probe), self._paced(once)
+        self._mine = set()                      # asked by this stage: a second question is meant to be a new one
+        self.probe, self.once = self._kept(self._paced(probe), "probe"), self._kept(self._paced(once), "once")
 
     def _host(self, url):
         with self._lock:
@@ -185,6 +207,22 @@ class Judge:
                 elif h.rate.floor and domain(netloc) == mine or time.monotonic() - h.rate.held_at < 2.0:
                     host.rate = h.rate
 
+    def _kept(self, fn, kind):
+        """Each answer of a slow host takes seconds: one that an earlier stage got is used once more."""
+        def ask(url, **kw):
+            key, host = (kind, url, kw.get("method") or "GET"), self._host(url)
+            with self._lock:
+                again = key in self._mine
+                self._mine.add(key)
+            if host.slow and not again and key in host.kept:
+                return dict(host.kept[key])
+            began = cf_gate.clock()
+            sig = fn(url, **kw)
+            if self._usable(sig) and cf_gate.clock() - began > SLOW_FROM and not set(kw) - {"method", "timeout"}:
+                host.kept[key] = dict(sig)
+            return sig
+        return ask
+
     def _paced(self, fn):
         def ask(url, **kw):
             host, sig, alone = self._host(url), None, 0
@@ -194,9 +232,16 @@ class Judge:
                 began = host.rate.wait()
                 if host.dead():
                     return host.refusal
+                if host.slow:
+                    kw.setdefault("timeout", self.SLOW)
+                start = cf_gate.clock()
                 sig = fn(url, **kw)
                 if not host.refused(sig):
                     host.note(sig, url)
+                    if sig:
+                        sig["took"] = cf_gate.clock() - start
+                        if sig["took"] > SLOW_FROM:
+                            host.is_slow("{0.scheme}://{0.netloc}".format(urlsplit(url)), fn)
                     return sig
                 control = host.control
                 other = fn(control) if control and control != url else None
@@ -213,26 +258,38 @@ class Judge:
             return sig
         return ask
 
+    SLOW = 15.0             # seconds
+
     def ask(self, base, path, patient=False):
-        """Answer to GET. `patient`: once more with a longer timeout (slow endpoint, connection broken once)."""
+        """Answer to GET. `patient`: once more with a longer timeout (slow endpoint, connection broken once). A host
+        that has never answered gets this for its first requests only."""
         sig = self.probe(base + path)
-        if sig is None and patient and self._host(base).answered:
-            sig = self.probe(base + path, timeout=15.0)
+        host = self._host(base)
+        if sig is None and patient and not host.slow and (host.answered or host.silent <= 3):
+            sig = self.probe(base + path, timeout=self.SLOW)
         return sig
+
+    def slow(self, base):
+        return self._host(base).slow
 
     def new_round(self):
         with self._lock:
             hosts = list(self._hosts.values())
+            if cf_gate.on():                    # made-up names were challenged as well: ask for them again
+                for slot in [s for c in (self._cache, *(h.made for h in hosts)) for s in c.values()]:
+                    if slot[1] and slot[1].get("blocked"):
+                        slot[2] = 0
         for host in hosts:
             host.new_round()
 
-    def _cached(self, key, make):
+    def _cached(self, key, make, tries=3):
+        host = self._host(key[0])
         with self._lock:
-            slot = self._cache.setdefault(key, [threading.Lock(), None, 0])
+            slot = (host.made if host.slow else self._cache).setdefault(key, [threading.Lock(), None, 0])
         with slot[0]:
             sig = slot[1]
             # "Busy" or no answer is not remembered at once: the next endpoint asks again, three times at most.
-            if slot[2] < 3 and (sig is None or sig.get("blocked") or sig.get("status") in BUSY):
+            if slot[2] < tries and (sig is None or sig.get("blocked") or sig.get("status") in BUSY):
                 slot[1] = make()
                 slot[2] += 1
             return slot[1]
@@ -243,12 +300,18 @@ class Judge:
         return "zz9" + os.urandom(6).hex() + "-notfound" if i == 0 else \
             "q" + "".join(chr(97 + b % 26) for b in os.urandom(11))
 
-    def made_up(self, base, path, i=0, method=""):
-        """Answer to the i-th made-up name at the place of `path`."""
+    def _time(self, sig):
+        """What is compared with a slow answer is waited for as long; the usual timeout may have been too short for it."""
+        return {"timeout": self.SLOW} if (sig or {}).get("took", 0) > SLOW_FROM else {}
+
+    def made_up(self, base, path, i=0, method="", sig=None):
+        """Answer to the i-th made-up name at the place of `path`, which answered with `sig`."""
+        more = self._time(sig)
+
         def make():
             url = base + neighbour(path, self._name(i))
-            return self.once(url, method=method) if method else self.probe(url)
-        return self._cached((base, neighbour(path, "\0"), i, method), make)
+            return self.once(url, method=method, **more) if method else self.probe(url, **more)
+        return self._cached((base, neighbour(path, "\0"), i, method), make, 5 if more else 3)
 
     @staticmethod
     def _keys(sig):
@@ -299,20 +362,20 @@ class Judge:
             return "blocked"
         st, first = sig.get("status") or 0, sig.get("orig_status") or sig.get("status") or 0
         if st in BUSY or first in BUSY:
-            return "live" if self._busy_alone(base, path, first) else "busy"
+            return "live" if self._busy_alone(base, path, first, **self._time(sig)) else "busy"
         moved = 300 <= first < 400
         if st in DEAD or st == 0:
             return "dead"
         target = self._target(sig)
         if moved and target and _ERROR_PAGE.search(target[1]):
             return "dead"
-        one = self.made_up(base, path)
+        one = self.made_up(base, path, sig=sig)
         if not self._usable(one):
             return "unknown"
         data = 200 <= st < 300 and not sig.get("is_html")
         if one.get("status") in DEAD and data:
             return "live"
-        two = self.made_up(base, path, 1)
+        two = self.made_up(base, path, 1, sig=sig)
         stable = self._usable(two)
         if not stable:
             two = one
@@ -322,22 +385,22 @@ class Judge:
             return "same"
         if not data:        # a firewall may have started to refuse everything since the made-up names were asked
             for _ in range(2):
-                now = self.probe(base + neighbour(path, self._name(0)))
+                now = self.probe(base + neighbour(path, self._name(0)), **self._time(sig))
                 if now and (not self._usable(now) or self._like(sig, now, stable)):
                     return "blocked"
-                again = self.probe(base + path)     # a server that answers 403 or 404 at random proves nothing
+                again = self.probe(base + path, **self._time(sig))      # a server that answers 403 or 404 at random proves nothing
                 if again and again.get("status") != st:
                     return "busy" if again.get("status") in BUSY else "same"
         return "live"
 
-    def _busy_alone(self, base, path, status):
+    def _busy_alone(self, base, path, status, **more):
         """502 or 429 at this address only, each time, while made-up names next to it are answered: a real route."""
         for _ in range(2):
-            other = self.probe(base + neighbour(path, self._name(0)))
+            other = self.probe(base + neighbour(path, self._name(0)), **more)
             if not self._usable(other) or other.get("orig_status") in BUSY:
                 return False
             time.sleep(0.4)
-            sig = self.probe(base + path)
+            sig = self.probe(base + path, **more)
             if not sig or (sig.get("orig_status") or sig.get("status")) != status:
                 return False
         return True
@@ -346,7 +409,7 @@ class Judge:
         """The 404 of a route ("no such customer") is not the 404 of an unknown path."""
         if not sig or sig.get("status") not in DEAD or sig.get("redirected"):
             return False
-        one, two = self.made_up(base, path), self.made_up(base, path, 1)
+        one, two = self.made_up(base, path, sig=sig), self.made_up(base, path, 1, sig=sig)
         return bool(one and two and one.get("status") == two.get("status") == sig["status"]
                     and not one.get("blocked") and self._equal(one, two) and not self._equal(sig, one)
                     and not self._equal(sig, two))
@@ -357,7 +420,7 @@ class Judge:
         sig = self.once(base + path, method="OPTIONS")
         if not sig or sig.get("blocked") or sig.get("status") in BUSY:
             return None
-        other = self.made_up(base, path, 0, "OPTIONS")
+        other = self.made_up(base, path, 0, "OPTIONS", sig)
         if not other or other.get("blocked") or other.get("status") in BUSY:
             return None
         st, ost = sig.get("status") or 0, other.get("status") or 0

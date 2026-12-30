@@ -36,39 +36,19 @@ def asn_prefix_ips(datastore, cap=_MAX_ASN_IPS):
                     return out
     return out
 
-def neighbor_ips(seed_ips, prefix=_NEIGHBOR_PREFIX, cap=_MAX_NEIGHBOR_IPS, org_prefixes=None):
-    out = set()
-    seeds = set(str(s) for s in seed_ips)
-    org_nets = []
-    for p in (org_prefixes or []):
+def neighbor_ips(seed_ips, prefix=_NEIGHBOR_PREFIX, cap=_MAX_NEIGHBOR_IPS):
+    """The addresses next to found servers, the nearest first and in turn, so that the limit does not cut off a seed."""
+    nets = {}
+    for ip in dict.fromkeys(map(str, seed_ips)):
         try:
-            org_nets.append(ipaddress.ip_network(p, strict=False))
-        except ValueError:
-            pass
-    for ip in seeds:
-        try:
-            addr = ipaddress.ip_address(ip)
+            if ipaddress.ip_address(ip).version == 4:
+                nets.setdefault(ipaddress.ip_network(f"{ip}/{prefix}", strict=False), ipaddress.ip_address(ip))
         except ValueError:
             continue
-        if addr.version != 4:
-            continue
-        try:
-            net = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
-        except ValueError:
-            continue
-        for host in net.hosts():
-            nip = str(host)
-            if nip in seeds:
-                continue
-            if org_nets:
-                try:
-                    naddr = ipaddress.ip_address(nip)
-                except ValueError:
-                    continue
-                if not any(naddr.version == n.version and naddr in n for n in org_nets):
-                    continue
-            if is_valid_public_ip(nip):
-                out.add(nip)
-                if len(out) >= cap:
-                    return out
+    rows = [sorted((h for h in net.hosts() if h != seed), key=lambda h, s=seed: abs(int(h) - int(s))) for net, seed in nets.items()]
+    out = []
+    for i in range(max(map(len, rows), default=0)):
+        for row in rows:
+            if i < len(row) and is_valid_public_ip(str(row[i])) and len(out) < cap:
+                out.append(str(row[i]))
     return out

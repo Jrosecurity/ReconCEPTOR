@@ -9,13 +9,15 @@ from utils.dns_utils import (dns_resolve_all, detect_cdn, http_probe,
 from urllib.parse import urlparse, urljoin
 import ipaddress
 from core.ssl_context import make_ssl_context
+from core import cf_gate
 import http.client
-from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of
-from core.url_constructor import FILL_ID, fill_placeholders, is_cdn_or_static_host, changes_state, options_only
+from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of, page_origins, source_file
+from core.url_constructor import (FILL_ID, fill_placeholders, is_cdn_or_static_host, changes_state, destructive,
+                                  hands_off, options_only)
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
-from modules.active.live_judge import Judge, hosts_of, body_keys
+from modules.active.live_judge import SLOW_FROM, Judge, host_state, hosts_of, body_keys
 
 SCORE_WEIGHTS = {
     "server_old": 3, "has_login": 2, "admin_keyword": 2, "api_keyword": 2,
@@ -118,9 +120,9 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             run_takeover=True, run_exposure=True, run_cors=True, run_graphql=True,
             run_apispec=True,
             run_oob=False, oob_server=None, run_discover=False, run_cloud=False, run_bypass=False,
-            run_origin=False, origin_verbose=False, origin_asn_scan=True,
+            run_origin=False, origin_verbose=False, origin_asn_scan=True, origin_hosts=30,
             perm_max=0, wildcard=None, wildcard_ips=None, run_perm=True,
-            deep_js_verify_done=False) -> dict:
+            deep_js_verify_done=False, max_hosts=200) -> dict:
     progress.section(t("Analiz & Skor", "Analysis & Score"))
 
     try:
@@ -170,7 +172,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         try:
             _rnd = f"zz9{_os.urandom(8).hex()}.{domain}"
             _bp = http_probe(_rnd, timeout=6.0)
-            if _bp.get("alive"):
+            if _bp.get("content"):
                 http_catchall = {"status": _bp.get("status"),
                                  "title": _bp.get("title"),
                                  "len": _bp.get("body_len", 0)}
@@ -198,10 +200,10 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             return _make_entry(sub, sources, SCORE_WEIGHTS["wildcard_sub"], "wildcard",
                                [t("Wildcard catch-all — gerçek host değil", "Wildcard catch-all — not a real host")], [], ip=ips[0])
         ip = ips[0]
-        is_cdn, cdn_name, _ = detect_cdn(sub, ip)
         probe = http_probe(sub, timeout=8.0)
+        is_cdn, cdn_name, _ = detect_cdn(sub, ip, headers=probe.get("first_headers") or {})
 
-        if probe.get("alive") and http_catchall and _matches_catchall(probe, http_catchall):
+        if probe.get("content") and http_catchall and _matches_catchall(probe, http_catchall):
             return _make_entry(sub, sources, SCORE_WEIGHTS["wildcard_sub"], "wildcard",
                                [t("HTTP catch-all — baseline ile aynı yanıt, gerçek host değil", "HTTP catch-all — same response as baseline, not a real host")],
                                [], ip=ip, cdn=cdn_name)
@@ -229,16 +231,18 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
                         with lock:
                             analyzed.append(res)
                 except Exception:
-                    pass
+                    log_exception(f"analyze: {futures[fut].get('value')} could not be checked")
                 done += 1
                 if done % 25 == 0 or done == total:
                     progress.info(f"Probe: {done}/{total}")
+
+    datastore.host_bases = {s["subdomain"]: s["base"] for s in analyzed if s.get("base")}
 
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "dead": 4, "wildcard": 5}
     analyzed.sort(key=lambda x: (order.get(x["priority"], 6), -x["score"]))
 
     _vals = datastore.get_values("meta")
-    _has_eps = any(v.startswith(("js_endpoint=", "js_candidate=")) for v in _vals)
+    _has_eps = any(v.startswith(("js_endpoint=", "js_candidate=", "browser_request=")) for v in _vals)
     try:
         from core.http_client import cache_only_active as _coa, verify_suppressed as _vsup
         _js_offline = _coa() or _vsup()
@@ -342,27 +346,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
         except Exception:
             pass
 
-    live_urls = [f"https://{s['subdomain']}" for s in analyzed if s.get("alive") and s.get("subdomain")]
-
-    _seen = set()
-    for u in live_urls:
-        try: _seen.add(_url_host(u))
-        except Exception: pass
-    for u in datastore.get_values("url"):
-        if not u.startswith("http"):
-            continue
-        try:
-            h = _url_host(u)
-        except Exception:
-            continue
-        if h and h not in _seen:
-            _seen.add(h)
-            live_urls.append(f"https://{h}")
-    for h in (domain, f"www.{domain}"):
-
-        if h and h not in _seen and datastore._host_in_scope(h):
-            _seen.add(h)
-            live_urls.append(f"https://{h}")
+    live_urls = live_bases(domain, datastore, analyzed, threads, probe=not _no_probe)
 
     _INTERESTING = ("admin", "api", "dev", "staging", "stage", "test", "internal", "intranet",
                     "portal", "dashboard", "git", "gitlab", "jenkins", "jira", "vpn", "mail",
@@ -375,7 +359,12 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             return 1
         return 2
     live_urls.sort(key=_host_rank)
-    live_urls = live_urls[:200]
+    if max_hosts and len(live_urls) > max_hosts:
+        progress.warn(t(f"{len(live_urls)} canlı hosttan {max_hosts} tanesi exposure/CORS/GraphQL/API-spec testine girecek "
+                        f"(--check-hosts ile artır, 0 = hepsi)",
+                        f"{max_hosts} of {len(live_urls)} live hosts will be tested for exposure/CORS/GraphQL/API specs "
+                        f"(raise with --check-hosts, 0 = all)"))
+        live_urls = live_urls[:max_hosts]
     if live_urls and run_exposure:
         try:
             from modules.active.exposure import check_exposures
@@ -467,7 +456,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             progress.start("origin")
             from modules.active.origin import check_origin
             ores = check_origin(domain, datastore, progress, threads=threads,
-                                verbose=origin_verbose, asn_scan=origin_asn_scan)
+                                verbose=origin_verbose, asn_scan=origin_asn_scan, known=analyzed, max_hosts=origin_hosts)
             nconf = len(ores.get("confirmed", []))
             nlik = len(ores.get("likely", []))
             if nconf:
@@ -508,6 +497,29 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
     except Exception:
         result["attack_surface"] = {"hosts": [], "features": []}
     return result
+
+def live_bases(domain, datastore, analyzed, threads=20, probe=True):
+    """Addresses the host checks start from: "https://h", or "http://h" for a host without https.
+    Hosts known only from URLs are asked first; they are often old names of the archives."""
+    bases = {s["subdomain"]: s.get("base") or f"https://{s['subdomain']}" for s in analyzed if s.get("alive") and s.get("subdomain")}
+    asked = {s["subdomain"] for s in analyzed if s.get("ip") and s.get("priority") != "wildcard"}
+    more = {}
+    for u in datastore.get_values("url"):
+        h = _url_host(u) if u.startswith("http") else ""
+        if h and h not in bases and h not in asked and datastore._host_in_scope(h):
+            more.setdefault(h, f"https://{h}")
+    for h in (domain, f"www.{domain}"):
+        if h not in bases and datastore._host_in_scope(h):
+            more.setdefault(h, f"https://{h}")
+    if probe and more:
+        with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
+            for h, r in zip(list(more), pool.map(lambda h: http_probe(h, timeout=8.0), list(more))):
+                if r.get("alive"):
+                    bases[h] = r["base"]
+    else:
+        bases.update(more)
+    datastore.host_bases = {**getattr(datastore, "host_bases", {}), **bases}
+    return list(bases.values())
 
 def _score(sub, probe, scount, main_info, is_cdn, cdn_name):
     score, signals, findings = 0, set(), []
@@ -551,8 +563,11 @@ def _score(sub, probe, scount, main_info, is_cdn, cdn_name):
                 score += SCORE_WEIGHTS["has_login"]; signals.add("access")
                 findings.append(t("Login/auth sayfası tespit edildi", "Login/auth page detected"))
                 break
+        if not probe.get("content"):
+            findings.append(t(f"HTTP yanıt veriyor (durum {probe.get('status')}) ama ana sayfa boş ya da hata — API olabilir",
+                              f"Answers HTTP (status {probe.get('status')}), but the start page is empty or an error — may be an API"))
     else:
-        findings.append("DNS aktif ama HTTP cevap vermiyor")
+        findings.append(t("DNS aktif ama HTTP cevap vermiyor", "DNS is active, but no HTTP answer"))
 
     return score, signals, findings
 
@@ -627,6 +642,10 @@ _SOFT_BLOCK = re.compile(
     r"your\s+request\s+(?:has\s+been\s+|was\s+)?(?:blocked|denied)"
     r")")
 
+def _is_json_text(body):
+    """A challenge is a page; the same words in the JSON of an API are data."""
+    return (body or "").lstrip("\ufeff \t\r\n")[:1] in ("{", "[")
+
 def _is_soft_block(body):
     b = (body or "").strip()
     return 0 < len(b) <= 256 and bool(_SOFT_BLOCK.match(b))
@@ -687,6 +706,13 @@ _HTML_BODY_RE = re.compile(
 _PROBE_READ_BYTES = 65536
 
 def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET", echo=""):
+    while True:
+        since = cf_gate.mark()
+        out = _probe_now(url, timeout, want_body, method, echo)
+        if not (out and out.pop("challenge", False) and cf_gate.passed(url, since)):
+            return out
+
+def _probe_now(url, timeout, want_body, method, echo):
 
     try:
         from core.http_client import cache_only_active as _coa
@@ -729,7 +755,7 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
                 "body404_strong": bool(_BODY_404_STRONG.search(_title)) or bool(_BODY_404_STRONG.search(_bd[:400])),
                 "api_error": bool(_API_ERROR.search(_bd[:500])),
 
-                "blocked": bool(_CF_CHALLENGE.search(_title + _bd[:2000]))
+                "blocked": bool(not _is_json_text(_bd) and _CF_CHALLENGE.search(_title + _bd[:2000]))
                            or bool(_WAF_BLOCK.search(_title + _bd[:1000]))
                            or _is_soft_block(_bd)
                            or ("challenge" in str(_hd.get("cf-mitigated", "")).lower()),
@@ -771,7 +797,7 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
         tm = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
         title = (tm.group(1).strip()[:120] if tm else "")
 
-        blocked = bool(_CF_CHALLENGE.search(title + body[:2000])) \
+        blocked = bool(not _is_json_text(body) and _CF_CHALLENGE.search(title + body[:2000])) \
                   or bool(_WAF_BLOCK.search(title + body[:1000])) \
                   or _is_soft_block(body) \
                   or ("challenge" in (resp.getheader("cf-mitigated") or "").lower())
@@ -793,6 +819,8 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
                "is_html": bool(_HTML_BODY_RE.match(body[:300]))}
         if want_body:
             out["body"] = body
+        if cf_gate.on() and cf_gate.is_challenge(resp.status, resp.headers, body):
+            out["challenge"] = True
         return out
     except Exception:
         return None
@@ -802,6 +830,21 @@ def _probe_once(url, timeout=6.0, want_body=False, _retry_429=True, method="GET"
                 conn.close()
             except Exception:
                 pass
+
+SLOW_TIMEOUT = 15.0
+
+def answers(base, datastore):
+    """0: no answer, 1: answers, 2: needs seconds for every answer (few requests, side by side, with SLOW_TIMEOUT)"""
+    host = host_state(datastore, base)
+    if host.slow:
+        return 2
+    for timeout in (6.0, SLOW_TIMEOUT):
+        began = cf_gate.clock()
+        if _probe_once(base, timeout=timeout):
+            return 2 if cf_gate.clock() - began > SLOW_FROM and host.is_slow(base, _probe_once) else 1
+        if cf_gate.clock() - began < 5.0:          # refused or closed: a longer timeout changes nothing
+            break
+    return 0
 
 def _probe_sig(url, timeout=6.0, max_hops=4, allow_host=None):
     seen = set()
@@ -1043,7 +1086,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     apex_in_scope = datastore._host_in_scope(domain)
 
-    _API_KWS = ("api", "gateway", "backend", "graphql", "rpc", "svc", "service", "srv")
+    _API_KWS = ("api", "gateway", "backend", "graphql", "rpc", "svc", "service", "srv", "gw", "bff")
 
     _NON_API_HINT_KWS = ("mail", "smtp", "imap", "pop3", "webmail", "mx0", "mx1", "mx2",
                          "ns1", "ns2", "ns3", "dns", "blog", "docs", "wiki", "help",
@@ -1137,13 +1180,19 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     eps, seen = [], set()
     templates, unverified = {}, []      # filled-in endpoint -> how the JS wrote it; never confirmed
     own_host_only, _ep_hosts = set(), {}
+    _pages = page_origins(datastore.get_values("meta"))
+    _file_hosts = {}        # host of a page -> hosts of the JS files it loads
+    for _pf, _pos in _pages.items():
+        for _po in _pos:
+            _file_hosts.setdefault(_host_of(_po), set()).add(_host_of(_pf))
     from urllib.parse import urlparse as _up
 
     def _generated(ep):         # /invoices/{}.pdf is made per object, not a static file
         return FILL_ID in ep and bool(re.search(r"\.(?:pdf|csv|xlsx?|docx?|zip|xml)(?:$|\?)", ep, re.I))
 
     def _is_file(ep):           # a picture is not an endpoint, /api/v1/export.pdf is
-        return bool(_STATIC_ASSET.search(ep)) and not _generated(ep) and not re.search(r"(?i)/(?:api|rest)/", ep)
+        return bool(_STATIC_ASSET.search(ep)) and not _generated(ep) and not re.search(
+            r"(?i)/(?:api|rest)/|\.(?:pdf|zip|gz|tar|rar|7z)(?:[?#]|$)", ep)        # jsanalyzer lists only documents that are asked for
 
     methods = {}                # endpoint -> HTTP method with which the JS calls it, when that is not GET
 
@@ -1170,16 +1219,16 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         if ep.startswith("/"):
             if _is_file(ep):
                 return
-            _so = origin_of(src_url[6:] if src_url.startswith("[dyn] ") else src_url)
             _hosts = _ep_hosts.setdefault(ep, [])
-            if _so in _hosts or len(_hosts) >= 5:
-                return
-            _hosts.append(_so)
-            if ep in seen:      # the same path in the JS of another host: that host is asked too, but only it
-                own_host_only.add((ep, src_url))
-            seen.add(ep)
-            eps.append((ep, _host_of(src_url), interesting, src_url, None,
-                        _so if _so != "https://" + _host_of(src_url) and _so else None))
+            for _so in _pages.get(source_file(src_url)) or [origin_of(source_file(src_url))]:
+                if _so in _hosts or len(_hosts) >= 5:
+                    continue
+                _hosts.append(_so)
+                _sh = _host_of(_so)
+                if ep in seen:      # the same path for another site: that host is asked too, but only it
+                    own_host_only.add((ep, _sh))
+                seen.add(ep)
+                eps.append((ep, _sh, interesting, src_url, None, _so if _so != "https://" + _sh and _so else None))
         elif ep.startswith("http"):
             try:
                 pr = _up(ep)
@@ -1219,6 +1268,20 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _p = v.split("=", 1)[1].split("|", 3)
             if len(_p) >= 3:
                 _deep_live.add((safe_urlparse(_p[1]).path.rstrip("/"), safe_host(_p[2])))
+
+    _sent = {}                  # --headless: (address without values, method) -> address and page
+    _told = {}                  # (host, path) -> how the server answered the POST of the page (JSON)
+    for v in datastore.get_values("meta"):
+        if v.startswith("browser_request="):
+            m, u, on, st = (v.split("=", 1)[1].split("|") + [""])[:4]
+            base, _, q = u.partition("?")
+            _sent.setdefault((base, tuple(sorted(x.split("=")[0] for x in q.split("&"))), m), (u.replace("%7C", "|"), on))
+            if m not in ("GET", "HEAD") and st in ("200", "201", "202", "204", "400", "409", "422"):
+                _told[(safe_host(u), safe_urlparse(u).path)] = int(st)
+    for (base, _q, m), (u, on) in _sent.items():        # the page itself sent these; whether they answer is still checked
+        if m not in ("GET", "HEAD") and not any(k[0] == base and k[2] == "GET" for k in _sent):
+            methods[safe_urlparse(u).path or "/"] = m
+        _add_verify(u, on, True)
 
     for v in datastore.get_values("meta"):
 
@@ -1261,16 +1324,16 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _add_verify(url_or_path, src_js, interesting)
     if not eps and not unverified:
         return {"live": 0, "dead": 0, "rate_limited": 0}
-    eps.sort(key=lambda x: ((x[0], x[3]) in own_host_only, not x[2], x[0]))
+    eps.sort(key=lambda x: ((x[0], x[1]) in own_host_only, not x[2], x[0]))
     cap = verify_max if (verify_max and verify_max > 0) else 10_000_000
     _over = eps[cap:]
     unverified.extend((templates.get(x[0], x[0]), x[3]) for x in _over)
     eps = eps[:cap]
 
     import os as _os
-    judge = Judge(lambda u, **k: _probe_sig(u, allow_host=datastore._host_in_scope, **k),
-                  lambda u, **k: _probe_once(u, **k), hosts_of(datastore))
+    judge = make_judge(datastore)
 
+    _host_bases = getattr(datastore, "host_bases", {})     # "http://h" for a host without https
     live, dead, blocked, lock = [], [], [], threading.Lock()
     same_answer = []            # (endpoint, status, source): exists or not, the server answers the same
     later = []                  # no usable answer from the endpoint's own host: asked once more at the end
@@ -1288,9 +1351,6 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     # Base URLs: JS file or page -> [(origin or "" for its own host, path prefix)], and the same per host.
     _bases_src, _bases_host, _apibase_prefixes = {}, {}, []
 
-    def _file_of(src):
-        return re.sub(r"^\[dyn\] | \((?:inline|json|source)\)$", "", src or "")
-
     for _m in datastore.get_values("meta"):
         if not _m.startswith("js_apibase="):
             continue
@@ -1304,7 +1364,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _pp = _b.rstrip("/")
         else:
             continue
-        for _d, _k in ((_bases_src, _file_of(_bs)), (_bases_host, _host_of(_file_of(_bs)))):
+        for _d, _k in ((_bases_src, source_file(_bs)), (_bases_host, _host_of(source_file(_bs)))):
             if (_bo or _pp) and (_bo, _pp) not in _d.setdefault(_k, []):
                 _d[_k].append((_bo, _pp))
         if _pp and _pp not in _apibase_prefixes:
@@ -1313,13 +1373,14 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     def _own_bases(src_url, src_host):
         """(origin, prefix, given in the same file)"""
-        _own = _bases_src.get(_file_of(src_url), [])
-        return [(o, p, True) for o, p in _own][:20] + [(*b, False) for b in _bases_host.get(src_host, []) if b not in _own][:20]
+        _own = _bases_src.get(source_file(src_url), [])
+        _near = dict.fromkeys(b for h in (src_host, _host_of(source_file(src_url))) for b in _bases_host.get(h, []) if b not in _own)
+        return [(o, p, True) for o, p in _own][:20] + [(*b, False) for b in _near][:20]
 
     # A guess (another host, a base URL of another file) that never worked for a site's paths is dropped after a while;
     # otherwise 500 paths x 12 hosts x 10 prefixes are 60,000 requests for nothing.
     # Hosts that look like an API get more patience: one gateway may serve a small part of the paths.
-    _misses = {}
+    _misses, _slow_guesses = {}, {}
     _patient_hosts = {*_api_pool_all, api_host, www_host, domain}
 
     def _looks_bare_action(_ep):
@@ -1348,6 +1409,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     _disc_prefixes = tuple(p for p, _ in sorted(_pref_freq.items(),
                                                 key=lambda x: (-x[1], x[0]))[:6])
 
+    _api_hosts = {*_api_pool_all, api_host}
+    _not_asked, _late_pool = [], 2
     lost, undecided = [], []    # no host knows the path: the JS may hide the base URL; undecided: in no list yet
 
     def _verify(ep, src_host, interesting, src_url, fixed_host, fixed_auth=None, last=False, second=False):
@@ -1359,6 +1422,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         own = fixed_host or src_host or ""
         if _cb["tripped"] and not second:
             with lock:
+                if cf_gate.on() and not last:
+                    _not_asked.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
                 blocked.append((ep, own, src_url or ""))
                 _cb_skipped[0] += 1
             return
@@ -1370,10 +1435,13 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         is_api_shape = _is_api_shape_path(ep)
         if fixed_host:
             tried = [fixed_host]
-        elif (ep, src_url) in own_host_only:
+        elif (ep, src_host) in own_host_only:
             tried = [src_host]
         else:
             candidates = [src_host] if src_host else []
+            _jh = _host_of(source_file(src_url))
+            if _jh not in ("?", src_host) and not is_cdn_or_static_host(_jh):
+                candidates.append(_jh)
 
             for h in _related_api_hosts(src_host):
                 if h not in candidates:
@@ -1424,10 +1492,12 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             tried, own_kinds = [], {"dead"}
         _wall, _busy = False, set()
         for h in tried:
-            if skip_requested() or "busy" in own_kinds or (_wall and h != own):     # a login wall: others tell no more
+            if skip_requested() or "busy" in own_kinds:
                 break
+            if _wall and h != own and h not in _api_hosts:      # a login wall hides everything: only an API host can tell more
+                continue
 
-            _own_base = (fixed_auth if h == own else None) or f"https://{h}"
+            _own_base = (fixed_auth if h == own else None) or _host_bases.get(h) or f"https://{h}"
             # Stated: the address the JS itself gives, the host of the file with no prefix or its own base URL.
             places = [(_own_base, "", h == own, None)]
             if not fixed_host:
@@ -1438,7 +1508,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 else:
                     # "/api/v2/x" needs no guessed "/api/v1" in front of it
                     _guesses = () if re.match(r"/(?:api|rest|v\d+)/", ep) else _COMMON_API_PREFIXES[1:]
-                    _guesses += tuple(p for o, p in _bases_host.get(h, []) + _bases_src.get(_file_of(src_url), [])
+                    _guesses += tuple(p for o, p in _bases_host.get(h, []) + _bases_src.get(source_file(src_url), [])
                                       if not o or safe_host(o) == h)
                 _guesses += _apibase_prefixes
                 if _disc_prefixes and _looks_bare_action(ep) and h in (src_host, api_host, www_host):
@@ -1451,10 +1521,15 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     continue
                 if _misses.get(_guess, 0) >= (200 if h in _patient_hosts else 40):
                     continue
+                if not stated and judge.slow(base):         # seconds per request: a few guesses, not hundreds
+                    with lock:
+                        _slow_guesses[base] = _slow_guesses.get(base, 0) + 1
+                        if _slow_guesses[base] > 20:
+                            continue
                 _probed.add((base, path))
                 if _cb["adelay"] > 0:
                     time.sleep(_cb["adelay"])
-                if options_only(ep):
+                if options_only(ep) or hands_off(ep):
                     # The name says it changes something (cancel, delete, ...): never GET, only ask OPTIONS.
                     if _ask_options(h, base, path):
                         return
@@ -1477,7 +1552,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 if kind == "busy":
                     _busy.add(base)
                     continue
-                if kind in ("dead", "same") and (stated or (is_api_shape and kind == "dead")) \
+                if kind in ("dead", "same") and (stated or (is_api_shape and kind == "dead" and not judge.slow(base))) \
                         and _ask_options(h, base, path):
                     _misses.pop(_guess, None)
                     return
@@ -1505,6 +1580,10 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             if no_answer:
                 if last:
                     blocked.append((ep, own or (tried[0] if tried else ""), src_url or ""))
+            elif hands_off(ep):
+                unverified.append((t("[login açık: oturumu bitirebilir/silebilir, GET atılmadı] ",
+                                     "[logged in: may end the session or delete, no GET was sent] ")
+                                   + templates.get(ep, ep), src_url or ""))
             elif "same" in own_kinds:       # in same_answer already
                 if not fixed_host and src_host:
                     lost.append((ep, src_host, interesting, src_url, fixed_host, fixed_auth))
@@ -1516,6 +1595,9 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                 undecided.append(lost[-1])
             elif FILL_ID in ep:     # a 404 may only mean "no such ID"
                 unverified.append((templates.get(ep, ep), src_url or ""))
+            elif methods.get(ep) and (own, ep.partition("?")[0]) in _told:      # GET is a 404 like any other name, the POST was not
+                live.append((ep, own, _told[(own, ep.partition("?")[0])], interesting, src_url))
+                _done.add((ep, src_url or ""))
             elif methods.get(ep):   # GET cannot show a POST-only endpoint, and POST may change something
                 unverified.append((t(f"[JS'te {methods[ep]} ile çağrılıyor, GET ile görünmüyor] ",
                                      f"[called with {methods[ep]} in the JS, not visible with GET] ")
@@ -1537,12 +1619,18 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                     blocked.append((_e, _h, _su))
                 except Exception:
                     pass
+    if (later or _not_asked) and not skip_requested() and cf_gate.last_chance():
+        later += _not_asked
+        _gone = {(a[0], a[4] or a[1] or "", a[3] or "") for a in _not_asked}
+        blocked[:] = [x for x in blocked if x not in _gone]
+        _cb_skipped[0] = 0
+        _late_pool = workers
     if later and not skip_requested():
         _again, later = later, []
         time.sleep(RETRY_PAUSE)
         judge.new_round()
         _cb.update(bsl=0, tripped=False, adelay=max(_base_delay, 0.3), limit=15)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=_late_pool) as pool:
             _futs = [(pool.submit(_verify, *a, last=True), a) for a in _again]
             for _f, _a in _futs:
                 try:
@@ -1554,15 +1642,22 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         """The base URL can be hidden (behind a function, in a class of another file). Short addresses in the JS of the
         site are tried as base URL with a few of its lost paths; one that works is used for all of them."""
         called, opened, hints, by_host, budget = set(), {}, {}, {}, [2000]
+        served = {}
+        for ph, fhs in _file_hosts.items():
+            for fh in fhs:
+                served.setdefault(fh, {fh}).add(ph)
         for v in datastore.get_values("meta"):
             if v.startswith("js_basehint="):
                 rank, b, h = v.split("=", 1)[1].split("|", 2)
-                hints.setdefault(h, []).append((rank, b.rstrip("/")))
+                for h in served.get(h, (h,)):
+                    hints.setdefault(h, []).append((rank, b.rstrip("/")))
             elif v.startswith("js_candidate=") and "|jsluice_stringLiteral|" not in v:
                 called.add("/" + v.split("|", 4)[3].lstrip("/"))
             elif v.startswith("js_openpath="):
                 n, p = v.split("=", 1)[1].split("|", 1)
-                opened[tuple(p.rsplit("|", 1))] = int(n)
+                p, h = p.rsplit("|", 1)
+                for h in served.get(h, (h,)):
+                    opened[(p, h)] = int(n)
         for x in lost:
             by_host.setdefault(x[1], []).append(x)
 
@@ -1581,7 +1676,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             return True
 
         def _try(host, base, b):
-            for x in samples[host][0 if base in full else 1]:
+            for x in samples[host][0 if base in full else 1][:2 if judge.slow(base) else None]:
                 if budget[0] <= 0 or _cb["tripped"] or skip_requested():
                     return None
                 if _live_at(base, b, x):
@@ -1595,9 +1690,9 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         tasks = []
         for host in sorted(by_host, key=lambda h: -len(by_host[h])):
             known = {p for _o, p in _bases_host.get(host, ())}
-            at = [f"https://{h}" for h in dict.fromkeys((www_host, domain, api_host))
+            at = [_host_bases.get(h) or f"https://{h}" for h in dict.fromkeys((www_host, domain, api_host))
                   if h and datastore._host_in_scope(h)] if is_cdn_or_static_host(host) \
-                else [next((x[5] for x in by_host[host] if x[5]), None) or f"https://{host}"]
+                else [next((x[5] for x in by_host[host] if x[5]), None) or _host_bases.get(host) or f"https://{host}"]
             short = sorted(x for x in set(hints.get(host, ())) if "://" not in x[1])
             tasks += [(n, host, base, b) for base in at for n, (_r, b) in enumerate(short) if b and b not in known and not changes_state(b)]
             for n, (_r, b) in enumerate(sorted(x for x in set(hints.get(host, ())) if "://" in x[1])):     # written out: new Client("https://...")
@@ -1611,7 +1706,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
         with ThreadPoolExecutor(max_workers=workers) as pool:
             hits = [r for r in pool.map(lambda a: (a[0], _try(*a)), tasks) if r[1]]
             more = [(base, b, x) for host, (base, b, first) in hits[:200] for x in by_host[host]
-                    if x is not first and not options_only(x[0])]
+                    if x is not first and not options_only(x[0]) and not hands_off(x[0])]
             budget[0] = max(budget[0], len(more))
             list(pool.map(lambda a: _live_at(*a), more))
 
@@ -1654,23 +1749,19 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             "unverified": len(set(unverified)), "over_limit": len(_over), "same_answer": len(same_answer)}
 
 def _host_of(url):
-    try:
-        if url and url.startswith("[dyn] "):
-            url = url[6:]
-        return (urlparse(url).hostname or "").lower() or "?"
-    except Exception:
-        return "?"
+    return (safe_host(url) if "//" in (url or "") else "") or "?"
 
-def _probe_full_url(url, timeout=6.0):
-    sig = _probe_sig(url, timeout=timeout)
-    if sig is None:
-        return {"alive": False, "blocked": False, "status": None, "title": None}
-    st = sig["status"]
-    blocked = sig["blocked"]
+def make_judge(datastore):
+    return Judge(lambda u, **k: _probe_sig(u, allow_host=datastore._host_in_scope, **k),
+                 lambda u, **k: _probe_once(u, **k), hosts_of(datastore))
 
-    alive = (st in _WORTH_STATUS) and st != 404 and not sig["body404"] \
-            and not sig.get("redirect_generic") and not sig.get("redirect_offsite") and not blocked
-    return {"alive": alive, "blocked": blocked, "status": st, "title": sig["title"]}
+def _judge_url(judge, url):
+    """Kind of answer (see Judge.verdict) of a full URL: "live" only if made-up names next to it are answered differently."""
+    base, p = origin_of(url), safe_urlparse(url)
+    path = (p.path or "/") + (f"?{p.query}" if p.query else "")
+    sig = judge.ask(base, path)
+    kind = judge.verdict(base, path, sig)
+    return {"kind": kind, "status": (sig or {}).get("status"), "title": (sig or {}).get("title")}
 
 INTERESTING_URL_PATTERNS = [
     (r"\.env(\?|$)", ("Ortam değişkeni dosyası", "Environment variable file"), 3),
@@ -1713,19 +1804,21 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
     alive_list, dead_list, blocked_list, unprobed_list = [], [], [], []
     alock = threading.Lock()
 
+    judge = Judge(lambda u, **k: _probe_sig(u, allow_host=datastore._host_in_scope, **k),
+                  lambda u, **k: _probe_once(u, **k), hosts_of(datastore))
+    same_list = []
+
     def _check(c):
-        pr = _probe_full_url(c["url"])
-        c["status"] = pr["status"]
-        if pr["alive"]:
-            c["title"] = pr["title"]
+        if destructive(c["url"]):           # ?action=delete&id=5 may still work: named in the report, never requested
+            c["status"], c["unprobed"] = None, True
             with alock:
-                alive_list.append(c)
-        elif pr["blocked"]:
-            with alock:
-                blocked_list.append(c)
-        else:
-            with alock:
-                dead_list.append(c)
+                unprobed_list.append(c)
+            return
+        pr = _judge_url(judge, c["url"])
+        c["status"], c["title"] = pr["status"], pr["title"]
+        to = {"live": alive_list, "dead": dead_list, "none": dead_list, "same": same_list}.get(pr["kind"], blocked_list)
+        with alock:
+            to.append(c)
 
     if offline:
         for c in candidates[:300]:
@@ -1734,7 +1827,11 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
             unprobed_list.append(c)
     else:
         with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
-            list(as_completed([pool.submit(_check, c) for c in candidates[:300]]))
+            for _f in as_completed([pool.submit(_check, c) for c in candidates[:300]]):
+                if _f.exception():
+                    log_exception(f"url check: {_f.exception()!r}")
+        for c in candidates[300:]:
+            unprobed_list.append({**c, "status": None, "unprobed": True})
 
     alive_list.sort(key=lambda c: (-c["score"], c["url"]))
 
@@ -1753,13 +1850,16 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
         _dump("_urls_live.txt", alive_list)
         _dump("_urls_dead.txt", dead_list)
         _dump("_urls_blocked.txt", blocked_list)
+        if same_list:               # login wall or application shell: the server answers made-up names the same way
+            _dump("_urls_same_answer.txt", same_list)
         _dump("_urls_historical_live.txt", historical_live)
         if unprobed_list:
             _dump("_urls_unprobed.txt", unprobed_list)
 
     return {"total": len(urls), "interesting": alive_list,
             "historical_live": historical_live,
-            "dead_count": len(dead_list), "blocked_count": len(blocked_list),
+            "dead_count": len(dead_list), "blocked_count": len(blocked_list), "same_answer_count": len(same_list),
+            "over_limit": max(0, len(candidates) - 300),
             "unprobed_count": len(unprobed_list),
             "probed": 0 if offline else len(candidates[:300])}
 
@@ -1918,7 +2018,7 @@ def _analyze_meta(datastore):
             continue
         if v.startswith("js_hash="):
             continue
-        if v.startswith(("js_apibase=", "js_basehint=", "js_openpath=", "js_joined=")):
+        if v.startswith(("js_apibase=", "js_basehint=", "js_openpath=", "js_joined=", "js_page=", "browser_request=")):
             continue
         if v.startswith(("status=", "favicon_size=", "favicon_md5=")):
             continue
@@ -1951,6 +2051,8 @@ def _analyze_meta(datastore):
             kind = "js_blocked_host"
         elif v.startswith("js_blocked_endpoint="):
             kind = "js_blocked_endpoint"
+        elif v.startswith("js_unreadable="):
+            kind = "js_unreadable"
         elif v.startswith("js_library="):
             kind = "js_library"
         elif v.startswith("js_sourcemap="):
@@ -1993,6 +2095,8 @@ def _analyze_meta(datastore):
             kind = "cloud"
         elif v.startswith("origin_ip="):
             kind = "origin_verified"
+        elif v.startswith("origin_unverified="):
+            kind = "origin_unverified"
         elif v.startswith("js_param_endpoint="):
             kind = "js_param_endpoint"
         elif v.startswith("dalfox="):
@@ -2032,4 +2136,5 @@ def _make_entry(sub, sources, score, priority, findings, signals,
         "title": probe.get("title") if probe else None,
         "server": probe.get("server") if probe else None,
         "cdn": cdn, "alive": probe.get("alive", False) if probe else False,
+        "base": probe.get("base") if probe else None,
     }

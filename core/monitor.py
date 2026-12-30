@@ -3,7 +3,7 @@ import os
 import json
 import time
 
-_BASELINE_VERSION = "2026-12-23-v4-lang-stable-metakeys"
+_BASELINE_VERSION = "2026-12-29-v5-live-hosts-answer-http"
 
 CATEGORIES = [
     ("subdomains",   "Yeni Subdomain",         "New Subdomain"),
@@ -180,21 +180,25 @@ def import_from_report(report_path):
                 out.add(_meta_key(kind, m["value"]))
         return sorted(out)
 
+    # report.json holds neither the fingerprints of the JS files nor all addresses; the folder beside it does.
+    def raw(name):
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(report_path)), "raw", name), encoding="utf-8") as fh:
+                return [x for x in fh.read().splitlines() if x.strip()]
+        except OSError:
+            return None
     js_hashes = {}
-    for m in metas:
-        if isinstance(m, dict) and m.get("kind") == "js_hash" and m.get("value"):
-            body = m["value"].split("=", 1)[-1]
-            if "|" in body:
-                u, h = body.rsplit("|", 1)
-                if u and h:
-                    js_hashes[u] = h
+    for line in raw("meta_js_hash.txt") or []:
+        u, sep, h = line.split("js_hash=", 1)[-1].strip().rpartition("|")
+        if sep and u and h:
+            js_hashes[u] = h
+    all_urls = raw("urls_all.txt")
 
     subs_list = a.get("subdomains", []) or []
     subs = sorted({s.get("subdomain") for s in subs_list if isinstance(s, dict) and s.get("subdomain")})
     live = sorted({s.get("subdomain") for s in subs_list
                    if isinstance(s, dict) and s.get("alive") and s.get("subdomain")})
-    urls_block = a.get("urls", {}) or {}
-    urls = sorted({u.get("url") for u in urls_block.get("interesting", []) if isinstance(u, dict) and u.get("url")})
+    urls = sorted(set(u.strip() for u in all_urls or [] if u.strip().startswith("http")))
     techs = sorted({t.get("technology") for t in a.get("technologies", []) if isinstance(t, dict) and t.get("technology")})
     secrets = sorted({s.get("value") for s in a.get("secrets", []) if isinstance(s, dict) and s.get("value")})
     params_block = a.get("parameters", {}) or {}
@@ -212,6 +216,7 @@ def import_from_report(report_path):
         "graphql": mk("graphql"), "js_verified": mk("js_candidate_live"),
         "nuclei": mk("nuclei"), "supplychain": mk("supplychain"),
         "js_hashes": js_hashes,
+        "_unknown": [] if all_urls is not None else ["urls"],       # without the folder every address would look new
     }
 
 def _normalize_url_for_diff(url):
@@ -221,6 +226,7 @@ def _normalize_url_for_diff(url):
         from urllib.parse import urlparse
         import re
 
+        _ASSET_FILE = re.compile(r"\.(?:m?js|css|map|json|wasm|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|webp|avif|ico|mp4|webm|html?)$", re.I)
         _ASSET_HASH = re.compile(r"[.\-](?=[0-9a-z]*[0-9])(?=[0-9a-z]*[a-z])[0-9a-z]{8,}(?=[.\-]|$)", re.I)
         p = urlparse(url.strip())
         scheme = (p.scheme or "http").lower()
@@ -239,7 +245,7 @@ def _normalize_url_for_diff(url):
             elif re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", seg, re.I):
                 out.append("{ID}")
 
-            elif ("." in seg or "-" in seg) and _ASSET_HASH.search(seg):
+            elif ("." in seg or "-" in seg) and _ASSET_FILE.search(seg) and _ASSET_HASH.search(seg):
                 out.append(_ASSET_HASH.sub(".{H}", seg.lower()))
 
             elif len(seg) >= 12 and "-" not in seg and "_" not in seg and "." not in seg \
@@ -263,6 +269,8 @@ def compute_diff(current, baseline):
     for key, _tr, _en in CATEGORIES:
         cur_raw = current.get(key, []) or []
         old_raw = baseline.get(key, []) or []
+        if key in (baseline.get("_unknown") or ()):
+            continue
         if key in _URL_LIKE:
 
             cur_map = {}

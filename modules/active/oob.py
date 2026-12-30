@@ -1,18 +1,18 @@
 
-import os
 import re
 import json
 import time
 import base64
 import uuid
 import secrets
-import string
 import threading
 import urllib.request
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.http_client import get_text, get_response
+from core.normalizer import plain_http_hosts
+from core.url_constructor import destructive, options_only
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 
@@ -27,6 +27,7 @@ try:
     from cryptography.hazmat.primitives.asymmetric import rsa, padding
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+    from cryptography.hazmat.primitives.ciphers.modes import CTR as _CTR
 
     try:
         from cryptography.hazmat.decrepit.ciphers.modes import CFB as _CFB
@@ -37,6 +38,8 @@ except Exception:
     _CRYPTO_OK = False
 
 _OAST_SERVERS = ["oast.pro", "oast.live", "oast.site", "oast.online", "oast.fun", "oast.me"]
+
+_ZBASE32 = "ybndrfg8ejkmcpqxot1uwisza345h769"
 
 _SSRF_PARAMS = {
     "url", "uri", "link", "redirect", "redirect_url", "redirect_uri", "redirecturl",
@@ -54,10 +57,10 @@ _SSRF_PARAMS = {
 }
 
 _SSRF_HEADERS = [
-    ("X-Forwarded-Host", "url"), ("X-Forwarded-Server", "url"), ("X-Host", "url"),
-    ("Forwarded", "url"), ("Referer", "url"), ("X-Forwarded-For", "host"),
+    ("X-Forwarded-Host", "host"), ("X-Forwarded-Server", "host"), ("X-Host", "host"),
+    ("Forwarded", "forwarded"), ("Referer", "url"), ("X-Forwarded-For", "host"),
     ("True-Client-IP", "host"), ("X-Real-IP", "host"), ("CF-Connecting-IP", "host"),
-    ("X-Originating-IP", "host"), ("X-Client-IP", "host"), ("Via", "host"),
+    ("X-Originating-IP", "host"), ("X-Client-IP", "host"), ("Via", "via"),
 
     ("X-Wap-Profile", "url"), ("Profile", "url"), ("Destination", "url"),
     ("X-HTTP-DestinationURL", "url"), ("Proxy-Host", "host"), ("Request-Uri", "url"),
@@ -90,15 +93,23 @@ _BYPASS_VARIANTS = [
 class InteractshClient:
 
     def __init__(self, server=None):
-        self.server = server or _OAST_SERVERS[0]
-
-        self.correlation_id = "".join(secrets.choice(string.ascii_lowercase + string.digits)
-                                       for _ in range(20))
+        self.servers = [server] if server else list(_OAST_SERVERS)
+        self.server = self.servers[0]
+        # An xid like that of the original client (12 bytes in base32hex): servers check the format of the ID.
+        self.correlation_id = base64.b32hexencode(secrets.token_bytes(12)).decode().rstrip("=").lower()
         self.secret = str(uuid.uuid4())
         self._priv = None
         self.registered = False
+        self.unreadable = 0         # interactions that arrived but could not be decrypted
 
     def register(self):
+        """Registers at the first server that answers."""
+        for self.server in self.servers:
+            if self._register():
+                return True
+        return False
+
+    def _register(self):
         if not _CRYPTO_OK:
             return False
         try:
@@ -121,7 +132,7 @@ class InteractshClient:
             return False
 
     def new_host(self):
-        rnd = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(13))
+        rnd = "".join(secrets.choice(_ZBASE32) for _ in range(13))
         return f"{self.correlation_id}{rnd}.{self.server}", rnd
 
     def poll(self):
@@ -152,9 +163,17 @@ class InteractshClient:
             try:
                 blob = base64.b64decode(it)
                 iv, ct = blob[:16], blob[16:]
-                dec = Cipher(algorithms.AES(aes_key), _CFB(iv)).decryptor()
-                pt = dec.update(ct) + dec.finalize()
-                obj = json.loads(pt)
+                obj = None
+                for mode in (_CTR, _CFB):           # CTR since interactsh 1.2; older private servers use CFB
+                    dec = Cipher(algorithms.AES(aes_key), mode(iv)).decryptor()
+                    try:
+                        obj = json.loads(dec.update(ct) + dec.finalize())
+                        break
+                    except ValueError:
+                        continue
+                if not isinstance(obj, dict):
+                    self.unreadable += 1
+                    continue
                 out.append({
                     "protocol": obj.get("protocol", ""),
                     "full_id": obj.get("full-id", "") or obj.get("unique-id", ""),
@@ -167,7 +186,7 @@ class InteractshClient:
 def _param_targets(datastore, cap=200):
     seen, targets = set(), []
     for u in datastore.get_values("url"):
-        if not u.startswith("http") or "?" not in u or "=" not in u:
+        if not u.startswith("http") or "?" not in u or "=" not in u or destructive(u):
             continue
         try:
             pr = urlparse(u)
@@ -190,9 +209,7 @@ def _param_targets(datastore, cap=200):
             if len(targets) >= cap:
                 return targets
 
-    from core.normalizer import http_only_hosts
-    from core.url_constructor import options_only
-    _http_hosts = http_only_hosts(datastore.get_values("meta"))
+    _http_hosts = plain_http_hosts(datastore)
     for v in datastore.get_values("meta"):
         if not v.startswith("js_live="):
             continue
@@ -200,7 +217,7 @@ def _param_targets(datastore, cap=200):
         if len(parts) < 3:
             continue
         host, ep = parts[0], parts[2]
-        if "?" not in ep or "=" not in ep or not host or options_only(ep):
+        if "?" not in ep or "=" not in ep or not host or options_only(ep) or destructive(ep):
             continue
         u = f"{'http' if host in _http_hosts else 'https'}://{host}{ep if ep.startswith('/') else '/' + ep}"
         try:
@@ -235,7 +252,7 @@ def _live_host_urls(datastore, cap=40):
         except Exception:
             continue
         h = pr.netloc.lower()
-        if not h or h in seen or _STATIC.search(pr.path or ""):
+        if not h or h in seen or _STATIC.search(pr.path or "") or destructive(u):
             continue
         seen.add(h)
         out.append(u)
@@ -304,7 +321,7 @@ def check_oob(datastore, progress, threads=15, wait=25, timeout=8, server=None,
             host, rnd = client.new_host()
             with lock:
                 mapping[rnd] = (f"header:{hname}", url, "header")
-            val = f"http://{host}" if htype == "url" else host
+            val = {"url": f"http://{host}/", "forwarded": f"for={host};host={host};proto=http", "via": f"1.1 {host}"}.get(htype, host)
             try:
 
                 get_response(url, timeout=timeout, retries=1, headers={hname: val}, follow_redirects=False)
@@ -324,11 +341,9 @@ def check_oob(datastore, progress, threads=15, wait=25, timeout=8, server=None,
                     f.cancel()
                 break
 
-    hit_sigs = set()
-    found = 0
+    hits = {}
 
     def _drain():
-        nonlocal found
         for it in client.poll():
             fid = (it.get("full_id") or "").lower()
 
@@ -340,13 +355,11 @@ def check_oob(datastore, progress, threads=15, wait=25, timeout=8, server=None,
             if not hit:
                 continue
             param, url, vlabel = hit
-            sig = (param, url)
-            if sig in hit_sigs:
-                continue
-            hit_sigs.add(sig)
             proto = it.get("protocol", "oob")
-            datastore.add("meta", f"oob_ssrf={param}|{url}|{proto}|{vlabel}", "oob")
-            found += 1
+            # The DNS query comes before the request; the request says more, so it wins.
+            old = hits.get((param, url))
+            if old is None or old[0] == "dns" != proto:
+                hits[(param, url)] = (proto, vlabel)
 
     deadline = time.time() + max(0, wait)
     while time.time() < deadline:
@@ -362,8 +375,14 @@ def check_oob(datastore, progress, threads=15, wait=25, timeout=8, server=None,
             slept += step
         _drain()
     _drain()
-
+    for (param, url), (proto, vlabel) in hits.items():
+        datastore.add("meta", f"oob_ssrf={param}|{url}|{proto}|{vlabel}", "oob")
+    found = len(hits)
+    n_dns = sum(proto == "dns" for proto, _v in hits.values())
+    lost = t(f" · {client.unreadable} etkileşim çözülemedi", f" · {client.unreadable} interactions could not be decrypted") if client.unreadable else ""
     progress.finish("oob:ssrf", "ok",
-                    t(f"{len(targets)} param + {len(hdr_urls)} host × payload → {found} DOGRULANMIS blind SSRF",
-                      f"{len(targets)} params + {len(hdr_urls)} hosts × payloads → {found} CONFIRMED blind SSRF"))
+                    t(f"{len(targets)} param + {len(hdr_urls)} host × payload → {found - n_dns} DOĞRULANMIŞ blind SSRF, "
+                      f"{n_dns} yalnızca DNS sorgusu",
+                      f"{len(targets)} params + {len(hdr_urls)} hosts × payloads → {found - n_dns} CONFIRMED blind SSRF, "
+                      f"{n_dns} DNS queries only") + lost)
     return {"found": found}

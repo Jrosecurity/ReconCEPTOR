@@ -3,46 +3,22 @@ import socket
 import re
 import uuid
 import http.client
+from core import cf_gate
 from core.ssl_context import make_ssl_context
-from urllib.parse import urlparse
-from core.normalizer import safe_urlparse, safe_host
+from urllib.parse import quote
+from core.normalizer import safe_host_port, safe_urljoin, safe_urlparse
 
 _HAS_DNS = False
 try:
     import dns.resolver
     import dns.exception
+    import dns.rdatatype
     _resolver = dns.resolver.Resolver()
     _resolver.timeout = 5.0
     _resolver.lifetime = 5.0
     _HAS_DNS = True
 except Exception:
     _HAS_DNS = False
-
-CDN_RANGES = {
-    "Cloudflare": [
-        "103.21.244.", "103.22.200.", "103.31.4.", "104.16.", "104.17.",
-        "104.18.", "104.19.", "104.20.", "104.21.", "104.22.", "108.162.",
-        "131.0.72.", "141.101.64.", "141.101.65.", "162.158.", "172.64.",
-        "172.65.", "172.66.", "172.67.", "172.68.", "172.69.", "172.70.",
-        "172.71.", "188.114.96.", "188.114.97.", "190.93.240.", "197.234.240.",
-        "198.41.128.", "198.41.129.",
-    ],
-    "Akamai": [
-        "23.32.", "23.64.", "23.192.", "23.48.", "23.72.", "23.96.",
-        "104.64.", "104.65.", "104.66.", "104.67.", "104.68.", "104.69.",
-        "104.70.", "104.71.", "92.122.", "92.123.",
-    ],
-    "Fastly": [
-        "151.101.", "199.27.72.", "199.27.73.", "199.27.74.", "199.27.75.",
-        "23.235.32.", "23.235.33.", "23.235.34.", "23.235.35.",
-    ],
-    "Vercel": ["76.76.21.", "76.76.19."],
-    "AWS CloudFront": [
-        "13.32.", "13.35.", "52.84.", "54.182.", "54.192.", "54.230.",
-        "64.252.", "99.84.", "205.251.192.", "216.137.32.",
-    ],
-    "Sucuri": ["192.88.134.", "185.93.228.", "66.248.200."],
-}
 
 CDN_CNAME_PATTERNS = [
     (r"cloudflare\.net$", "Cloudflare"),
@@ -120,6 +96,32 @@ def get_cname(hostname: str, timeout: float = 5.0) -> str | None:
     except Exception:
         return None
 
+def get_cname_chain(hostname: str, timeout: float = 5.0) -> list:
+    """Every name the host points to, in order: x.acme.com -> alias.partner.net -> acme.github.io. Works for a
+    dangling chain, too; the last name is then the one that does not exist."""
+    if not _HAS_DNS:
+        return []
+    chain, seen = [], {hostname.rstrip(".").lower()}
+    try:
+        msg = _resolver.resolve(hostname, "A", lifetime=timeout, raise_on_no_answer=False).response
+    except dns.resolver.NXDOMAIN as e:
+        msg = next(iter(e.responses().values()), None)
+    except Exception:
+        msg = None
+    links = {}
+    for rr in (msg.answer if msg else ()):
+        if rr.rdtype == dns.rdatatype.CNAME:
+            links[str(rr.name).rstrip(".").lower()] = str(rr[0].target).rstrip(".").lower()
+    cur = hostname.rstrip(".").lower()
+    for _ in range(12):
+        nxt = links.get(cur) if msg else get_cname(cur, timeout)
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        chain.append(nxt)
+        cur = nxt
+    return chain
+
 def detect_wildcard(domain: str, tests: int = 8) -> tuple:
     wildcard_ips = set()
     resolved_count = 0
@@ -143,31 +145,39 @@ def is_wildcard_subdomain(subdomain: str, wildcard_ips, timeout: float = 5.0) ->
 
     return ips.issubset(set(wildcard_ips))
 
-def detect_cdn(hostname: str, ip: str | None = None) -> tuple:
+_CDN_HEADER_NAMES = {"cf-ray": "Cloudflare", "cf-cache-status": "Cloudflare", "x-amz-cf-id": "AWS CloudFront",
+                     "x-sucuri-id": "Sucuri", "x-fastly-request-id": "Fastly"}
+
+def cdn_of_ip(ip: str | None) -> str | None:
+    """Name of the CDN whose published ranges hold this address (the same list as in the origin search)."""
+    if not ip:
+        return None
+    try:
+        from modules.active.origin.cdnfilter import cdn_by_ranges
+        return cdn_by_ranges(ip)
+    except Exception:
+        return None
+
+def detect_cdn(hostname: str, ip: str | None = None, headers: dict | None = None) -> tuple:
+    """`headers`: what the host has already answered; without it the host is asked."""
     signals = []
-    cdn_name = None
+    cdn_name = cdn_of_ip(ip)
+    if cdn_name:
+        signals.append(f"ip_range:{cdn_name}")
 
-    if ip:
-        for name, prefixes in CDN_RANGES.items():
-            if any(ip.startswith(p) for p in prefixes):
-                signals.append(f"ip_range:{name}")
-                cdn_name = name
-                break
+    for cname in get_cname_chain(hostname):
+        name = next((n for pattern, n in CDN_CNAME_PATTERNS if re.search(pattern, cname)), None)
+        if name:
+            signals.append(f"cname:{cname}")
+            cdn_name = cdn_name or name
+            break
 
-    cname = get_cname(hostname)
-    if cname:
-        for pattern, name in CDN_CNAME_PATTERNS:
-            if re.search(pattern, cname):
-                signals.append(f"cname:{cname}")
-                if not cdn_name:
-                    cdn_name = name
-                break
-
-    headers = _get_headers_quick(hostname)
-    if headers:
-        for h in CDN_HEADERS:
-            if h in headers:
-                signals.append(f"header:{h}")
+    if headers is None:
+        headers = _get_headers_quick(hostname)
+    for h in CDN_HEADERS:
+        if h in (headers or {}):
+            signals.append(f"header:{h}")
+            cdn_name = cdn_name or _CDN_HEADER_NAMES.get(h)
 
     is_cdn = len(signals) >= 2
     if not is_cdn and signals:
@@ -212,8 +222,14 @@ SOFT_404_BODY = [
 ]
 
 def http_probe(hostname: str, timeout: float = 8.0) -> dict:
-    result = {"alive": False, "url": None, "status": None, "title": None,
-              "server": None, "headers": {}, "soft404": False,
+    """What the start page of a host says.
+
+    alive    the host answers HTTP, with any status: an API often says 401 or 404 at "/"
+    content  the start page is a real page (no error, not empty, no "not found" text)
+    base     the address that answered: "https://host", or "http://host" when only that works
+    """
+    result = {"alive": False, "content": False, "base": None, "url": None, "status": None, "title": None,
+              "server": None, "headers": {}, "first_headers": {}, "soft404": False,
               "empty_body": False, "body_len": 0}
 
     def _conn(scheme, host, port):
@@ -225,7 +241,7 @@ def http_probe(hostname: str, timeout: float = 8.0) -> dict:
     def _analyze(body: str, status: int):
         stripped = body.strip()
         body_len = len(stripped)
-        is_json = stripped[:1] in "{["
+        is_json = stripped[:1] in ("{", "[")
         empty = body_len < 40 and not is_json
         m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
         title = m.group(1).strip()[:120] if m else None
@@ -250,40 +266,23 @@ def http_probe(hostname: str, timeout: float = 8.0) -> dict:
                     pass
         return soft404, empty, title, body_len
 
-    def _probe(scheme, host, path="/", depth=0):
-        if depth > 3:
+    def _get(url):
+        """(status, headers, body) without following redirects, or None."""
+        scheme = safe_urlparse(url).scheme.lower()
+        host, port = safe_host_port(url, scheme)
+        if scheme not in ("http", "https") or not host:
             return None
-        port = 443 if scheme == "https" else 80
-        conn = None
+        p, conn, since = safe_urlparse(url), None, cf_gate.mark()
         try:
             conn = _conn(scheme, host, port)
-            conn.request("GET", path or "/", headers={
+            conn.request("GET", quote((p.path or "/") + (f"?{p.query}" if p.query else ""), safe="/?&=:%#+,;@!()$*~'[]"), headers=cf_gate.merge({
                 "User-Agent": globals().get("PROBE_UA", "Mozilla/5.0 (X11; Linux x86_64)"),
                 "Accept": "text/html,application/xhtml+xml,application/json,*/*",
-            })
+            }, host))
             resp = conn.getresponse()
-            headers = {k.lower(): v for k, v in resp.getheaders()}
-            if resp.status in (301, 302, 303, 307, 308):
-                loc = headers.get("location", "")
-                conn.close(); conn = None
-                if not loc:
-                    return None
-                if loc.startswith("http"):
-                    p = safe_urlparse(loc)
-
-                    return _probe(p.scheme, safe_host(loc), p.path or "/", depth + 1)
-                return _probe(scheme, host, loc, depth + 1)
-            body = resp.read(8192).decode("utf-8", errors="replace")
-            conn.close(); conn = None
-            soft404, empty, title, blen = _analyze(body, resp.status)
-            return {
-                "alive": (resp.status < 400) and not soft404 and not empty,
-                "url": f"{scheme}://{host}{path}", "status": resp.status,
-                "title": title, "server": headers.get("server"),
-                "headers": headers, "soft404": soft404,
-                "empty_body": empty, "body_len": blen,
-                "body": body[:4096],
-            }
+            if cf_gate.on() and cf_gate.is_challenge(resp.status, resp.headers) and cf_gate.passed(url, since):
+                return _get(url)
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read(8192).decode("utf-8", errors="replace")
         except Exception:
             return None
         finally:
@@ -291,9 +290,37 @@ def http_probe(hostname: str, timeout: float = 8.0) -> dict:
                 try: conn.close()
                 except Exception: pass
 
-    for scheme, _ in [("https", 443), ("http", 80)]:
-        p = _probe(scheme, hostname, "/")
-        if p:
-            result.update(p)
-            return result
+    def _probe(base):
+        url, first, got = base + "/", None, None
+        for _hop in range(5):
+            ans = _get(url)
+            if not ans:
+                break
+            got = (url, *ans)
+            first = first or ans[1]
+            loc = ans[1].get("location", "")
+            if ans[0] not in (301, 302, 303, 307, 308) or not loc:
+                break
+            nxt = safe_urljoin(url, loc)
+            if not nxt or nxt == url:
+                break
+            url = nxt
+        if not got:
+            return None
+        url, status, headers, body = got        # where a broken redirect ends, the redirect itself is the answer
+        soft404, empty, title, blen = _analyze(body, status)
+        return {"alive": True, "content": status < 300 and not soft404 and not empty, "base": base,
+                "url": url, "status": status, "title": title, "server": headers.get("server"),
+                "headers": headers, "first_headers": first, "soft404": soft404,
+                "empty_body": empty, "body_len": blen, "body": body[:4096]}
+
+    https = _probe(f"https://{hostname}")
+    if https and https["content"]:
+        result.update(https)
+        return result
+    plain = _probe(f"http://{hostname}")        # another site, or the only one, may be there
+    if plain and (not https or plain["content"] and plain["url"].startswith(f"http://{hostname}/")):
+        result.update(plain)
+    elif https:
+        result.update(https)
     return result
