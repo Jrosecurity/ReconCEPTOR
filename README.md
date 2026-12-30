@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-[Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy)
+[Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy) · [Tests](#readme-tests)
 
 <p align="center"><strong>v1.4.0</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
@@ -29,7 +29,10 @@ ReconCEPTOR traces the URLs a web application actually calls. It reads JavaScrip
 
 | Capability | Coverage |
 |---|---|
-| **Deep JS analysis** | Literal + **dynamic** endpoint discovery (Nuxt/Next/Vite/React/Vue/Angular aware), Pinia/Vuex const-tables, Supabase `.from()/.rpc()`, Firestore, baseURL reconstruction, SPA routes, source maps |
+| **Deep JS analysis** | Literal + **dynamic** endpoint discovery (Nuxt/Next/Vite/React/Vue/Angular aware), Pinia/Vuex const-tables, Supabase `.from()/.rpc()`, Firestore, baseURL reconstruction (also across the files of a bundle), SPA routes, source maps, addresses in HTML attributes |
+| **Obfuscated JS** | String tables of javascript-obfuscator (plain, base64, RC4), packed scripts and `eval` modules are decoded without running the code; files that stay unreadable are named in the report |
+| **Browser step** | `--headless` opens the pages in real Chrome and records every request they send, including those that exist only at run time |
+| **Cloudflare box** | `--cf-browser` opens a visible Chrome window, **you** tick the box, the scan goes on with that cookie. Nothing is solved automatically |
 | **Live verification** | Every candidate is probed: per-host baselines, scope-gated redirect following, status-aware liveness (401/403/405 = *exists*), soft-404 & SPA-shell rejection, circuit breaker |
 | **Secrets** | 36+ vendor patterns + connection strings + JWT decoding (alg/exp/claims) + **optional live verification** against the real provider |
 | **Active checks (content-verified)** | Subdomain takeover · sensitive-file exposure (`.git`/`.env`/dumps) · CORS reflection · GraphQL introspection — each confirmed by response **content**, not a status code |
@@ -54,10 +57,12 @@ A route and its API base can live in different parts of a bundle. ReconCEPTOR re
 
 | Component | Role |
 | :--- | :--- |
+| `js_readable` · `js_link` | Decode obfuscated files. Resolve base addresses and clients that a file takes from another one. |
 | `jsanalyzer` | Extracts literal endpoints, source maps, and potential secrets. Inspects JWT claims. |
 | `deep_js` | Reads HTTP client calls, framework patterns, configuration tables, and base paths. |
 | `deep_js_reconstruct` | Joins a route and its base URL offline to recover the request URL. |
 | `deep_js_verify` | Checks reconstructed URLs within the configured scope. |
+| `browser_pages` | Records the requests of the pages in Chrome (`--headless`). |
 | `spa_routes` | Maps client-side pages defined by Vue, React, and Angular routers. |
 
 ### Reading verification results
@@ -77,7 +82,7 @@ python3 -m venv .venv && source .venv/bin/activate      # Kali and Debian refuse
 pip install -r requirements.txt
 ```
 
-API keys are optional. To configure a provider, copy `config.yaml.example` to `config.yaml` and add your own keys. The project also accepts provider credentials through environment variables. Missing tools and providers are skipped.
+API keys are optional. To configure a provider, copy `config.yaml.example` to `config.yaml` and add your own keys (for `--origin`: `origin_keys.conf.example` to `origin_keys.conf`). The project also accepts provider credentials through environment variables. Missing tools and providers are skipped.
 
 <details open>
 <summary><strong>Optional tools and passive sources</strong></summary>
@@ -87,9 +92,10 @@ External tools are discovered on your `PATH`.
 ```text
 subfinder assetfinder findomain amass puredns shuffledns dnsx     (subdomains/DNS)
 httpx naabu masscan nmap                                          (probing/ports)
-katana gau gospider hakrawler waybackurls                         (crawling/URLs)
-gitleaks trufflehog                                               (secrets)
-nuclei ffuf arjun paramspider wafw00f whatweb testssl gowitness   (vuln/params/tech)
+katana gau gospider hakrawler urlfinder                           (crawling/URLs)
+jsluice gitleaks trufflehog                                       (JavaScript/secrets)
+nuclei dalfox ffuf feroxbuster arjun paramspider                  (vuln/content/params)
+wafw00f whatweb testssl gowitness                                 (WAF/tech/TLS/screenshots)
 ```
 
 Passive sources require no local installation. `crt.sh, hackertarget, AlienVault OTX, urlscan, anubisdb, commoncrawl, wayback, bgp.he.net, Postman`.
@@ -129,6 +135,15 @@ python3 ReconCEPTOR.py -d example.com --mode deep --deep-js --deep-js-verify
 
 # JS-only: crawl + analyze + verify JavaScript, skip vuln modules
 python3 ReconCEPTOR.py -d example.com --js-only --deep-js --deep-js-verify
+
+# Addresses that exist only while a page runs: record what the pages send in real Chrome
+python3 ReconCEPTOR.py -d example.com --js --deep-js --deep-js-verify --headless
+
+# Cloudflare asks to tick a box: you tick it in the window that opens, the scan waits up to 10 minutes
+python3 ReconCEPTOR.py -d example.com --js --deep-js --deep-js-verify --cf-browser --cf-wait 10
+
+# Read the JS from a HAR file that you saved in the browser, and verify the endpoints
+python3 ReconCEPTOR.py -d example.com --js-har site.har --js-har-verify --deep-js --deep-js-verify
 
 # Analyze a specific list of JS files (e.g. collected from the browser)
 python3 ReconCEPTOR.py -d example.com --js-urls my_js_urls.txt --deep-js --deep-js-verify
@@ -182,6 +197,49 @@ python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachet
 
 </details>
 
+<details>
+<summary><strong>All other options</strong></summary>
+
+| Flag | Description |
+|---|---|
+| **Tools and speed** | |
+| `--xtool LIST` · `--exclude LIST` | External tools to run (`all` or a list) / tools to leave out |
+| `--parallel` | Run passive modules and tools of the same phase side by side |
+| `--patient` · `--tool-timeout-mult N` · `--no-tool-timeout` | Tool timeouts: 4x / N times / none |
+| `--tool-max-output-mb MB` | Stop a tool whose output grows beyond this size (default: off) |
+| `--timeout-read SEC` · `--retry N` | Passive sources: read timeout (45) / retries (4) |
+| **Crawler** | |
+| `--crawl-scope apex\|live\|all` | Which hosts are crawled (default `live`) |
+| `--crawl-depth N` · `--crawl-max N` · `--crawl-batch N` | Depth (0 = automatic) / most hosts (1000) / hosts per batch (25, keeps memory low) |
+| `--crawl-timeout SEC` · `--crawl-mrs-mb MB` | Longest time per batch (0 = no limit) / largest response that katana reads (4) |
+| `--katana-rate N` | Requests per second of katana (120); lower it for WAFs |
+| `--js-browser-dl` | With `--headless`: keep the JS files that katana loads in the browser, for sites that block scripts |
+| **JavaScript** | |
+| `--js` · `--js-scope apex\|all` | Analyse JS files / of the main domain only (default) or of all subdomains |
+| `--js-max N` · `--js-html-max N` · `--js-max-mb MB` | Most JS files (500) / pages searched for JS (100) / size of one file (16); `0` = no limit, for the size the default |
+| `--js-verify-max N` · `--js-verify-max-delay SEC` | Most endpoints to verify (800, `0` = all) / ceiling of the automatic slow-down when a WAF refuses (2.0, `0` = off) |
+| `--js-fetch-throttle SEC` | Ceiling of the automatic delay per host while JS files are fetched (default: off) |
+| `--deep-js-max N` · `--deep-js-verify-max N` | Most candidates of `--deep-js` (0 = all) / most requests of its verification (2000) |
+| `--js-har-fetch` · `--js-har-verify` | With `--js-har`: also fetch the JS files that the HAR refers to / also verify the endpoints |
+| `--no-map-guess` | Do not look for undeclared source maps (`.map`) |
+| **Checks** | |
+| `--no-takeover` `--no-dnsintel` `--no-expose` `--no-cors` `--no-graphql` `--no-apispec` | Leave out a check that is on by default |
+| `--supplychain` · `--no-supplychain-network` | Dependencies in the JS bundles / inventory only, without asking npm and CDNs |
+| `--historical` · `--no-historical-live` | Old URLs from archives / do not check whether they are still alive |
+| `--oob-server DOMAIN` | Your own interactsh server for `--oob` |
+| `--nuclei-severity LIST` | Severities that nuclei reports (default `medium,high,critical`) |
+| `--perm-max N` | Most candidates of the subdomain permutation engine (0 = automatic) |
+| `-ov, --origin-verbose` · `--no-asn-scan` | `--origin` step by step / without scanning neighbouring addresses |
+| **Network, keys, runs** | |
+| `--resolve HOST:IP` | Send the requests for a host to this address, for example to a found origin (repeatable) |
+| `--insecure` | Accept invalid certificates |
+| `--api-shodan` `--api-st` `--api-chaos` `--api-github` | API keys on the command line |
+| `-vak, --verify-api-keys` | Check at the start whether your API keys work |
+| `--import-baseline FILE` | Compare this scan with an older `report.json` |
+| `--no-debug-log` | Do not write `logs/reconceptor_debug.log` |
+
+</details>
+
 Run `python3 ReconCEPTOR.py --help` for the full option set.
 
 <a name="readme-reports"></a>
@@ -220,14 +278,16 @@ ReconCEPTOR normalizes and deduplicates results in a disk-backed SQLite datastor
 | `modules/passive/` | Collectors for public data sources and historical records. |
 | `modules/active/` | In-scope checks and analysis of collected evidence. |
 | `modules/xtool/` | Wrappers for optional external tools. |
+| `utils/` | DNS and probing helpers. |
+| `tests/` | Unit tests and the offline lab. |
 
 <details open>
 <summary><strong>Processing order</strong></summary>
 
 ```text
 domain → monitor/diff → scope → passive sources → API sources → favicon → crawl (katana/gau/…)
-       → historical URLs → DNS intel → ANALYZE (live probe + JS verify) → supply-chain
-       → cache-deception → report (HTML / JSON / MD / JSONL)
+       → historical URLs → browser step (--headless) → DNS intel → ANALYZE (live probe + JS verify)
+       → supply-chain → cache-deception → report (HTML / JSON / MD / JSONL)
 ```
 
 </details>
@@ -242,15 +302,7 @@ Supply credentials through local configuration, environment variables, or suppor
 
 Distribute the project by cloning the repository, not by archiving the working folder — a working copy can hold untracked local files (config, scan output, notes) that `.gitignore` keeps out of git but an archive would include.
 
-<a name="readme-license"></a>
-
-## License
-
-Released under the [MIT License](LICENSE). © 2026 JRosecurity.
-
----
-
-<img src="assets/readme/jrosecurity.svg" alt="" width="24" height="24"> **JRosecurity** · ReconCEPTOR · [Back to overview](#readme-overview)
+<a name="readme-tests"></a>
 
 ## Tests
 
@@ -261,4 +313,18 @@ python3 tests/lab/run_lab.py --hard         # webpack / Vite / obfuscated bundle
 python3 tests/lab/run_lab.py --multi        # one target with many hosts: which host does a path belong to?
 python3 tests/lab/run_lab.py --browser      # addresses that exist only while the page runs (needs katana and Chrome)
 python3 tests/lab/run_lab.py --hard --har offline   # the same sites, recorded with Chrome and read from the HAR file
+python3 tests/lab/run_lab.py --cf           # a fake Cloudflare box for --cf-browser (needs Chrome, Xvfb and xdotool)
+python3 tests/lab/origin.py                 # servers behind a fake CDN for --origin
 ```
+
+The tests need `pytest`; the lab runs in a private network namespace and sends nothing to the internet.
+
+<a name="readme-license"></a>
+
+## License
+
+Released under the [MIT License](LICENSE). © 2026 JRosecurity.
+
+---
+
+<img src="assets/readme/jrosecurity.svg" alt="" width="24" height="24"> **JRosecurity** · ReconCEPTOR · [Back to overview](#readme-overview)

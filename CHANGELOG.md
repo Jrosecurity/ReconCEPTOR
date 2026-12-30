@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Pattern search in JS files is about four times faster: a pattern is skipped when the text it needs is not in the file.
+- The packages `ijson` and `mmh3` are not needed any more. Tested with Python 3.10 (with and without the
+  optional packages) and 3.14.
+- README: all options, the new features, installation in a virtual environment.
 - More is verified, so a scan sends more requests than 1.3.4; repeated questions to slow hosts are answered from memory.
 
 ## [1.3.4] - 2026-12-25
