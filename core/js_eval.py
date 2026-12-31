@@ -279,6 +279,7 @@ class JsEval:
         top, br, decl, done, pending, class_name = 0, [], {}, set(), [], None
         self.class_names = {}
         turbo = {}                          # module scope of Turbopack -> name of its context
+        self.as_value = set()
         self.whole, cjs = {}, {}            # module.exports = <token>; module scope -> names of (module, exports)
         self.props = {}                     # name -> values assigned to that property of any object: App.root = "/svc"
 
@@ -486,6 +487,7 @@ class JsEval:
             name, i = self.V[i], i + 2
             if self.V[i] == "0" and self.V[i + 1] == ",":
                 i += 2
+                self.as_value.add(i)                # id => `/users/${id}` is the exported value itself, not a getter
             out[name] = i
             i = self._expr_end(i) + 1
         return out
@@ -811,7 +813,7 @@ class JsEval:
                     i = self._object(x[1]).get(name)
                 elif x[0] == "mod":
                     i = self.exports[x[1]].get(name)
-                    if i is not None and self.V[i + 1] == "=>" or i is not None and self.V[i] == "(" and self.V[i + 2] == "=>":
+                    if i is not None and i not in self.as_value and (self.V[i + 1] == "=>" or self.V[i] == "(" and self.V[i + 2] == "=>"):
                         i += 2 if self.V[i + 1] == "=>" else 3
                 elif x[0] == "cls":
                     for f in self.fields[self.class_scope.get(x[1], 0)].get(name, ())[:4]:

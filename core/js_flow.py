@@ -10,7 +10,7 @@ from core.js_parse import num_key
 from core.js_eval import (JsEval, UNKNOWN, MAX_LEN, MAX_VALUES, _BASE_KEYS, _BASE_VALUE, _CLOSE, _KEEP_CALLS, _KW_BEFORE_EXPR, _OPEN,
                           _REGEX, _REQ_FN, _REQ_VERB, _SIMPLE_REGEX, _Stop, _PASS_FN)
 
-_RELATIVE = re.compile(r"[A-Za-z][\w\-]*(?:/[\w\-.~]+)*/?(?:\?[^\s'\"]*)?$")
+_RELATIVE = re.compile(r"[A-Za-z][\w\-.]*(?:/[\w\-.~]+)*/?(?:\?[^\s'\"]*)?$")
 WORD_ADDRESS = re.compile(r"[A-Za-z][\w\-]{1,40}(?:\.(?:php|json|aspx?|jsp|do|action|cgi|xml))?(?:\?[^\s'\"]*)?$")
 ROUTE_TABLE = re.compile(r"(?:^|[_.]|(?<=[a-z]))(?i:apis?|routes?|endpoints?|urls?|uris?|paths?)(?=$|[_.]|[A-Z])")       # ENDPOINTS.CLAIM, apiRoutes.claim
 _BASE_LIKE = re.compile(r"(?i)[\w$]*(?:url|uri|endpoint|host|api|base|root|prefix|server|gateway|backend|origin)_?$")
@@ -23,9 +23,12 @@ STEPS_FILE, MAX_SITES, DEPTH = 400_000, 1500, 9
 # x.get(...) calls every method named get, so most callers of a method in a big file are none. (callers by name, go on where the work
 # for one request ran out): the nearest callers first, then all of them, then once more with more patience
 ROUNDS = (3, False), (1 << 30, False), (12, True)
+TURNS, TURN = 2, 20_000                                      # of a function that calls itself with something else each time; work for them
+LATE = 60_000                                                # for all requests in code that leads back to itself
 STEPS = (20_000, 100_000, 300_000), (5_000, 30_000, 100_000), (3_000, 30_000, 100_000)      # work for one request, by kind and turn
 _CLIENT_KEYS = _BASE_KEYS + ("prefix", "baseUri", "baseURI", "basePath", "base", "root", "host", "server", "endpoint", "uri", "url")
 _URL_KEYS = ("url", "uri", "endpoint", "path")
+_GLUED = re.compile(r"[^/{}?=&]\{\}/|/\{\}[^/{}?&#]")
 _LOOP_FN = frozenset(("map", "forEach", "flatMap", "filter", "some", "every", "find"))
 _COMMON = frozenset(("get", "set", "call", "apply", "bind", "then", "push", "map", "forEach", "filter", "reduce", "join", "next", "add",
                      "on", "emit", "has", "delete", "test", "exec", "keys", "values", "toString", "constructor", "render", "create",
@@ -61,10 +64,16 @@ class Flow(JsEval):
         self._memo, self._active, self._depth, self.cut, self.guessed = {}, set(), 0, False, False
         self.envs, self._ids, self.env = [{}], {frozenset(): 0}, 0
         self.anys = set()                                   # functions taken with the arguments of all their callers
-        self.most = int(STEPS_FILE * max(1, self.n / 250_000))      # work for the file: grows with its size
+        # Code that leads back to itself has no end. There is no fixed amount for a file: it goes on as long as new addresses come,
+        # and stops when this much work in a row (more for bigger files) brought none.
+        self.most = self.idle = int(STEPS_FILE * max(1, self.n / 250_000))
+        self.short = False                                  # stopped that way
+        self.settle, self._new_at = 0, {}
+        self.turns, self.circle, self._running, self._circled, self._itself = 0, False, set(), set(), set()
         self.out, self.far, self.unfinished = [], False, False
         self.single, self.both, self._talks = {}, set(), None        # one-word addresses: {word: offset}, see words()
-        self._written = self._ends = None
+        self._written, self._ends, self._window, self._held = None, None, None, {}
+        self.tight, self._looking, self._looped, self.partly = False, set(), set(), False
         self.asks_by_name = False                           # fetch(n.A.CLAIM), and n.A is not in this file
         self.near, self.patient = ROUNDS[0]
         self.needs, self.home, self.steps, self._limit = set(), frozenset(), 0, self.most
@@ -196,13 +205,12 @@ class Flow(JsEval):
                     for key, (kd, at) in self._entries(j + 2)[0].items():
                         c["m"].setdefault(key, (kd, at))
                         self._method_of(at, c["id"])
-            elif v == "key" and nv == ":" and K[j + 2] == "s" and V[j + 4:j + 7] == ["value", ":", "function"] and V[j - 1] == "{":
+            elif v == "key" and nv == ":" and K[j + 2] == "s" and V[j + 4] in ("value", "get") and V[j + 5:j + 7] == [":", "function"] and V[j - 1] == "{":
                 o = opened[-2] if len(opened) > 1 else 0             # helper(C, [{key: "list", value: function () {...}}])
-                if V[o - 1] == "," and V[o - 3] in ("(", ","):
-                    c = self._old_class(V[o - 2], o - 2)
-                    if c:
-                        c["m"].setdefault(V[j + 2], ("v", j + 6))
-                        self._method_of(j + 6, c["id"])
+                c = self._list_class(o)
+                if c:
+                    c["m"].setdefault(V[j + 2], ("v", j + 6) if V[j + 4] == "value" else ("g", j + 7 + (K[j + 7] == "i")))
+                    self._method_of(j + 6, c["id"])
         for j in range(1, n):                                   # x = class y {...}, new function e() {...}: known inside only
             if V[j] in ("function", "class") and K[j] == "i" and V[j - 1] not in ("", ";", "}", "{", ")", "async", "export", "default", "."):
                 i = j + 1 + (V[j + 1] == "*")
@@ -459,6 +467,23 @@ class Flow(JsEval):
                 return self.classes[cid]
         return None
 
+    def _list_class(self, o):
+        """The class whose methods are in the list at o: helper(C, [...]), helper(C.prototype, [...]), e = [...], helper(t.prototype, e)"""
+        K, V = self.K, self.V
+        if V[o - 1] == "," and V[o - 3] in ("(", ","):
+            return self._old_class(V[o - 2], o - 2)
+        at = o - 4 if V[o - 3:o] == [".", "prototype", ","] else 0
+        if V[o - 1] == "=" and K[o - 2] == "i":
+            e = self.M.get(o, self.n)
+            at = next((i - 2 for i in range(e + 1, min(e + 20, self.n - 3)) if V[i - 1:i + 3] == [".", "prototype", ",", V[o - 2]] and V[i + 3] in (",", ")")), 0)
+        if at < 1 or K[at] != "i":
+            return None
+        s = self._find(V[at], self.sc[at])                  # t = C
+        writes = [w[1] for w in self.names[s].get(V[at], ((), 0))[0] if isinstance(w[1], int)] if s is not None else ()
+        if len(writes) == 1 and K[writes[0]] == "i" and V[writes[0]] not in ("function", "class", "new") and V[writes[0] + 1] in (",", ";", ")", "}"):
+            at = writes[0]
+        return self._old_class(V[at], at)
+
     def _old_parent(self, c, name, f):
         """helper(C, Parent) next to the constructor; Parent.call(this, args) inside it."""
         K, V, M, n = self.K, self.V, self.M, self.n
@@ -704,7 +729,7 @@ class Flow(JsEval):
         if name == "arguments" and s is None:
             return self._param(self._plain(self.sc[j]), (0, (), True, None))
         if s is None:
-            return [("net",)] if name == "fetch" else [("bool", name == "true")] if name in ("true", "false") else [UNKNOWN]
+            return [("net",)] if name == "fetch" else [("bool", name == "true")] if name in ("true", "false") else self._of_window(name)
         if (s, name) in self.rest:
             f, k = self.rest[(s, name)]
             return self._param(f, (k, (), True, None))
@@ -941,7 +966,7 @@ class Flow(JsEval):
         for _ in range(12):
             if self.V[i] in (")", "]") and self.K[i] == "o":
                 i = self.M.get(i, 1)
-                if self.V[i - 1] in (")", "]") or self.K[i - 1] == "i" and self.V[i - 1] not in _STMT_WORDS | _KW_BEFORE_EXPR:
+                if self.V[i - 1] in (")", "]") or self.K[i - 1] == "i" and self.V[i - 1] not in _STMT_WORDS and not self._command(i - 1):
                     i -= 1
                     continue
                 return i
@@ -983,6 +1008,19 @@ class Flow(JsEval):
             return None
         if x[0] == "rec":
             return [v for k, v in x[1] if k == name][-1:]
+        key = x[0] == "obj" and (x[1], x[2], name)
+        if key in self._looking:                            # e = {...e, ...t}: e is made of itself
+            if self.tight:
+                return None
+            raise RecursionError                            # costs a lot of work: when the other requests are done
+        if key:
+            self._looking.add(key)
+        try:
+            return self._surely(x, name)
+        finally:
+            self._looking.discard(key)
+
+    def _surely(self, x, name):
         if x[0] == "mix":
             for v in reversed(x[1]):
                 r = self._sure(v, name)
@@ -1310,7 +1348,7 @@ class Flow(JsEval):
             i = self.exports[x[1]].get(name)
             if i is None:
                 return [x] if name == "default" else []
-            if self.V[i + 1] == "=>" or self.V[i] == "(" and self.V[i + 2] == "=>":
+            if i not in self.as_value and (self.V[i + 1] == "=>" or self.V[i] == "(" and self.V[i + 2] == "=>"):
                 i += 2 if self.V[i + 1] == "=>" else 3
             return self._at(i, 0)
         if t in ("list", "arr") and (isinstance(name, int) or str(name).isdigit()):
@@ -1585,7 +1623,8 @@ class Flow(JsEval):
         for x in args[0]:
             if isinstance(x, tuple) and x[0] in ("obj", "mix"):
                 for k in _CLIENT_KEYS:
-                    r = [y for y in self._get(x, k) or () if isinstance(y, str) and "/" in y and (_BASE_VALUE.match(y) or y[:4] == "http")]
+                    r = [y for y in self._get(x, k) or () if isinstance(y, str) and "/" in y and (       # "{}/v3" is location.origin + "/v3"
+                        y[:4] == "http" or _BASE_VALUE.match(y[2:] if y[:3] == UNKNOWN + "/" and len(y) > 4 else y))]
                     if r:
                         return tuple(r)
             elif isinstance(x, str) and re.match(r"https?://[\w.\-]+", x):
@@ -1642,7 +1681,7 @@ class Flow(JsEval):
         if self._made is None:
             K, V, self._made = self.K, self.V, set()
             for o in range(1, self.n):
-                if V[o] == "(" and K[o] == "o" and (K[o - 1] == "i" and V[o - 1] not in _KW_BEFORE_EXPR or V[o - 1] == ")"):
+                if V[o] == "(" and K[o] == "o" and (K[o - 1] == "i" and not self._command(o - 1) or V[o - 1] == ")"):
                     v = V[o - 1]
                     if V[o + 1] == "{" and v not in _REQ_FN and v not in _REQ_VERB:
                         if any(k in self._entries(o + 1)[0] for k in _CLIENT_KEYS):
@@ -1713,7 +1752,7 @@ class Flow(JsEval):
                 pairs = [self._items(x, 3) for x in self._items(first) if isinstance(x, tuple) and x[0] in ("arr", "list")]
                 return [("rec", tuple((x[0], x[1]) for x in pairs if len(x) > 1 and isinstance(x[0], str)))]
             return list(args[0]) if (name in _SAME or name == "create") and args else [UNKNOWN]
-        if self._strings_only(a):
+        if self._strings_only(a) or name == "concat" and a == [UNKNOWN] and K[self._head(o - 1)] == "s":       # "".concat(base).concat("/x")
             r = self._string_method(a, name, o)
             if r is not None:
                 return r
@@ -1730,7 +1769,7 @@ class Flow(JsEval):
             elif isinstance(x, tuple) and x[0] == "fn" and name in ("call", "apply", "bind"):
                 args = self._args_at(o)
                 this = args[0][0] if args and isinstance(args[0][0], tuple) else None
-                out = self._merge(out, [x] if name == "bind" else self._call(x, self._handed(name, args), this))
+                out = self._merge(out, [x] if name == "bind" else self._call(x, self._handed(name, args, o), this))
             elif any(isinstance(y, tuple) and y[0] in ("fn", "cls") for y in f):
                 out = self._merge(out, self._apply(f, o, x if isinstance(x, tuple) else None))
         if any(x != UNKNOWN for x in out):
@@ -1759,10 +1798,32 @@ class Flow(JsEval):
             return self.V[i]
         return self.V[i + 1] if self.V[i] == "`(" and self.K[i + 1] == "c" and self.V[i + 2] == "`)" else None
 
-    def _handed(self, name, args):
+    def _of_window(self, name):
+        """CONFIG after window.CONFIG = {...}"""
+        if self._window is None:
+            self._window, K, V = {}, self.K, self.V
+            for j in range(self.n - 4):
+                if V[j] in ("window", "self", "globalThis") and K[j] == "i" and V[j - 1] not in (".", "?."):
+                    i = j + 3 if V[j + 1] == "." else j + 4 if V[j + 1] == "[" and K[j + 2] == "s" and V[j + 3] == "]" else 0
+                    if i and V[i] == "=" and K[i] == "o":
+                        self._window.setdefault(V[j + 2], []).append(i + 1)
+        out, at = [], self._window.get(name, ())
+        for i in at if len(at) < 4 else ():
+            out = self._merge(out, [x for x in self._at(i, 0) if x != UNKNOWN])
+        return out or [UNKNOWN]
+
+    def _handed(self, name, args, o):
         """Arguments the function gets from f.call(this, a, b) or f.apply(this, list)."""
         if name == "call":
             return args[1:]
+        t = self._arg_tokens(o)[1:]
+        if t and self.K[t[0]] == "i" and self.V[t[0] + 1] == ")":           # f.apply(this, arguments): all values of each argument, not one
+            i, s = t[0], self._find(self.V[t[0]], self.sc[t[0]])
+            writes = self.names[s].get(self.V[i], ((), 0))[0] if s is not None else ()
+            i = writes[0][1] if len(writes) == 1 and isinstance(writes[0][1], int) else i          # var n = arguments; f.apply(e, n)
+            b = self.envs[self.env].get(self._plain(self.sc[i])) if self.V[i] == "arguments" else None
+            if b and b[0] is not None and all(isinstance(x, tuple) for x in b[0]):
+                return tuple(b[0])
         return tuple((y,) for x in (args[1][:1] if len(args) > 1 else ()) if isinstance(x, tuple) for y in self._items(x, 12))
 
     def _kept(self):
@@ -1796,6 +1857,8 @@ class Flow(JsEval):
             k, e = int(ar[0]), int(ar[1]) if len(ar) > 1 and ar[1] is not None else None
             if len(ar) > 1 and e is None:                                   # x.slice(0, end) with an unknown end: often a trailing "/"
                 return a if k == 0 else [UNKNOWN]
+            if name == "slice" and (k, e) == (0, -1):       # url.endsWith("/") ? url.slice(0, -1) : url
+                return self._merge([], [x if x[:1] == "/" and x[-1].isalnum() or x.endswith(UNKNOWN) else x[:-1] for x in a]) or [""]
             if name == "substr" and e is not None:
                 e += k
             return self._merge([], [x[k:e] if UNKNOWN not in x else x[k:] if 0 <= k and e is None and UNKNOWN not in x[:k + 1]
@@ -1921,7 +1984,7 @@ class Flow(JsEval):
         while k > 0:
             if V[k] in _CLOSE and K[k] == "o":
                 k = M.get(k, k)
-                if K[k - 1] == "i" and V[k - 1] not in _KW_BEFORE_EXPR or V[k - 1] in _CLOSE and K[k - 1] == "o":
+                if K[k - 1] == "i" and not self._command(k - 1) or V[k - 1] in _CLOSE and K[k - 1] == "o":
                     k -= 1
                     continue
                 if V[k - 1] == "?.":
@@ -1946,6 +2009,8 @@ class Flow(JsEval):
 
     def _target(self, o, via):
         """_callee; for f.call(...) it is f."""
+        if via and self.V[o - 3] == ")":
+            return self._postfix(*self._prim(self._head(o - 3)), o - 2)[0], None
         return (self._values_of(o - 3), None) if via else self._callee(o)
 
     def _sites(self, g):
@@ -1957,6 +2022,10 @@ class Flow(JsEval):
                 del self._site_memo[g]
                 raise
         return self._site_memo[g]
+
+    def _command(self, k):
+        """return, delete, new, ... in front of an expression, not the name in api.delete(x)"""
+        return self.V[k] in _KW_BEFORE_EXPR and self.V[k - 1] not in (".", "?.")
 
     def _refs(self, st, end):
         """How the function or class written at st..end can be called: names, properties, or directly."""
@@ -1976,7 +2045,7 @@ class Flow(JsEval):
             end = self._expr_end(st)
         if V[end] == "(" and K[end] == "o" and V[st] != "(":
             out.append(("o", end))
-        if V[st] == "(" and (K[st - 1] in "isn" and p not in _KW_BEFORE_EXPR and p != "async" or p == "]"):
+        if V[st] == "(" and (K[st - 1] in "isn" and p != "async" and (p not in _KW_BEFORE_EXPR or V[M.get(st, 0) + 1] == "{") or p == "]"):
             return [("p", p)] if p != "]" else []           # name(...) {...} in a class or an object
         j = st + (V[st] == "async")
         if V[j] in ("function", "class"):
@@ -1988,7 +2057,8 @@ class Flow(JsEval):
         if p == "=" and K[st - 2] == "i":
             out.append(("p", V[st - 2]) if V[st - 3] in (".", "?.") else ("v", V[st - 2], self._find(V[st - 2], self.sc[st - 2])))
         elif p == ":" and K[st - 2] in "is":
-            out.append(("p", V[st - 2]))
+            listed = V[st - 2] == "value" and V[st - 3] == "," and K[st - 4] == "s" and V[st - 6:st - 4] == ["key", ":"]       # {key: "put", value: function ...}
+            out.append(("p", V[st - 4 if listed else st - 2]))
         elif p in ("return", "=>"):
             out.append(("ret", self.fn[self.sc[st - 1]]))
         elif p in ("(", ","):
@@ -2005,13 +2075,16 @@ class Flow(JsEval):
                 k += V[i] == "," and K[i] == "o"
                 i -= 1
             if V[i] == "(":
-                if K[i - 1] == "i" and V[i - 1] not in _KW_BEFORE_EXPR or V[i - 1] in (")", "]"):
+                if K[i - 1] == "i" and not self._command(i - 1) or V[i - 1] in (")", "]"):
                     out.append(("arg", i, k))
                 else:
                     while V[i - 1] == "(" and V[M.get(i, self.n) + 1] == ")":
                         i -= 1
-                    if V[M.get(i, self.n) + 1] == "(":
-                        out.append(("o", M.get(i, self.n) + 1))
+                    e = M.get(i, self.n)
+                    if V[e + 1] == "(":
+                        out.append(("o", e + 1))
+                    elif V[e + 1] == "." and V[e + 2] in ("apply", "call") and V[e + 3] == "(":        # (e = ..., function () {...}).apply(this, arguments)
+                        out.append(("via", e + 3))
                     elif V[i - 1] in ("return", "=>") and V[end] == ")":
                         out.append(("ret", self.fn[self.sc[i + 1]]))
                     elif V[i - 1] == "=" and K[i - 2] == "i":
@@ -2064,6 +2137,8 @@ class Flow(JsEval):
                 break
             if r[0] == "o":
                 call(r[1])
+            elif r[0] == "via":
+                out.append(r)
             elif r[0] == "v":
                 named(r[1], r[2])
                 for x in self.alias.get(r[1], ()):
@@ -2084,9 +2159,9 @@ class Flow(JsEval):
                         todo.append(("p", V[i]) if V[i - 1] != ":" else ("p", V[i - 2]))
             elif r[0] == "p":
                 here = self.start.get(g) or self.classes.get(g, {"at": 0})["at"]
-                at = self.mcalls.get(r[1], ())
-                self.far = self.far or len(at) > self.near
-                for _c, o in sorted(at, key=lambda x: abs(x[1] - here))[:self.near]:
+                sure, rest = self._sorted_calls(g, self.mcalls.get(r[1], ()))
+                self.far = self.far or len(rest) > self.near
+                for _c, o in sure + sorted(rest, key=lambda x: abs(x[1] - here))[:self.near]:
                     call(o)
                 for x in self.alias.get(r[1], ()):
                     named(*x)
@@ -2097,6 +2172,9 @@ class Flow(JsEval):
                     e = M.get(o, self.n) + 1
                     if V[e] == "(":
                         call(e)
+                        continue
+                    if V[e] == "." and V[e + 1] in ("apply", "call") and V[e + 2] == "(":        # asyncToGenerator(function (t) {...}).apply(this, arguments)
+                        out.append(("via", e + 2))
                         continue
                     if V[e] == "." and V[e + 1] == "then" and V[e + 2] == "(":
                         s = self.at_scope.get(e + 3)
@@ -2193,13 +2271,19 @@ class Flow(JsEval):
             self._new_of, K, V, M = {}, self.K, self.V, self.M
             was = self.env, self.home, self.needs, self.anys, self._limit, self._active, self._depth
             self.env, self.home, self.needs, self.anys, self._active = 0, frozenset(), set(), set(), set()
-            top = min(self._limit, self.steps + 40_000)
+            begin, top = self.steps, self.steps + 40_000
             for j in range(1, self.n):
                 if V[j] != "new" or K[j] != "i" or V[j - 1] == ".":
                     continue
                 o = j + 1
                 if V[o] == "(":
                     o = M.get(o, o) + 1
+                elif V[o] == "class":                       # new class {...}("/svc")
+                    while o < self.n and V[o] != "{":
+                        o = M.get(o, o) + 1 if V[o] == "(" else o + 1
+                    o = M.get(o, o) + 1
+                    if o >= self.n:
+                        continue
                 while V[o] in (".", "?.") or K[o] == "i" and V[o - 1] in ("new", ".", "?.") or V[o] == "[":
                     o = M.get(o, o) + 1 if V[o] == "[" else o + 1
                 if V[o] != "(" or K[j + 1] == "i" and V[j + 1] in ("Error", "Map", "Set", "Promise", "Date", "URL", "Headers", "TypeError"):
@@ -2211,10 +2295,43 @@ class Flow(JsEval):
                         c = self._class_of(f) if isinstance(f, tuple) else None
                         if c:
                             self._new_of.setdefault(c["id"], []).append(o)
+                            self._new_at[o] = j
                 except (_Budget, _Stop, RecursionError):
                     self._active.clear()
             self.env, self.home, self.needs, self.anys, self._limit, self._active, self._depth = was
+            self._limit += self.steps - begin               # done once for the whole file: not at the cost of this request
+            self.most += self.steps - begin
         return self._new_of
+
+    def _sorted_calls(self, g, calls):
+        """(calls that certainly mean the method g, the others): api.get(x) after const api = new Api(...), this.get(x) in the
+        class itself. A big file has hundreds of other x.get(...), and they must not use up the work before it comes to these."""
+        cid = self.method.get(g)
+        if not isinstance(cid, int):
+            cid = self.par[g] if g > 0 and self.kind[self.par[g]] == "C" else None
+        if cid not in self.classes or len(calls) < 2:
+            return [], calls
+        K, V = self.K, self.V
+        if cid not in self._held:
+            names, todo, seen = self._held.setdefault(cid, set()), [cid], set()
+            while todo and len(seen) < 40:
+                c = todo.pop()
+                if c in seen:
+                    continue
+                seen.add(c)
+                todo += self._children().get(c, ())
+                for o in self._news().get(c, ()):
+                    h = self._new_at[o]
+                    if V[h - 1] == "=" and K[h - 2] == "i" and V[h - 3] not in (".", "?."):
+                        names.add((V[h - 2], self._find(V[h - 2], self.sc[h - 2])))
+        names, sure, rest = self._held[cid], [], []
+        plain = {n for n, _s in names}
+        for x in calls:
+            i = x[0] - 2                                    # the receiver, if it is one word
+            one = K[i] == "i" and V[i - 1] not in (".", "?.")
+            good = one and (V[i] == "this" and cid in self._chain(self.sc[i]) or V[i] in plain and (V[i], self._find(V[i], self.sc[i])) in names)
+            (sure if good else rest).append(x)
+        return sure, rest
 
     def _handers(self):
         """f.call(...) and f.apply(...) by the name of f."""
@@ -2251,7 +2368,7 @@ class Flow(JsEval):
             for c in list(self.classes.values()):
                 try:
                     p = self._shared(lambda: self._parent(c, 0), 2_000)
-                except _Budget:
+                except (_Budget, _Stop, RecursionError):
                     p = None
                 if p:
                     self._kids.setdefault(p["id"], []).append(c["id"])
@@ -2323,10 +2440,18 @@ class Flow(JsEval):
         if g in self.classes:                               # how an object was made does not depend on the way to the request
             depth = DEPTH - 1
         old = self._way_memo.get(key)
+        if key in self._running:                               # it calls itself: with what is known of it so far
+            self.circle = True
+            self._itself.add(key)
+            return old[1]
+        if self.settle and old is not None and old[1]:      # what was found before the work ran out are real calls as well
+            return old[1]
         if old is None or old[0] < depth or old[2] is not None:
             at = old[2] or 0 if old is not None and old[0] >= depth else 0                 # the work ran out there last time: go on
             out, left = {self._intern(w): True for w in (old[1] if at else ())}, at
-            self._way_memo[key] = 9, old[1] if old else [], None                          # a call of itself adds nothing
+            self._way_memo[key] = 9, old[1] if old else [], None
+            outer, self.circle = self.circle, False
+            self._running.add(key)
             try:
                 cid = self._class_with().get(g) if not at else None
                 for w in self._ways(cid, env, depth) if cid else ():             # a constructor runs once for every new X(...)
@@ -2341,6 +2466,20 @@ class Flow(JsEval):
                     if len(out) >= MAX_SITES:
                         break
                 left = None
+                for _turn in range(self.turns if key in self._itself else 0):
+                    had = len(out)                          # function walk(dir) { ...; walk(dir + "/sub") }: the next turn begins
+                    self._way_memo[key] = 9, [self.envs[e] for e in out], None              # with what this one brought
+                    for k in self._circled - self._running:
+                        self._way_memo.pop(k, None)
+                    for site in self._sites(g):
+                        for e in self._enter(g, site, key[1], depth):
+                            out[e] = True
+                    if not had < len(out) < MAX_SITES:      # the same again: no later turn can bring anything else
+                        break
+            except RecursionError:
+                left = None
+                self._looped.add(key)                       # not all of them: once more when the other requests are done
+                raise
             except BaseException as e:
                 self.unfinished = self.unfinished or isinstance(e, _Budget)
                 if not (self.patient and isinstance(e, _Budget)):
@@ -2348,6 +2487,12 @@ class Flow(JsEval):
                 raise
             finally:
                 self._way_memo[key] = depth, [self.envs[e] for e in out], left
+                self._running.discard(key)
+                if self.circle:
+                    self._circled.add(key)
+                self.circle = self.circle or outer
+        self.partly = self.partly or key in self._looped
+        self.circle = self.circle or key in self._circled
         return self._way_memo[key][1]
 
     def _enter(self, g, site, env, depth):
@@ -2450,7 +2595,7 @@ class Flow(JsEval):
                 vals, recv = self._target(o, via)
                 args = self._args_at(o)
                 if via:
-                    recv, args = args[0] if args else None, self._handed(via, args)
+                    recv, args = args[0] if args else None, self._handed(via, args, o)
             finally:
                 self.env = was
             known = [f for f in vals if isinstance(f, tuple) and f[0] in ("fn", "cls")]
@@ -2534,7 +2679,7 @@ class Flow(JsEval):
                     props.add(h[1])
                 elif h and h[0] == "v":
                     names.add(h[1:])
-                elif h and h[0] != "p" and V[h[1] - 1] not in _KW_BEFORE_EXPR:
+                elif h and h[0] != "p" and not self._command(h[1] - 1):
                     try:
                         fs = [f for f in self._callee(h[1])[0] if isinstance(f, tuple) and f[0] in ("fn", "cls")]
                     except (_Budget, _Stop, RecursionError):
@@ -2566,6 +2711,11 @@ class Flow(JsEval):
                     if V[j - 2] == name and V[j - 3] not in (".", "?.") and self._find(name, self.sc[j]) == scope and V[o + 1] != ")":
                         done.add(o)
                         yield o, 0, j - 1
+        for name, scope in self._unbased() - set(self._clients()):          # c = ofetch.create({baseURL: window.CFG.root}); c("claims")
+            for j in self.calls.get(name, ()):
+                if self._find(name, self.sc[j]) == scope and V[j + 2] != ")" and j + 1 not in done:
+                    done.add(j + 1)
+                    yield j + 1, 0, ("self", j)
         named = {"fetch": {("fetch", None)}, "Request": {("Request", None)}}     # f = window.fetch, {Request: R = Request}
         for j in range(3, self.n):
             if K[j] == "i" and V[j] in named and V[j - 1] in (".", "=", ":", "||", "??") and V[j + 1] in (",", ";", ")", "}", "||", "??", "="):
@@ -2601,6 +2751,12 @@ class Flow(JsEval):
                   if V[j] == "new" and V[j - 1] == "=" and V[j + 1] in _STORES and K[j - 2] == "i" and V[j - 3] not in (".", "?.")}
         done |= {o for v in ("get", "delete") if stores for c, o in self.mcalls.get(v, ())            # const seen = new Map; seen.get(x)
                  if V[c - 3] not in (".", "?.") and (V[c - 2], self._find(V[c - 2], self.sc[c - 2])) in stores}
+        for j in range(4, self.n):                                          # call(api.post, "/orders", data), call([api, api.post], "/orders")
+            if K[j] == "i" and V[j] in _REQ_VERB and V[j - 1] == "." and V[j + 1] in (",", "]"):
+                h = self._head(j)
+                o = h - 1 if V[j + 1] == "," else h - 4 if V[h - 3] == "[" and V[h - 1] == "," and V[j + 2] == "," else 0
+                if o > 0 and V[o] == "(" and K[o] == "o" and (K[o - 1] == "i" and V[o - 1] not in _KW_BEFORE_EXPR or V[o - 1] == ")"):
+                    yield o, 1, j - 1
         for j in range(self.n):
             if K[j] == "i" and V[j + 1] == "(" and V[j - 1] not in (".", "?.", "function", "new") and V[j + 2] != ")" and among(j, fetchers):
                 yield j + 1, 0, None
@@ -2748,15 +2904,27 @@ class Flow(JsEval):
                         if kd == "v" and self.V[at] == "{" and "url" in self._entries(at)[0]:
                             rounds[0].append((j + 1, 0, None, at))
         left = [(x, n, k) for n, part in enumerate(rounds) for x in part for k in (0,)]
-        work = self.most
+        work, self._turning = self.idle, {}
         for near, patient in ROUNDS:
             if (near, patient) != (self.near, self.patient):
                 if not (self.unfinished if patient else self.far):
                     continue                                # nothing was left out
                 self.near, self.patient, self.unfinished = near, patient, False
                 self._memo, self._site_memo, self._way_memo, self._backs = {}, {}, {}, {}
+                self._looped.clear()
+                self._circled.clear()
+                self._itself.clear()
             self.most = self.steps + work                   # far callers never use up the work for the near ones
             self._follow(list(left), out, seen, second, plain, single, optional)
+        if self._turning:                               # functions that call themselves: after all the others
+            self.turns, idle, self.idle, self.most = TURNS, self.idle, TURN, self.steps + TURN
+            for key in self._circled:
+                self._way_memo.pop(key, None)
+            self._circled.clear()
+            try:
+                self._follow(list(self._turning.values()), out, seen, second, plain, single, optional)
+            finally:
+                self.turns, self.idle = 0, idle
         self._routes(seen, out)
         ends = "\n".join(x for _, x in out) + "\n"
         out = [(p, x) for p, x in out if x[0] in "/{" or x[:4] == "http" or "/" + x + "\n" not in ends]
@@ -2766,6 +2934,16 @@ class Flow(JsEval):
                 out.append((p, x))
         return out
 
+    def _unbased(self):
+        """{(name, scope)} of clients whose base address is written there but not known: c = X.create({baseURL: window.CFG.root})"""
+        V, out = self.V, set()
+        for _c, o in self.mcalls.get("create", ()):
+            if V[o + 1] == "{" and any(k in self._entries(o + 1)[0] for k in _BASE_KEYS + ("prefix",)):
+                h = self._head(o - 1)
+                if V[h - 1] == "=" and self.K[h - 2] == "i" and V[h - 3] not in (".", "?."):
+                    out.add((V[h - 2], self._find(V[h - 2], self.sc[h - 2])))
+        return out
+
     def _made_by_create(self, j):
         """c in c = axios.create({...})"""
         V = self.V
@@ -2773,7 +2951,8 @@ class Flow(JsEval):
             return False
         s = self._find(V[j], self.sc[j])
         return any(V[h - 1] == "=" and V[h - 2] == V[j] and self._find(V[j], self.sc[h - 2]) == s
-                   for _c, o in self.mcalls.get("create", ()) if V[o + 1] == "{" and any(k in self._entries(o + 1)[0] for k in ("baseURL", "timeout", "headers", "withCredentials"))
+                   for o in [o for _c, o in self.mcalls.get("create", ())] + [c + 1 for c in self.calls.get("create", ())]
+                   if V[o + 1] == "{" and any(k in self._entries(o + 1)[0] for k in ("baseURL", "baseUrl", "prefixUrl", "prefix", "timeout", "headers", "withCredentials", "retry"))
                    for h in (self._head(o - 1),))
 
     def words(self):
@@ -2796,7 +2975,7 @@ class Flow(JsEval):
                 out.setdefault(text, self.P[at])
         for x, p in self.single.items():
             out.setdefault(x, p)
-        return [(p, x) for x, p in out.items()]
+        return [(p, x) for x, p in out.items() if x not in _METHODS and x != "OPTIONS"]
 
     # "claim" may be an address, an event, a key, a label. It counts only where the code itself shows that it is requested.
     def _sure_call(self, o, k, dot, any_client=True):
@@ -2809,6 +2988,11 @@ class Flow(JsEval):
             return how.upper() in _METHODS if how is not None else K[e] == "i" and bool(re.search(r"(?i)(?:method|type|verb)$", V[e]))
         if isinstance(dot, tuple) and dot[0] == "shape" or dot is None and V[o - 1] not in _REQ_FN and V[self._arg_tokens(o)[-1]] == "{":
             return self._sure_shape(o)
+        if k == 1 and isinstance(dot, int) and dot > o:     # call(api.post, "claim", data) of redux-saga
+            named = V[o - 1] == "call" or V[o - 1] == ")" and V[o - 2] == "call"           # show(e.post, "title") is something else
+            text = self._text(self._arg_tokens(o)[k])[0]
+            return named or self._made_by_create(dot - 1) or "post" in self._clients_by_use().get(self._receiver(dot), ()) \
+                or V[dot + 1] in ("post", "put", "patch") and text is not None and "/" in text
         if V[o - 1] == "fetch" and V[o - 2] in (".", "?.") and V[o - 3] not in _GLOBAL:       # boxes.fetch("moov") of a library
             return self._answered(o) or V[self._head(o - 1) - 1] == "="
         if not isinstance(dot, int):
@@ -2860,11 +3044,6 @@ class Flow(JsEval):
         return V[o - 1] in _REQ_FN or isinstance(dot, int) and V[dot - 1] in _HTTP_NAMES \
             or bool(how) and any(x in have for x in ("method", "httpMethod"))
 
-    def _unknown_name(self, i):
-        """n.A.CLAIM of which nothing is known here"""
-        return self.K[i] == "i" and self.V[i + 1] == "." and self.K[i + 2] == "i" and self.V[self._expr_end(i)] in (",", ")", "}") \
-            and all(x == UNKNOWN for x in self._values_of(i))
-
     def _receiver(self, dot):
         """What the method behind `dot` is called on, the same for every place where it is the same: n.Z"""
         h = self._head(dot - 1)
@@ -2890,25 +3069,55 @@ class Flow(JsEval):
                         self._talks.setdefault(self._receiver(c - 1), set()).update((["address"] if slash else []) + (["post"] if v in ("post", "patch") else []))
         return self._talks
 
+    def _slashed(self, x, tok):
+        """"{}orders/7" -> "{}/orders/7": the base ends with a slash in API_URL + "orders/" + id"""
+        if x[:2] == UNKNOWN and x[2:3].isalpha() and _RELATIVE.match(x[2:].replace(UNKNOWN, "0")) and self._behind_base(tok):
+            return UNKNOWN + "/" + x[2:]
+        return x
+
     def _behind_base(self, tok):
         """apiUrl + "claim", `${env.API_URL}claim`: an unknown base in front of a path"""
         K, V = self.K, self.V
-        i, sep = (tok + 3, "}") if V[tok] == "`(" and V[tok + 1] == "" and V[tok + 2] == "${" else (tok, "+")
-        while K[i] == "i" and V[i + 1] in (".", "?.") and K[i + 2] == "i":
-            i += 2
-        return K[i] == "i" and V[i + 1] == sep and bool(_BASE_LIKE.match(V[i]))
+        a, sep = (tok + 3, "}") if V[tok] == "`(" and V[tok + 1] == "" and V[tok + 2] == "${" else (tok, "+")
+        if V[tok:tok + 4] == ["", ".", "concat", "("]:      # "".concat(apiUrl, "claim")
+            a, sep = tok + 4, V[self._expr_end(tok + 4)]
+
+        def last(i):
+            while K[i] == "i" and V[i + 1] in (".", "?.") and K[i + 2] == "i":
+                i += 2
+            return i
+
+        def named(a, i):                                    # config.apiUrl, window.__CFG__.main
+            return bool(_BASE_LIKE.match(V[i])) or i > a + 2 and V[a] in ("window", "globalThis", "self") and V[a + 2] != "location"
+        i = last(a)
+        if K[i] != "i" or V[i + 1] != sep:
+            return False
+        if not named(a, i) and i == a:                      # const l = window.__CFG__.main; fetch(l + "claims")
+            s = self._find(V[a], self.sc[a])
+            writes = self.names[s].get(V[a], ((), 0))[0] if s is not None else ()
+            if len(writes) != 1 or not isinstance(writes[0][1], int):
+                return False
+            a = writes[0][1]
+            i = last(a)
+            return K[i] == "i" and i > a and i + 1 == self._expr_end(a) and named(a, i)
+        return named(a, i)
 
     def _follow(self, left, out, seen, second, plain, single, optional):
         """Adds the addresses of the requests in `left`, as far as the callers up to self.near tell them."""
-        for (o, _k, dot, tok), kind, turn in left:           # grows: what was not finished gets more work in the next turn
-            if self.steps >= self.most:
+        late, again, cut = [], [], []                                  # code that leads back to itself: with what the others left over
+        for at, ((o, _k, dot, tok), kind, turn) in enumerate(left):      # grows: what was not finished gets more work in the next turn
+            if self.steps >= self.most and (turn or self.near > ROUNDS[0][0] or self.tight):      # every request gets its first turn
+                self.short = True
+                cut += [x for x in left[at:] if x[2]]
                 break
             home = frozenset(self._chain(self.sc[o]))
             self._limit = min(self.most, self.steps + STEPS[kind][turn])
-            word = []
+            had, self.partly, self.circle = len(out), False, False
+            word, alone, based = [], set(), set()
 
             def address():
                 bases, res, path_only = [""], [], False
+                plain[0] = False
                 if isinstance(dot, tuple) and dot[0] == "shape":
                     plain[0] = any(isinstance(f, tuple) and f[0] in ("fn", "cls") for f in self._callee(o)[0])
                 elif isinstance(dot, tuple):
@@ -2917,7 +3126,7 @@ class Flow(JsEval):
                     v, i = self._prim(self._head(dot - 1))
                     of = self._postfix(v, i, dot)[0]
                     bases = [b for x in of if isinstance(x, tuple) and x[0] == "inst" for b in x[1]] or [""]
-                    own = any(isinstance(f, tuple) and f[0] in ("fn", "cls") for f in self._callee(o)[0])
+                    own = dot < o and any(isinstance(f, tuple) and f[0] in ("fn", "cls") for f in self._callee(o)[0])
                     plain[0] = own and bases == [""]
                     path_only = own and self.V[o - 1] not in _REQ_VERB          # pb.collection("posts") is no request
                     if plain[0]:                            # new Api({baseURL}).get("/x")
@@ -2929,8 +3138,8 @@ class Flow(JsEval):
                     bases = [b for b in self._at(single, 0) if isinstance(b, str)] or [""]
                 asked = self._values_of(tok)
                 sure = self._sure_call(o, _k, dot)
-                if sure and self._unknown_name(tok):
-                    self.asks_by_name = True
+                known = sure or bases != [""] and not guess             # what is not known here may be a word of another file
+                self.asks_by_name = self.asks_by_name or any(isinstance(x, str) and UNKNOWN in x and (known or x.startswith(("/", "http"))) for x in asked)
                 if bases != [""] and any(isinstance(x, tuple) and x[0] == "fn" for x in asked):      # client.request(() => ({path}))
                     asked = [y for x in asked for y in (self._call(x, ()) if isinstance(x, tuple) and x[0] == "fn" else [x])]
                 for x in asked:
@@ -2939,20 +3148,23 @@ class Flow(JsEval):
                                                 for key in _BASE_KEYS) if r), None)
                         if x[0] == "obj" and self._sure_object(o, dot, x[1]):
                             e = next((e for e in map(self._entries(x[1])[0].get, ("url", "uri")) if e), None)
-                            self.asks_by_name = self.asks_by_name or bool(e) and e[0] == "v" and self._unknown_name(e[1])
+                            self.asks_by_name = self.asks_by_name or bool(e) and e[0] == "v" and any(
+                                isinstance(y, str) and UNKNOWN in y for y in self._values_of(e[1]))
                         for key in _URL_KEYS:
                             u = [y for y in self._get(x, key) or () if isinstance(y, str)]
+                            if x[0] == "obj" and any(y[:2] == UNKNOWN and y[2:3].isalpha() for y in u):
+                                at = self._entries(x[1])[0].get(key)
+                                u = [self._slashed(y, at[1]) for y in u] if at and at[0] == "v" else u
                             if u:
                                 res += [(b, y) for b in own or bases for y in u]
                                 if (guess or bases == [""]) and not own and x[0] == "obj" and self._sure_object(o, dot, x[1]):
                                     word.extend(y for y in u if WORD_ADDRESS.match(y))
                                 break
                     elif isinstance(x, str) and not _HEADER.match(x):
+                        x = self._slashed(x, tok)
                         known = x.startswith(("/", "http", UNKNOWN + "/"))
                         if path_only and not known:
                             continue
-                        if x[:2] == UNKNOWN and x[2:3].isalpha() and _RELATIVE.match(x[2:].replace(UNKNOWN, "0")) and self._behind_base(tok):
-                            x = UNKNOWN + "/" + x[2:]                       # the base ends with a slash: API_URL + "orders/" + id
                         if (bases == [""] or guess) and sure and WORD_ADDRESS.match(x):
                             word.append(x)
                         if known or bases != [""] and not guess or ("/" in x or "?" in x or sure) and guess or dot is None or sure and "/" in x:
@@ -2969,6 +3181,8 @@ class Flow(JsEval):
                         self.single.setdefault(x, self.P[o])
                         if any(b for b, _x in found):
                             self.both.add(x)                        # the base is only a guess
+                        alone.add(x)
+                    based.update(x for b, x in found if b and x not in word)
                     for b, x in found:
                         x = self._finished(b, x)
                         if tok in optional and re.search(r"/:\w+$", x):       # Task.query(): the address without :id
@@ -2976,6 +3190,8 @@ class Flow(JsEval):
                             if _WORDY.search(left_out) and left_out not in seen:
                                 seen.add(left_out)
                                 out.append((self.P[o], left_out))
+                        if self.turns and _GLUED.search(x):     # "/files{}/sub/sub": a later turn of something unknown
+                            continue
                         if "/" in x and _WORDY.search(x) and x not in seen and not _LOCAL.match(x) and not _MIME.match(x):
                             if plain[0]:            # the wrapper is in this file; its own request is followed as well
                                 second.append((self.P[o], x))
@@ -2983,11 +3199,41 @@ class Flow(JsEval):
                             seen.add(x)
                             out.append((self.P[o], x))
             except _Budget:
-                if turn + 1 < len(STEPS[kind]):
+                if turn + 1 < len(STEPS[kind]) and not self.settle:
                     left.append(((o, _k, dot, tok), kind, turn + 1))
-            except (_Stop, RecursionError, ValueError, IndexError, KeyError):
+                else:
+                    self.short = True
+                    cut.append(((o, _k, dot, tok), kind, 0))
+            except RecursionError:
+                late.append(((o, _k, dot, tok), kind, 0))
+            except (_Stop, ValueError, IndexError, KeyError):
                 pass
             finally:
+                if self.partly and not self.tight:
+                    again.append(((o, _k, dot, tok), kind, 0))
+                if self.circle and not self.turns:
+                    self._turning[o, tok] = (o, _k, dot, tok), kind, 0
+                if len(out) > had:
+                    self.most = max(self.most, self.steps + self.idle)
+                self.both |= alone - based              # this client has no known base, whatever another one asks for with its base
                 self.env, self.home, self._depth = 0, frozenset(), 0
                 self._now.clear()
                 self._active.clear()
+        late += [x for x in again if x not in late]
+        if late and not self.tight:
+            most, idle, self.tight = self.most, self.idle, True
+            for key in self._looped:
+                self._way_memo.pop(key, None)
+            self._looped.clear()
+            self.most, self.idle = min(most, self.steps + LATE), LATE
+            try:
+                self._follow(late, out, seen, second, plain, single, optional)
+            finally:
+                self.most, self.idle, self.tight = max(most, self.most), idle, False
+        if cut and self.patient and self.settle < 2:         # the callers known by now, instead of nothing
+            most, was, self.settle = self.most, self.settle, self.settle + 1
+            self.most = self.steps + LATE
+            try:
+                self._follow([(x[0], 2, 1) for x in cut], out, seen, second, plain, single, optional)
+            finally:
+                self.most, self.settle = max(most, self.most), was

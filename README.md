@@ -7,7 +7,7 @@
 
 [Overview](#readme-overview) · [Analysis](#readme-analysis) · [Installation](#readme-setup) · [Usage](#readme-usage) · [Reports](#readme-reports) · [Architecture](#readme-architecture) · [Privacy](#readme-privacy) · [Tests](#readme-tests)
 
-<p align="center"><strong>v1.4.2</strong> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><strong>v1.4.3</strong> · <a href="CHANGELOG.md">Changelog</a></p>
 
 <a name="readme-overview"></a>
 
@@ -133,6 +133,10 @@ python3 ReconCEPTOR.py -d example.com --lang tr
 # Deep scan + full JS pipeline (reconstruct + live-verify the hidden API)
 python3 ReconCEPTOR.py -d example.com --mode deep --deep-js --deep-js-verify
 
+# Target with many hosts: no limit on the JS files, the pages searched for them and the endpoints to verify (takes longer)
+python3 ReconCEPTOR.py -d example.com --js --js-scope all --js-max 0 --js-html-max 0 --js-verify-max 0 \
+  --deep-js --deep-js-verify --deep-js-verify-max 0
+
 # JS-only: crawl + analyze + verify JavaScript, skip vuln modules
 python3 ReconCEPTOR.py -d example.com --js-only --deep-js --deep-js-verify
 
@@ -217,10 +221,10 @@ python3 ReconCEPTOR.py -d example.com --cloud --discover --bypass --oob --cachet
 | **JavaScript** | |
 | `--js` · `--js-scope apex\|all` | Analyse JS files / of the main domain only (default) or of all subdomains |
 | `--js-max N` · `--js-html-max N` · `--js-max-mb MB` | Most JS files (500) / pages searched for JS (100) / size of one file (16); `0` = no limit, for the size the default |
-| `--js-verify-max N` · `--js-verify-max-delay SEC` | Most endpoints to verify (800, `0` = all) / ceiling of the automatic slow-down when a WAF refuses (2.0, `0` = off) |
+| `--js-verify-max N` · `--js-verify-max-delay SEC` | Most endpoints to verify on each host (800, `0` = all) / ceiling of the automatic slow-down when a WAF refuses (2.0, `0` = off) |
 | `--js-verify-limited MIN` | On hosts that limit requests (429): minutes for similar pages (`/en/skin/a`, `/de/skin/b`, …) and guesses after the endpoints themselves (10, `0` = no limit). Pages left over: `raw/_js_endpoints_similar.txt` |
 | `--js-fetch-throttle SEC` | Ceiling of the automatic delay per host while JS files are fetched (default: off) |
-| `--deep-js-max N` · `--deep-js-verify-max N` | Most candidates of `--deep-js` (0 = all) / most requests of its verification (2000) |
+| `--deep-js-max N` · `--deep-js-verify-max N` | Most candidates of `--deep-js` (0 = all) / most requests of its verification, all hosts together (2000, `0` = no limit). JS files that were not followed to the end: `raw/_js_files_short.txt` |
 | `--js-har-fetch` · `--js-har-verify` | With `--js-har`: also fetch the JS files that the HAR refers to / also verify the endpoints |
 | `--no-map-guess` | Do not look for undeclared source maps (`.map`) |
 | **Checks** | |
@@ -312,6 +316,7 @@ python3 -m pytest -q tests                  # unit tests
 python3 tests/lab/run_lab.py                # full scan of a fake target with known answers (own DNS and servers, no internet)
 python3 tests/lab/run_lab.py --hard         # webpack / Vite / obfuscated bundles with known endpoints
 python3 tests/lab/run_lab.py --multi        # one target with many hosts: which host does a path belong to?
+python3 tests/lab/run_lab.py --mixed        # 22 random sites with known requests (tests/lab/mixed_src makes new ones)
 python3 tests/lab/run_lab.py --browser      # addresses that exist only while the page runs (needs katana and Chrome)
 python3 tests/lab/run_lab.py --hard --har offline   # the same sites, recorded with Chrome and read from the HAR file
 python3 tests/lab/run_lab.py --cf           # a fake Cloudflare box for --cf-browser (needs Chrome, Xvfb and xdotool)

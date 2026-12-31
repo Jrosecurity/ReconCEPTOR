@@ -307,3 +307,12 @@ def test_nuclei_that_runs_out_of_memory(tmp_path, monkeypatch, progress, hosts, 
     left = tmp_path / "raw" / "_nuclei_unfinished.txt"
     assert (left.read_text().split() if left.exists() else []) == ["https://huge.t"] * unfinished
     assert [x for x in progress.said if x[0] == "warn"] and ("1/3" in str(progress.said[-1])) == bool(unfinished)
+
+
+def test_hosts_do_not_share_the_limit():
+    """One big host must not use up what the endpoints of the others need."""
+    from modules.active import analyzer
+    items = [("big.test", i) for i in range(900)] + [(f"h{h}.test", i) for h in range(20) for i in range(30)]
+    kept, over = analyzer._each_host(items, 800, lambda x: x[0])
+    assert len(over) == 100 and {h for h, _i in over} == {"big.test"} and len(kept) == 1400
+    assert analyzer._each_host(items, 0, lambda x: x[0]) == (items, [])

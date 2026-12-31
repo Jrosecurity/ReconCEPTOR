@@ -5,6 +5,7 @@
     python3 tests/lab/run_lab.py --cookie sid=good    # the same with a login; also checks that the session survives
     python3 tests/lab/run_lab.py --hard               # only the hard JavaScript of hard.py
     python3 tests/lab/run_lab.py --multi              # only the many hosts of multi.py
+    python3 tests/lab/run_lab.py --mixed              # only the random sites of mixed.py
     python3 tests/lab/run_lab.py --browser            # browser.py with katana --headless; needs katana and Chrome
     python3 tests/lab/run_lab.py --cf                 # cf.py: challenges with a box, ticked by xdotool on a screen of its own
     python3 tests/lab/run_lab.py --cf --away          # the same, but nobody ticks it
@@ -59,7 +60,7 @@ NOT_FINDINGS = {("exposure", "err.acmelab.com"), ("exposure", "www.acmelab.com/.
                 ("discovery", "/not-there"), ("discovery", "auth.acmelab.com/")}
 
 
-NAMES = {"hard": "hard JavaScript", "multi": "many hosts", "browser": "browser", "cf": "Cloudflare"}
+NAMES = {"hard": "hard JavaScript", "multi": "many hosts", "mixed": "random sites", "browser": "browser", "cf": "Cloudflare"}
 
 
 def inside(a):

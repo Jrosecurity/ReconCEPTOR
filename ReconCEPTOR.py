@@ -355,11 +355,11 @@ def build_parser():
                              "MAX live hosts for the exposure/CORS/GraphQL/API-spec checks. "
                              "Default: 200 (highest priority first). 0 = UNLIMITED"))
     g_js.add_argument("--js-verify-max", type=int, default=800, metavar="N",
-                      help=t("Canlılık için DOĞRULANACAK azami JS endpoint sayısı. Vars: 800. "
+                      help=t("Canlılık için HOST BAŞINA doğrulanacak azami JS endpoint sayısı. Vars: 800. "
                              "Modern SPA'lar 500-2000 endpoint çıkarabilir → 400 default eskiden "
                              "kaçırıyordu. 0 = SINIRSIZ (hepsini doğrula; CDN'li hedefte rate-limit riski). "
                              "Rapor'da 'js_endpoint' var ama 'js_live' yoksa: bu sınırı artır (ör. 2000)",
-                             "MAX JS endpoints to VERIFY for liveness. Default: 800. "
+                             "MAX JS endpoints of EACH HOST to VERIFY for liveness. Default: 800. "
                              "Modern SPAs can yield 500-2000 endpoints → the old 400 default used to miss. "
                              "0 = UNLIMITED (verify all; rate-limit risk on CDN targets). "
                              "If the report has 'js_endpoint' but no 'js_live': raise this (e.g. 2000)"))

@@ -1,0 +1,1 @@
+{"name":"t","private":true,"type":"module","dependencies":{"@reduxjs/toolkit":"^2.17.0","@swc/core":"^1.16.32","@tanstack/query-core":"^5.109.0","axios":"^1.23.0","esbuild":"^0.28.2","jquery":"^4.1.0","ky":"^2.3.0","ofetch":"^1.5.1","rollup":"^5.2.1","superagent":"^10.4.2","terser":"^5.51.4","vite":"^8.4.6","webpack":"^5.114.5"}}

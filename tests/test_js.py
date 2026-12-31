@@ -11,6 +11,7 @@ import zipfile
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lab"))
+from core import js_flow  # noqa: E402
 import hard  # noqa: E402
 from core import js_link  # noqa: E402
 from core.js_eval import JsEval  # noqa: E402
@@ -447,3 +448,162 @@ def test_a_page_with_much_data_does_not_hang():
     page = "<script type='application/json'>[" + '{"t":"a<b and c"},' * 20000 + "]</script><form action='/send' method='post'></form>"
     began = time.monotonic()
     assert "/send" in code_in_attributes(page) and time.monotonic() - began < 2
+
+
+# Found with random sites (tests/lab/mixed_src): the ways to write a client that the hand-written cases did not have.
+_API = 'class Api{constructor(r){this.root=r}send(m,p,d){return fetch(this.root+p,{method:m,body:d})}%s(p){return this.send("X",p)}}const c=new Api("/gw/");'
+_ES5 = ('function h(t){return(e=function(t){return fetch("/svc"+t,{method:"POST"})},function(){var t=this,n=arguments;return new Promise(function(r,o)'
+        '{var i=e.apply(t,n);function a(t){s(i,r,o,a,u,"next",t)}a(void 0)})}).apply(this,arguments);var e}h("/teams/merge",{})')
+_SWC = ('function A(e){return function(){var t=this,n=arguments;return new Promise(function(r,o){var i=e.apply(t,n)})}}'
+        'function h(t){return A(function(t){return fetch("/svc"+t)}).apply(this,arguments)}h("/teams/merge",{})')
+_CHUNK = "(self.webpackChunk=self.webpackChunk||[]).push([[%d],{%s}]);"
+_DEFINE = 'function u(n,t){for(var e=0;e<t.length;e++){var r=t[e];r.writable=!0,Object.defineProperty(n,r.key,r)}}'
+_LIST = '[{key:"send",value:function(n,t,e){return fetch(this.root+t,{method:n,body:e})}},{key:"get",value:function(n){return this.send("GET",n)}},{key:"put",value:function(n,t){return this.send("PUT",n,t)}}]'
+_BABEL = _DEFINE + "var H=function(){function n(t){this.root=t}return u(n," + _LIST + '),n}();var o=new H("/rpc/v1/");'
+_SWC_CLASS = _DEFINE + "var o=new(function(){function n(t){this.root=t}var t,e,r;return t=n,(e=" + _LIST + ')&&u(t.prototype,e),r&&u(t,r),n}())("".concat(window.location.origin,"/rpc/v1/"));'
+_CALLS = 'function a(n){return o.put("teachers",n)}function b(n){return o.get("backups/".concat(n,"/calc"))}'
+
+
+@pytest.mark.parametrize("files,want,never", [
+    # a method called delete is no `delete x`
+    ({"a": _API % "delete" + 'function a(i){return c.delete(`threads/${i}`)}'}, {"/gw/threads/{}"}, set()),
+    ({"a": _API % "patch" + 'on("a",e=>{let r;return r=e.id?"drivers/split":`listings?page=${e.id}`,c.patch(r,e)})'}, {"/gw/drivers/split"}, set()),
+    # the client is known, its base is location.origin + "/v3" or only in the page
+    ({"a": 'const l=axios.create({baseURL:`${window.location.origin}/public/`,timeout:1});l({url:"/time.php",method:"patch"});l.get("lab/x")'},
+     {"/public/time.php", "/public/lab/x"}, set()),
+    ({"a": 'const l=ky.create({prefix:`${window.location.origin}/server/`,retry:0});l.post(`/addr.aspx?page=${e}`,{json:d}).json();l.get("lab/x").json()'},
+     {"/server/lab/x"}, set()),
+    ({"a": 'const l=window.__CFG__.root;fetch(l+"carts",{method:"POST"});$.ajax({url:l+"files/list",type:"PUT"});axios.get("".concat(l).concat("cards"))'},
+     {"/carts", "/files/list", "/cards"}, set()),
+    ({"a": 'function u(m,a){var x=new XMLHttpRequest;x.open(m,window.__CFG__.root2+a,!0);x.send()}u("GET","ajax_list.php");u("GET","wd/pin")'},
+     {"/ajax_list.php", "/wd/pin"}, set()),
+    ({"p": 'var G="getCoupons",C="carts/follow";export{G,C};',
+      "q": 'import{G,C}from"./p.js";var c=o.create({baseURL:window.__CFG__.root,retry:0});async function a(){const d=C;return await c(d)}function b(){return c(G,{method:"DELETE"})}'},
+     {"/carts/follow", "/getCoupons"}, set()),
+    # redux-saga: the method is handed over, the address beside it
+    ({"a": 'const l=axios.create({baseURL:"/svc/",timeout:1});function*s(a){yield call(l.post,"/orders",a);yield(0,E.call)(l.get,`/orders/${a.id}`);yield call([l,l.put],"items",a)}'},
+     {"/svc/orders", "/svc/orders/{}", "/svc/items"}, set()),
+    ({"a": 'const c=axios.create({baseURL:"",timeout:1});const call=(fn,...args)=>({run:()=>fn(...args)});async function a(i,d){return call(c.post,`couriers/${i}`,d).run()}'},
+     {"/couriers/{}"}, set()),
+    ({"a": 'function f(t){t.error&&t.error(t.request,"error");y(t.request,t.bad?"failed":"executed");show(e.post,"title");show(e.put,t.x?"left":"right")}'},
+     set(), {"/error", "/failed", "/executed", "/title", "/left", "/right"}),
+    # async functions compiled for old browsers
+    ({"a": _ES5}, {"/svc/teams/merge"}, set()),
+    ({"a": _SWC}, {"/svc/teams/merge"}, set()),
+    # functions and words of another file
+    ({"p": 'var i=t=>`passkeys/${t}`,p=t=>`/tenants/${t}/grades`,e="/svc/",w="gateway";export{i as f,p as g,e as e,w as w};',
+      "q": 'import{f as a,g as b,e as c,w as d}from"./p.js";const q=(p,o={})=>fetch(c+p,o);q(a(x));fetch("/one"+b(y));q(`${d}/items/${z}`);q(d)'},
+     {"/svc/passkeys/{}", "/one/tenants/{}/grades", "/svc/gateway/items/{}", "/svc/gateway"}, set()),
+    ({"p": _CHUNK % (1, '9:(e,t,n)=>{n.d(t,["K",0,e=>`/refunds/${e}/publish`,"B",0,"/_svc/"])}'),
+      "q": _CHUNK % (2, '8:(e,t,n)=>{var c=n(9);const l=axios.create({baseURL:c.B,timeout:1});function z(e){return l.put(c.K(e))}}')},
+     {"/_svc/refunds/{}/publish"}, set()),
+    # three files: the base address, the client, the requests
+    ({"p": 'const B="/gate/v2";export{B as b};', "q": 'import{b as x}from"./p.js";const h=axios.create({baseURL:x,timeout:1});export{h as h};',
+      "r": 'import{h as c}from"./q.js";c.get("/seats");c.post("tickets",d)'}, {"/gate/v2/seats", "/gate/v2/tickets"}, set()),
+    # classes compiled for old browsers: helper(C, [{key: "put", value: function ...}]), helper(t.prototype, e) with t = C, e = [...]
+    ({"a": _BABEL + _CALLS}, {"/rpc/v1/teachers", "/rpc/v1/backups/{}/calc"}, set()),
+    ({"a": _SWC_CLASS + _CALLS}, {"/rpc/v1/teachers", "/rpc/v1/backups/{}/calc"}, set()),
+    ({"a": _DEFINE + 'var H=function(){function n(){}return u(n,[{key:"base",get:function(){return"/svc/v4"}},{key:"list",value:function(){return fetch(this.base+"/items")}}]),n}();(new H).list()'},
+     {"/svc/v4/items"}, set()),
+    # both addresses of a condition go through f.apply(this, arguments)
+    ({"a": _ES5.split('h("/teams')[0] + 'function b(e){return h(e?["","reports","calc"].join("/"):"/bas/rap")}'}, {"/svc/reports/calc", "/svc/bas/rap"}, set()),
+    ({"a": 'var ot=rt().create({prefix:`${window.location.origin}/hub/`,retry:0});function a(){return ot.get("/getClinics").json()}'}, {"/hub/getClinics"}, set()),
+    ({"a": 'var I="usage";var z=S.create({baseURL:window.__CFG__.root2,timeout:15e3});var W=(e,...t)=>({run:()=>e(...t)});function a(e){return W(z.get,`${I}/${e}/invoices`).run()}'},
+     {"/usage/{}/invoices"}, set()),
+    # the last word of the address is in another file
+    ({"p": _CHUNK % (1, '527:(e,t,n)=>{n.d(t,["M",0,{stock_lock:{main:"stock_lock"},version:"3.14.0"}])}'),
+      "q": _CHUNK % (2, '52:(e,n,t)=>{var r=t(527);function a(e,n,t){const a=new XMLHttpRequest;a.open(e,"/edge/"+n,!0),a.send()}function c(e){return a("GET",r.M.stock_lock.main,e=>render(e))}}')},
+     {"/edge/stock_lock"}, {"/stock_lock", "/edge/3.14.0"}),
+    # superagent: for (let m of ["GET", ...]) request[m] = u => new Request(m, u)
+    ({"a": 'for(let t of["GET","HEAD","POST"])F.prototype[t.toLowerCase()]=function(e,r){return new S.Request(t,e)};fetch("GET")'}, set(), {"/GET", "/HEAD", "/POST"}),
+])
+def test_clients_of_random_sites(files, want, never):
+    found, _F = analyse({k + ".js": v for k, v in files.items()})
+    found = {x.replace("https://h.test", "") for x in found}
+    assert want <= found and not never & found
+
+
+_CFG_USER = ('const l=window.__CFG__.root21;fetch(l+"/claims/x");const c=axios.create({baseURL:window.__CFG__.root21,timeout:1});c.get("bids");'
+             '$.ajax({url:l+"/bidsList"});')
+
+
+@pytest.mark.parametrize("files,want,never", [
+    # the page says where the API is, the file that it loads only names it
+    ({" (inline)": 'window.__CFG__={"root21":"/_svc","root2":"/rest"};', "app.js": _CFG_USER}, {"/_svc/claims/x", "/_svc/bids", "/_svc/bidsList"}, {"/claims/x", "/bidsList"}),
+    ({" (inline)": 'var CONFIG={api:"/svc"}', "app.js": 'fetch(CONFIG.api+"/items")'}, {"/svc/items"}, set()),
+    ({"config.js": 'window.CONFIG={api:"/svc"}', "app.js": 'fetch(CONFIG.api+"/items")'}, {"/svc/items"}, set()),
+    ({" (inline)": 'window.API_URL="/svc";', "app.js": 'fetch(API_URL+"/items");fetch(`${window.API_URL}/bids`)'}, {"/svc/items", "/svc/bids"}, set()),
+    ({" (inline)": 'window.APP={env:{api:"https://api.h.test/v1"}}', "app.js": 'const b=window.APP.env.api;axios.create({baseURL:b}).get("/items")'},
+     {"https://api.h.test/v1/items"}, set()),
+    ({" (inline)": 'window.CONFIG={api:"/svc"}', "app.js": 'const u=window.CONFIG?.api??"/dflt";fetch(u+"/items")'}, {"/svc/items"}, set()),
+    # a variable of the file itself has the same name
+    ({" (inline)": 'var CONFIG={api:"/svc"}', "app.js": 'function f(){var CONFIG={api:"/own"};fetch(CONFIG.api+"/items")}f()'}, {"/own/items"}, {"/svc/items"}),
+    ({"a.js": 'window.CFG={api:"/svc"};fetch(CFG.api+"/items")'}, {"/svc/items"}, set()),
+])
+def test_values_of_the_page(files, want, never):
+    found, _F = analyse(files)
+    assert want <= found and not never & found
+
+
+def test_values_of_another_page_are_not_used():
+    F = analyse({})[1]
+    F["pages"] = {}
+    for source, code in (("https://h.test/ (inline)", 'window.CONFIG={api:"/xen"}'), ("https://b.test/ (inline)", 'window.CONFIG={api:"/yen"}'),
+                         ("https://h.test/app.js", 'fetch(CONFIG.api+"/items")')):
+        J._analyze(code, source, F, threading.Lock())
+    J._link_files(F, threading.Lock())
+    found = {x[0] for x in F["endpoint"]}
+    assert "/xen/items" in found and "/yen/items" not in found
+
+
+def test_hosts_do_not_share_one_limit():
+    urls = [f"https://h{h}.test/{i}.json" for h in range(50) for i in range(4)]
+    some = J._some_of_each_host(urls, 3)
+    assert len(some) == 150 and "https://h49.test/2.json" in some and "https://h0.test/3.json" not in some
+    assert len(J._some_of_each_host(urls, 3, some)) == 0
+
+
+def test_text_for_linking_has_a_limit_that_is_counted(monkeypatch):
+    monkeypatch.setattr(J, "LINK_FILE", 100)
+    F = {"link_size": 0}
+    assert J._keep_text(F, "a", "x" * 90) and J._keep_text(F, "b", "x" * 101) is None and F["link_cut"] == 1
+    monkeypatch.setattr(J, "LINK_TOTAL", 1)
+    assert J._keep_text(F, "c", "y") is None and F["link_cut"] == 2 and J._keep_text(F, "a", "")
+
+
+def test_code_is_followed_as_long_as_new_addresses_come(monkeypatch):
+    code = "".join(f'function g{i}(x){{return fetch("/svc"+x+"/a{i}")}}function h{i}(x){{return g{i}(x)}}h{i}("/item{i}");' for i in range(40))
+    want = {f"/svc/item{i}/a{i}" for i in range(40)}
+    flow = J.Flow(J.JsEval(code))
+    flow.requests()
+    monkeypatch.setattr(js_flow, "STEPS_FILE", flow.steps // 4)
+    found, F = analyse({"a.js": code})
+    assert want <= found and not F.get("short")
+    monkeypatch.setattr(js_flow, "STEPS_FILE", 5)
+    assert analyse({"a.js": code})[1]["short"] == {"https://h.test/a.js"}
+
+
+@pytest.mark.parametrize("code, want, wrong", [
+    ('function m(i){fetch("/menu/"+i.url);i.kids.forEach(c=>m(c))}m({url:"home",kids:[]});', {"/menu/home"}, set()),
+    ('function w(p,n){fetch("/files"+p);if(n)w(p+"/sub",n-1)}w("/root",2);',
+     {"/files/root", "/files/root/sub", "/files/root/sub/sub"}, {"/files{}/sub/sub"}),
+    ('function r(p,n){fetch("/svc/"+p);if(n>1)r(p,n-1);else if(n==1)r("orders/last",0)}r("orders/first",3);',
+     {"/svc/orders/first", "/svc/orders/last"}, set()),
+    ('function a(x){fetch("/a/"+x);b(x)}function b(x){fetch("/b/"+x);if(x!="two")a("two")}a("one");', {"/a/one", "/a/two", "/b/one", "/b/two"}, set()),
+    ('var o={base:"/v7/"};function s(t){o={...o,...t};return fetch(o.base+"users/me")}s({x:1});s({base:"/v8/"});', {"/v7/users/me", "/v8/users/me"}, set()),
+    ('var T=[{u:"x/one",k:[{u:"x/two",k:[{u:"x/three",k:[]}]}]}];function v(l){l.forEach(e=>{fetch("/t/"+e.u);v(e.k)})}v(T);',
+     {"/t/x/one", "/t/x/two", "/t/x/three"}, set()),
+])
+def test_functions_that_call_themselves(code, want, wrong):
+    """The same again brings nothing new, something else each time does."""
+    found = {x for _pos, x in J.Flow(J.JsEval(code)).requests()}
+    assert want <= found and not wrong & found
+
+
+def test_localhost_stands_for_the_page():
+    """socket.io: hostname || (typeof location < "u" ? location.hostname : "localhost")"""
+    code = """class S{constructor(o){this.h=o.h||(typeof location<"u"?location.hostname:"localhost");this.s=o.s?"https":"https"}
+      go(){return fetch(this.s+"://"+this.h+"/socket.io/")}}new S({}).go();fetch("http://localhost:3000/dev/x")"""
+    found = analyse({"a.js": code})[0]
+    assert "/socket.io/" in found and not any("localhost/" in x for x in found)
+    assert J._is_no_address("//https://{}") and J._is_no_address("//https://{}//{}") and not J._is_no_address("//api.x.com/v1")

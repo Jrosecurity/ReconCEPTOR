@@ -5,6 +5,46 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.3] - 2026-12-31
+
+Tested with random sites: applications written by a generator, built with real bundlers and run once to know every request.
+
+### Added
+- `run_lab.py --mixed`: 22 random sites with known answers, scanned with the whole script. `tests/lab/mixed_src` makes new ones.
+- What a page leaves for its scripts (`<script>window.CONFIG = {api: "/svc"}</script>`, `/config.js`) is used in the files that it
+  loads: `fetch(CONFIG.api + "/items")` is `/svc/items` now. If pages say different things, each file gets those of its own pages.
+- `raw/_js_files_short.txt`: JS files whose code was not followed to the end, mostly libraries. The scan says how many there are.
+
+### Changed
+- No fixed work budget for a JS file any more: its code is followed as long as new addresses come, and given up only after a long
+  time without one. This and the fixes below take about a quarter more work for the JS analysis than 1.4.2.
+- `--js-verify-max` (800) counts for each host. All hosts shared it, so that on targets with many hosts endpoints were never tried.
+- Of the interesting URLs the first 50 of every host are requested, in addition to the first 300 of all hosts together.
+- Other limits that all hosts shared: 40 manifests and 30 configuration files are for each host now, frames and redirect targets
+  grow with the number of pages. The texts kept for linking the files of a bundle are compressed (files up to
+  8 MB instead of 1.5 MB); if something is left out, a warning says so.
+
+### Fixed
+- Classes compiled for old browsers (Babel and SWC: `{key: "put", value: function ...}`): requests made with their methods were
+  found only as `/rpc/v1/{}`, now with their address.
+- Methods called `delete`: `api.delete("/x/" + id)` of an own class was read as the word `delete`.
+- redux-saga: `call(api.post, "/orders", data)` and `call([api, api.post], "/orders")` are requests.
+- Async functions compiled for old browsers (`.apply(this, arguments)`), also with a condition as address.
+- Clients whose base address is only in the page (`window.CFG.root`), is `location.origin + "/v3"`, or is handed over by another
+  file of the bundle, also over three files; functions that form an address (`id => "tickets/" + id`) in another file.
+- In big files the calls that certainly belong to a class are read first, so that library code no longer uses up the time for it.
+- What was found of a request before its work ran out is reported; it was thrown away. Every request gets its turn before any of
+  them gets a second one.
+- Functions that call themselves with something else each time (`walk(dir + "/sub")`, nested tables): the next turns are followed
+  too, up to two, and it stops as soon as a turn brings nothing new.
+- `x = {...x, ...y}` made the callers of a function look like none, so that its requests were missing.
+- `new class {...}("/svc")`: requests of a class that is created where it is written had no base address.
+- socket.io and others that take `localhost` where there is no page: the path is reported, not `https://localhost/socket.io/`.
+- Two joined addresses (`//https://{}`) are no longer reported.
+- An endless loop in ky's own code hid all requests of a ky client with `prefix`.
+- A request after a call of an own wrapper function could be taken for a part of it.
+- `new Request("GET", url)` of superagent: `/GET`, `/POST`, `/HEAD` were reported as addresses.
+
 ## [1.4.2] - 2026-12-30
 
 JavaScript addresses without a slash in front of them.

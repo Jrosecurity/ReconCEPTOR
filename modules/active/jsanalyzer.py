@@ -5,6 +5,7 @@ import base64
 import threading
 import time as _time
 import os as _os
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -27,11 +28,11 @@ from core.url_constructor import (resolve_js_ref, extract_public_path,
 from modules.active.deep_js import _collect_base_urls
 
 MAX_HTML_PAGES = 100
-MAX_NEXT_PAGES = 60         # frames and redirect targets of the scanned pages
+MAX_NEXT_PAGES = 60         # frames and redirect targets of the scanned pages; one for each page if there are more pages
 MAX_JS_FILES = 250
 MAX_DEPTH = 10
 RETRY_PAUSE = 4.0
-MAX_MANIFESTS = 40
+MAX_MANIFESTS = 40          # of one host
 
 MAX_TOTAL_BYTES = 350_000_000
 SNIPPET = 100
@@ -260,7 +261,7 @@ _ENDPOINT_JUNK = re.compile(
 _PDF_JUNK = re.compile(r"(?i)^(?!.*(?:/api/|/rest/|/v\d+/|/exports?/|/reports?/|/downloads?/|/backups?/)).*\.pdf(?:\?|#|$)")
 
 def _is_no_address(ep, asked=False):
-    return bool(_ENDPOINT_JUNK.search(ep) or not asked and _PDF_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep))
+    return bool(_ENDPOINT_JUNK.search(ep) or re.match(r"//(?:https?|wss?):", ep) or not asked and _PDF_JUNK.search(ep) or _looks_like_pdf_or_js_junk(ep))
 
 _KNOWN_MIME_SUB = frozenset({
     "json", "xml", "html", "plain", "css", "javascript", "x-javascript", "ecmascript",
@@ -502,6 +503,7 @@ def _built_strings(js):
         except Exception:
             log_exception("js_flow: request addresses could not be followed to the end, the ones found so far stay")
             asked = flow.out if flow else []
+        js.short = bool(flow and flow.short)
         old = {x for _pos, x, is_request in js.found if is_request}
         js.found = js.found + [(pos, x, True) for pos, x in asked if x not in old]
         try:
@@ -540,7 +542,8 @@ def _reconstruct_dynamic(blob, js=None, asked=None):
     """URLs built from variables, templates, concat/join, object tables and wrapper calls. asked: gets those a request uses."""
     out, seen = [], set()
     for _pos, ep, is_request in _built_strings(js or _js_model(blob)):
-        ep = re.sub(r"^(?:https?|wss?)://\{\}(?=/[^/{])", "", ep)      # unknown host: keep the path
+        # unknown host: keep the path. localhost: what a library takes instead of location.hostname where there is no page
+        ep = re.sub(r"^(?:https?|wss?)://(?:\{\}|localhost)(?=/[^/{])", "", ep)
         if is_request:
             ep = re.sub(r"^\{\}(?=[A-Za-z][\w\-]*/)", "/", ep)            # base + "orders/list": the base ends with a slash
         if is_request and not ep.startswith("{}/") and _RELATIVE_EP.match(ep.replace("{}", "0")):       # fetch("users/list") through a wrapper
@@ -1094,6 +1097,18 @@ def _bare_root_hashed_penalty(u):
     except Exception:
         return 0
 
+def _some_of_each_host(urls, most, before=()):
+    """The first `most` addresses of every host: many hosts must not share one limit."""
+    out, count = [], {}
+    for u in before:
+        count[_host_of(u)] = count.get(_host_of(u), 0) + 1
+    for u in urls:
+        h = _host_of(u)
+        if count.get(h, 0) < most:
+            count[h] = count.get(h, 0) + 1
+            out.append(u)
+    return out
+
 def _order_pages(pages, domain):
     """Pages in the order in which a page limit should spend itself: home pages and one page of each kind first,
     the main domain and the other hosts in turn."""
@@ -1393,13 +1408,17 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     _plain_http = {u.rstrip("/") for u in html_pages if u.startswith("http://")}
     _done_pages = {u.split("#")[0] for u in html_pages}
     _done_pages |= {u + "/" for u in _done_pages if u.count("/") == 2}
-    _todo_pages, _room = html_pages, min(MAX_NEXT_PAGES, html_cap)
+    _todo_pages, _room = html_pages, min(max(MAX_NEXT_PAGES, len(html_pages)), html_cap)
     for _hop in range(3):       # the pages, then what they load by themselves, two steps deep
         if not _todo_pages or skip_requested():
             break
         with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
             _wait_all([pool.submit(_scan_html, p) for p in _todo_pages])
-        _todo_pages = _order_pages(_follow - _done_pages, domain)[:_room]
+        _more_todo = _order_pages(_follow - _done_pages, domain)
+        _todo_pages = _more_todo[:_room]
+        if len(_more_todo) > len(_todo_pages):
+            progress.warn(t(f"Sayfaların yönlendirdiği {len(_more_todo)} sayfadan {len(_todo_pages)} tanesi taranacak (--js-html-max ile artır)",
+                            f"{len(_todo_pages)} of {len(_more_todo)} pages that the pages lead to are scanned (raise with --js-html-max)"))
         _room -= len(_todo_pages)
         _done_pages.update(_todo_pages)
         if _todo_pages and _hop < 2:
@@ -1451,7 +1470,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if map_guess and not har_fetch and not _ja_offline and not skip_requested():
             _todo = [m for m in dict.fromkeys(sorted(_named_man) + manifest_urls(queue))
                      if m not in _manifests and _js_scope(m)]
-            _todo = _todo[:MAX_MANIFESTS - len(_manifests)]
+            _todo = _some_of_each_host(_todo, MAX_MANIFESTS, _manifests)
             _manifests.update(_todo)
 
             def _manifest(_mu):
@@ -1773,17 +1792,31 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     _u = _ep if _is_abs_scheme(_ep) else safe_urljoin(_o + "/", _ep)
                     if _u.startswith("http") and datastore._host_in_scope(_host_of(_u)):
                         _confs.setdefault(_u, _file)
+        _wanted_confs = set(_some_of_each_host(sorted(_confs), 30))
         with ThreadPoolExecutor(max_workers=max(2, min(6, threads))) as pool:
-            _wait_all([pool.submit(_load_config, u, f) for u, f in sorted(_confs.items())[:30]])
+            _wait_all([pool.submit(_load_config, u, f) for u, f in sorted(_confs.items()) if u in _wanted_confs])
 
     try:
         _drop_echoes(F)
+        if F.get("link_cut"):
+            progress.warn(t(f"{F['link_cut']} JS dosyası çok büyük ya da bellek sınırı doldu: diğer dosyalardan aldığı değerler okunamadı, adresleri eksik olabilir",
+                            f"{F['link_cut']} JS files are too big or the memory limit is reached: the values they take from other files are not known, addresses may be incomplete"))
         _n_linked, _n_new = _link_files(F, lock)
         if _n_new:
             progress.info(t(f"{_n_linked} JS dosyası, değerlerini aldığı diğer dosyalarla birlikte okundu → {_n_new} adres tamamlandı",
                             f"{_n_linked} JS files read together with the files they take values from → {_n_new} addresses completed"))
     except Exception:
         log_exception("jsanalyzer: linking the files of a bundle failed, the results of the single files stay")
+
+    if F.get("short"):
+        progress.info(t(f"{len(F['short'])} JS dosyasında uzun süre yeni adres çıkmadığı için iz sürme durduruldu, çoğu kütüphane kodudur (liste: raw/_js_files_short.txt)",
+                        f"{len(F['short'])} JS files: following the code was stopped after a long time without a new address, mostly library code (list: raw/_js_files_short.txt)"))
+        try:
+            if raw_dir:
+                with open(_os.path.join(raw_dir, "_js_files_short.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(sorted(F["short"])) + "\n")
+        except OSError:
+            log_exception("jsanalyzer: _js_files_short.txt could not be written")
 
     if _xdedup_total > 0:
         try:
@@ -2378,11 +2411,28 @@ def _analyze(content, source, F, lock, tracking=False):
         F["hidden"].extend(hidden)
         F["dev"].extend(dev)
         F["library"].extend((name, ver, source) for name, ver in libs)
+    if getattr(js, "short", False):
+        with lock:
+            F.setdefault("short", set()).add(source_file(source))
+    if not source.endswith(("(json)", "(source)")):
+        _remember_page(js, blob, source, F, lock)
     if not source.endswith(("(inline)", "(json)", "(source)")):
         _remember_links(js, blob, source, F, lock)
     return js
 
-LINK_FILE, LINK_TOTAL = 1_500_000, 80_000_000       # characters: a file that asks others for values, all of them together
+LINK_FILE, LINK_TOTAL = 8_000_000, 200_000_000      # characters of a file that asks others for values; bytes of all of them, compressed
+
+def _keep_text(F, source, blob):
+    """The text for _link_files, or None if there is no room for it. Call it with the lock."""
+    kept = F.setdefault("texts", {})
+    if source not in kept:
+        kept[source] = None
+        if len(blob) <= LINK_FILE and F["link_size"] < LINK_TOTAL:
+            kept[source] = zlib.compress(blob.encode("utf-8", "surrogatepass"), 1)
+            F["link_size"] += len(kept[source])
+        else:
+            F["link_cut"] = F.get("link_cut", 0) + 1
+    return kept[source]
 
 def _remember_links(js, blob, source, F, lock):
     """What this file gives to the other files of the bundle and what it needs from them, see core/js_link.py."""
@@ -2397,9 +2447,51 @@ def _remember_links(js, blob, source, F, lock):
             F["given"].setdefault(mod if "://" in mod else (host, mod), []).append(names)
         for mod, names in words.items():
             F.setdefault("given_words", {}).setdefault(mod if "://" in mod else (host, mod), []).append(names)
-        if needs and len(blob) <= LINK_FILE and F["link_size"] + len(blob) <= LINK_TOTAL:
-            F["link_size"] += len(blob)
-            F["needs"][source] = needs, blob, getattr(js, "asks_by_name", False)
+        if needs and _keep_text(F, source, blob):
+            F["needs"][source] = needs, _keep_text(F, source, blob), getattr(js, "asks_by_name", False)
+
+def _remember_page(js, blob, source, F, lock):
+    """What this script leaves in window for the other scripts of the page, and what it takes from there, see core/js_link.py."""
+    if js is None:
+        return
+    inline = source.endswith("(inline)")
+    try:
+        gives = js_link.page_values(js, inline or len(blob) < 20_000 and not js.modules and not re.search(r"\b(?:import|export)\b", blob))
+        asks = set() if inline else js_link.asked_of_page(js)
+    except Exception:
+        log_exception("js_link: the values that scripts leave in window could not be read")
+        return
+    with lock:
+        if gives:
+            F.setdefault("page_gives", {})[source] = gives
+        if asks and _keep_text(F, source, blob):
+            F.setdefault("page_asks", {})[source] = asks, _keep_text(F, source, blob)
+
+def _origins(F, source):
+    page = _PAGE_LABEL.sub("", source)
+    return F["pages"].get(_canon_js_url(page)) or {origin_of(page)}
+
+def _from_pages(F):
+    """{file: code} of what the pages that load the file leave in window for it"""
+    by_origin, out = {}, {}
+    for source, names in sorted((F.get("page_gives") or {}).items()):
+        for o in _origins(F, source):
+            for name, have in names.items():
+                for k, code in have.items():
+                    codes = by_origin.setdefault(o, {}).setdefault(name, {}).setdefault(k, [])
+                    if code not in codes:
+                        codes.append(code)
+    for source, (asks, blob) in (F.get("page_asks") or {}).items():
+        names = {}
+        for o in sorted(_origins(F, source)):
+            for name in asks & set(by_origin.get(o, ())):
+                for k, codes in by_origin[o][name].items():
+                    mine = names.setdefault(name, {}).setdefault(k, [])
+                    mine += [c for c in codes if c not in mine]
+        code = js_link.page_code(names) if names else ""
+        if code:
+            out[source] = code
+    return out
 
 _LANG_PART = re.compile(r"^/[a-z]{2}(?:[-_][A-Za-z]{2,4})?(?=/|$)")
 
@@ -2419,12 +2511,41 @@ def _drop_echoes(F):
 
 _PAGE_LABEL = re.compile(r"^\[dyn\] | \((?:inline|json)\)$")
 
+def _read_again(F, lock, source, packed, more):
+    """The addresses of a file with `more` lines from the other files. -> its model, how many are new"""
+    blob = zlib.decompress(packed).decode("utf-8", "surrogatepass")
+    js = _js_model(blob + more)
+    own, tail, asked = {}, {x[1] for x in _built_strings(_js_model(more))}, set()
+    for ep in _reconstruct_dynamic(blob + more, js, asked):
+        if ep not in tail and not _is_no_address(ep, ep in asked):
+            own[ep if ep.startswith("/") or _is_abs_scheme(ep) else "/" + ep] = ep in asked
+    with lock:
+        had = {ep for k in ("endpoint", "param_endpoint") for ep, _i, src in F[k] if source_file(src) == source}
+        new = {ep: a for ep, a in own.items() if ep not in had and ep.startswith(("/", "http", "ws"))}
+        # "/orders" alone is what was left of ROOT + "/orders", unless another call of the file still asks for it
+        cut = {ep for ep in had if ep.startswith("/") and ep not in own and any(n != ep and n.endswith(ep) and n[:-len(ep)][-1:] != "/" for n in new)}
+        for k in ("endpoint", "param_endpoint") if cut else ():
+            F[k] = [x for x in F[k] if x[0] not in cut or source_file(x[2]) != source]
+        for ep, a in new.items():
+            src = f"[dyn] {source}"
+            F["param_endpoint" if _is_route_pattern(ep) else "endpoint"].append((ep, bool(_INTERESTING_EP.search(ep)), src))
+            if a:
+                F.setdefault("joined", set()).add((ep, src))
+        F["bases"].update((b, source) for b in [*_wrapper_bases(js), *js.bases] if classify_base_role("api", b) == "api")
+    return js, len(new)
+
 def _link_files(F, lock):
     """Second look at the files that take their base address, HTTP client or address table from another file. -> files, addresses"""
-    done = added = 0
-    given_words = F.get("given_words") or {}
-    for source, (needs, blob, by_name) in sorted(F["needs"].items()):
+    done, added, before, by_names = set(), 0, {}, {}
+    given_words = F.setdefault("given_words", {})
+    wanted = {mod if "://" in mod else (_host_of(source), mod) for source, (needs, *_x) in F["needs"].items() for mod in needs}
+    # a client in one file, its base address in a second one, the requests in a third: what a file gives can be known only after it
+    # got something itself. Later rounds are for the files that get more than in the round before.
+    pages = _from_pages(F)
+    todo = {**{source: ({}, F["page_asks"][source][1], False) for source in pages}, **F["needs"]}
+    for source, (needs, packed, by_name) in sorted(todo.items()) * 3:
         known, host = {}, _host_of(source)
+        by_name = by_name or by_names.get(source)
         for mod in needs:
             have = F["given"].get(mod if "://" in mod else (host, mod)) or []
             if have and all(x == have[0] for x in have):        # the same number in two bundles: which one is meant?
@@ -2432,30 +2553,24 @@ def _link_files(F, lock):
             have = by_name and given_words.get(mod if "://" in mod else (host, mod)) or []
             if have and all(x == have[0] for x in have):
                 known[mod] = {**known.get(mod, {}), **have[0]}
-        more = js_link.link_code(needs, known)
-        if not more or skip_requested():
+        more = js_link.link_code(needs, known) + pages.get(source, "")
+        if not more or more == before.get(source) or skip_requested():
             continue
-        js = _js_model(blob + more)
-        own, tail, asked = {}, {x[1] for x in _built_strings(_js_model(more))}, set()
-        for ep in _reconstruct_dynamic(blob + more, js, asked):
-            if ep not in tail and not _is_no_address(ep, ep in asked):
-                own[ep if ep.startswith("/") or _is_abs_scheme(ep) else "/" + ep] = ep in asked
-        with lock:
-            had = {ep for k in ("endpoint", "param_endpoint") for ep, _i, src in F[k] if source_file(src) == source}
-            new = {ep: a for ep, a in own.items() if ep not in had and ep.startswith(("/", "http", "ws"))}
-            # "/orders" alone is what was left of ROOT + "/orders", unless another call of the file still asks for it
-            cut = {ep for ep in had if ep.startswith("/") and ep not in own and any(n != ep and n.endswith(ep) and n[:-len(ep)][-1:] != "/" for n in new)}
-            for k in ("endpoint", "param_endpoint") if cut else ():
-                F[k] = [x for x in F[k] if x[0] not in cut or source_file(x[2]) != source]
-            for ep, a in new.items():
-                src = f"[dyn] {source}"
-                F["param_endpoint" if _is_route_pattern(ep) else "endpoint"].append((ep, bool(_INTERESTING_EP.search(ep)), src))
-                if a:
-                    F.setdefault("joined", set()).add((ep, src))
-            F["bases"].update((b, source) for b in [*_wrapper_bases(js), *js.bases] if classify_base_role("api", b) == "api")
-        done, added = done + 1, added + len(new)
-    F["needs"], F["given"], F["given_words"] = {}, {}, {}
-    return done, added
+        before[source] = more
+        js, new = _read_again(F, lock, source, packed, more)
+        by_names[source] = js.asks_by_name
+        own_mods = {source} | {(host, str(k)) for k in js.modules if str(k) not in needs}
+        if own_mods & wanted:
+            for into, now in zip((F["given"], given_words), js_link.given(js, source)):
+                for mod, names in now.items():
+                    key = mod if "://" in mod else (host, mod)
+                    old = into.get(key) or []
+                    if key in own_mods and len(old) < 2 and names != (old[0] if old else None):
+                        into[key] = [names]
+        done.add(source)
+        added += new
+    F["needs"], F["given"], F["given_words"], F["page_gives"], F["page_asks"], F["texts"] = {}, {}, {}, {}, {}, {}
+    return len(done), added
 
 def _jwt_analyze(token):
     try:

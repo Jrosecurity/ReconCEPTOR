@@ -2,7 +2,8 @@
 
 The start file of a site holds the base address or the HTTP client, the lazy chunks only ask for its module. Each file is
 evaluated alone, so the exported texts, clients and address tables are written down as a few lines of code, which are added to
-the files that ask for them. Works for webpack modules (by id) and for ES modules (by file).
+the files that ask for them. Works for webpack modules (by id) and for ES modules (by file), and for what a page leaves in window
+for the scripts it loads: `<script>window.CONFIG = {api: "/svc"}</script>`.
 """
 import json
 import re
@@ -13,6 +14,7 @@ from core.js_parse import num_key
 from core.normalizer import safe_urljoin
 
 STEPS, MAX_CODE, MAX_EXPORTS = 60_000, 6_000, 3_000
+_FORMED = re.compile(r"/|http|[A-Za-z][\w\-.]*/[\w\-./{}?=&]*$")               # what a function that forms addresses gives back
 _TEXT = re.compile(r"[\x20-\x7e]{1,300}$")
 _NO_ADDRESS = re.compile(r"[\s<>\\]|^(?:application|text|multipart|image|audio|video|font|\*)/|^@|://localhost\b|www\.w3\.org")
 
@@ -35,7 +37,7 @@ def _code(flow, x, depth=0, words=False):
         return "{" + ",".join(out) + "}" if out else None
     if x[0] == "fn":                    # id => `/team/${id}/member`
         r = [y for y in flow._call(x, ((UNKNOWN,),) * 3) or () if isinstance(y, str)]
-        v = _code(flow, r[0]) if len(r) == 1 and r[0].startswith(("/", "http")) else None
+        v = _code(flow, r[0]) if len(r) == 1 and _FORMED.match(r[0]) else None
         return f"function(){{return {v}}}" if v else None
     return None
 
@@ -132,6 +134,86 @@ def asked(js, source):
         if i < js.n and K[i] == "s" and names and V[i][:1] in "./h":
             out.setdefault(safe_urljoin(source, V[i]), []).extend(names)
     return out
+
+
+_WINDOW = ("window", "self", "globalThis")
+# what every browser has: not left there by the page
+_BROWSER = frozenset("""window self globalThis document location navigator history screen console localStorage sessionStorage performance crypto
+fetch top parent opener frames event name length Object Array String Number Boolean Symbol BigInt Function Math JSON Date RegExp Map Set WeakMap
+WeakSet WeakRef Promise Proxy Reflect Error TypeError RangeError SyntaxError Intl Atomics ArrayBuffer SharedArrayBuffer DataView Uint8Array
+Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array Uint8ClampedArray BigInt64Array BigUint64Array URL
+URLSearchParams Headers Request Response FormData Blob File FileReader XMLHttpRequest WebSocket EventSource Worker AbortController Event
+CustomEvent Node Element HTMLElement Image Audio CSS Notification IntersectionObserver MutationObserver ResizeObserver customElements process
+module exports require define this undefined null true false jQuery $ React ReactDOM Vue angular setTimeout clearTimeout setInterval
+clearInterval requestAnimationFrame cancelAnimationFrame addEventListener removeEventListener dispatchEvent matchMedia getComputedStyle
+innerWidth innerHeight scrollX scrollY scrollTo pageXOffset pageYOffset devicePixelRatio open close alert confirm prompt atob btoa
+queueMicrotask structuredClone dataLayer gtag ga""".split())
+
+
+def page_values(js, top):
+    """{name: {property or "": code}} of the addresses a script leaves in window for the others: window.CONFIG = {api: "/svc"},
+    window.CONFIG.api = "/svc". top: a script of the page itself, also var CONFIG = {...}."""
+    K, V, out, flow = js.K, js.V, {}, None
+    for j in range(js.n - 3):
+        if K[j] != "i" or V[j - 1] in (".", "?.") and j:
+            continue
+        if V[j] in _WINDOW and V[j + 1] == "." and K[j + 2] == "i":
+            path, i = [V[j + 2]], j + 3
+        elif V[j] in _WINDOW and V[j + 1] == "[" and K[j + 2] == "s" and V[j + 3] == "]":
+            path, i = [V[j + 2]], j + 4
+        elif top and js.sc[j] == 0 and len(V[j]) > 2 and (V[j - 1] in ("var", "let", "const", ",", ";", "}", "") or not j):
+            path, i = [V[j]], j + 1
+        else:
+            continue
+        if V[i] == "." and K[i + 1] == "i":
+            path, i = path + [V[i + 1]], i + 2
+        if V[i] != "=" or K[i] != "o" or path[0] in _BROWSER or len(out) >= 60 or not re.fullmatch(r"[\w$]{3,60}", path[0]):
+            continue
+        flow = flow or Flow(js)
+        flow.most = flow._limit = flow.steps + STEPS // 20
+        try:
+            vals = [v for v in flow._at(i + 1, 0) if v != UNKNOWN]
+            if len(vals) != 1:
+                continue
+            if len(path) == 1 and vals[0][0] == "obj" and isinstance(vals[0], tuple):
+                got = {str(k): (_one(flow, flow._get(vals[0], k) or ()), _one(flow, flow._get(vals[0], k) or (), words=True))
+                       for k in list(flow._entries(vals[0][1])[0])[:200]}
+            else:
+                got = {"".join(path[1:]): (_one(flow, vals), _one(flow, vals, words=True))}
+        except Exception:               # too much work, or a form the evaluator does not know
+            continue
+        if any(code for code, _more in got.values()):
+            out.setdefault(path[0], {}).update({k: more or code for k, (code, more) in got.items() if (more or code) and len(more or code) <= MAX_CODE})
+    return out
+
+
+def asked_of_page(js):
+    """Names that this file does not define but uses: window.CONFIG.api, CONFIG.api"""
+    K, V, out = js.K, js.V, set()
+    for j in range(js.n - 1):
+        if K[j] != "i" or j and V[j - 1] in (".", "?."):
+            continue
+        if V[j] in _WINDOW:
+            name = V[j + 2] if V[j + 1] in (".", "?.") and K[j + 2] == "i" or V[j + 1] == "[" and K[j + 2] == "s" else ""
+            if name and name not in _BROWSER:
+                out.add(name)
+        elif len(V[j]) > 2 and V[j] not in out and V[j] not in _BROWSER and V[j + 1] != ":" and V[j + 1] not in ("=>", "(") \
+                and js._find(V[j], js.sc[j]) is None:
+            out.add(V[j])
+    return out
+
+
+def page_code(names):
+    """names: {name: {property or "": [codes]}}. Two pages that load the file may say different things: then both are possible."""
+    out = []
+    for name, have in names.items():
+        one = {k: codes[0] if len(codes) == 1 else f"x1?{codes[0]}:" + (f"x2?{codes[1]}:{codes[2]}" if len(codes) == 3 else codes[1])
+               for k, codes in have.items() if 0 < len(codes) < 4}
+        if "" in one:
+            out.append(f"window.{name}={one['']};")
+        elif one:
+            out.append(f"window.{name}={{" + ",".join(f"{json.dumps(k)}:({v})" for k, v in one.items()) + "};")
+    return "\n;" + "".join(out) if out else ""
 
 
 def link_code(wants, known):

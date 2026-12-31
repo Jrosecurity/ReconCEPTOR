@@ -1153,6 +1153,15 @@ def _spread(jobs, workers, fn):
         for f in [pool.submit(work) for _ in range(min(workers, len(jobs)))]:
             f.result()
 
+def _each_host(items, most, host):
+    """(the first `most` items of every host, the others): many hosts must not share one limit. 0 = no limit"""
+    kept, over, count = [], [], {}
+    for x in items:
+        h = host(x)
+        count[h] = count.get(h, 0) + 1
+        (kept if not most or most < 0 or count[h] <= most else over).append(x)
+    return kept, over
+
 def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=800, delay=0.0,
                          max_adaptive_delay=2.0, deep_js_verify_done=False, limited_minutes=10.0):
     reset_skip()
@@ -1412,10 +1421,8 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
                            {i for i, x in enumerate(eps) if x[2]})
     _rank = {(*_paths[i], eps[i][3]): n for i, n in _wait.items()}
     eps.sort(key=lambda x: _rank.get((x[0], x[4] or x[1] or "", x[3]), 0))      # the sort above stays within each rank
-    cap = verify_max if (verify_max and verify_max > 0) else 10_000_000
-    _over = eps[cap:]
+    eps, _over = _each_host(eps, verify_max, lambda x: x[4] or x[1] or "")
     unverified.extend((templates.get(x[0], x[0]), x[3]) for x in _over)
-    eps = eps[:cap]
 
     import os as _os
     judge = make_judge(datastore)
@@ -1966,6 +1973,11 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
                 break
 
     candidates.sort(key=lambda c: (-c["score"], not c["historical"], c["url"]))
+    # the first 300 of all, and the first 50 of every host: one host with many addresses must not take the place of the others
+    more, _left = _each_host(candidates, 50, lambda c: _host_of(c["url"]))
+    more = {c["url"] for c in more}
+    asked = [c for i, c in enumerate(candidates) if i < 300 or c["url"] in more]
+    not_asked = [c for i, c in enumerate(candidates) if i >= 300 and c["url"] not in more]
 
     alive_list, dead_list, blocked_list, unprobed_list = [], [], [], []
     alock = threading.Lock()
@@ -1987,16 +1999,16 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
             to.append(c)
 
     if offline:
-        for c in candidates[:300]:
+        for c in asked:
             c["status"] = None
             c["unprobed"] = True
             unprobed_list.append(c)
     else:
         with ThreadPoolExecutor(max_workers=max(2, threads)) as pool:
-            for _f in as_completed([pool.submit(_check, c) for c in candidates[:300]]):
+            for _f in as_completed([pool.submit(_check, c) for c in asked]):
                 if _f.exception():
                     log_exception(f"url check: {_f.exception()!r}")
-        for c in candidates[300:]:
+        for c in not_asked:
             unprobed_list.append({**c, "status": None, "unprobed": True})
 
     alive_list.sort(key=lambda c: (-c["score"], c["url"]))
@@ -2025,9 +2037,9 @@ def _analyze_urls(datastore, threads, raw_dir=None, offline=False):
     return {"total": len(urls), "interesting": alive_list,
             "historical_live": historical_live,
             "dead_count": len(dead_list), "blocked_count": len(blocked_list), "same_answer_count": len(same_list),
-            "over_limit": max(0, len(candidates) - 300),
+            "over_limit": len(not_asked),
             "unprobed_count": len(unprobed_list),
-            "probed": 0 if offline else len(candidates[:300])}
+            "probed": 0 if offline else len(asked)}
 
 VULN_HINT_MAP = {
     "open_redirect": ("🔴", ("Open Redirect olabilir", "Possible Open Redirect")),
