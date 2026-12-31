@@ -361,6 +361,9 @@ def judge(ref, ans, ctl, second=None):
         other = second() if second else None            # a server that shows one page for every name of the domain
         if not other or _page.same(sig, _page.signature(other[1], other[0])):
             return "", 0, []
+        again = second()                                # answers that change by themselves prove nothing
+        if not again or not _page.same(_page.signature(again[1], again[0]), _page.signature(other[1], other[0])):
+            return "", 0, []
     return "likely", 60 if cert == "exact" else 50, [f"NO-REFERENCE({ref.get('why') or 'no-answer'})"] + marks
 
 def examine(ip, refs, ports, timeout=8, stop=None):
@@ -390,14 +393,23 @@ def examine(ip, refs, ports, timeout=8, stop=None):
             if ans and is_edge(ans):
                 return {**out, "verdict": "edge"}
 
+            def follow(name, first, get=get, proto=proto):
+                """The control answers go the same way as `ans`: otherwise a redirect that everybody gets looks special."""
+                if not first or not 300 <= first["status"] < 400:
+                    return first
+                at, todo = ref.get("path") or "/", [first]
+                r = walk(lambda *a: todo.pop() if todo else get(*a), proto, name, at)
+                return {**r, "to": urljoin(f"{proto}://{name}{at}", r.get("headers", {}).get("location", ""))} if r.get("moved") else r
+
             def second(proto=proto, port=port):
                 import secrets
                 name = f"{secrets.token_hex(6)}.{ref['host'].split('.', 1)[1]}"
-                r = _probe_ip(ip, name, proto, path=ref.get("path") or "/", port=port, timeout=timeout)
+                r = follow(name, _probe_ip(ip, name, proto, path=ref.get("path") or "/", port=port, timeout=timeout))
                 return (name, r) if r else None
             ctl = default[port]
             if ctl and (ref.get("path") or "/") != "/":
                 ctl = _probe_ip(ip, STRANGER, proto, path=ref["path"], port=port, sni=False, timeout=timeout)
+            ctl = follow(STRANGER, ctl)
             got = judge(ref, ans, ctl, second)
             if port not in (443, 80) and got[0]:
                 got[2].append(f"PORT-{port}")

@@ -179,3 +179,17 @@ def test_a_refused_question_does_not_cost_the_other_answers(monkeypatch):
     with pytest.raises(f.SourceError) as e:
         sources.shodan(["acme.test"], "k")
     assert [r[0] for r in e.value.rows] == ["9.9.9.9"]
+
+
+def test_a_source_says_why_it_has_nothing(monkeypatch):
+    from modules.passive import sources as S
+    monkeypatch.setattr(S, "_OTX_KEY", None)
+    monkeypatch.setattr(S, "get_json", lambda *a, **k: None)
+    monkeypatch.setattr(S, "last_fetch_status", lambda: 403)
+    r = S.module_alienvault("acme.test")
+    assert r["status"] == "skipped" and "config.yaml" in r["reason"]
+    monkeypatch.setattr(S, "last_fetch_status", lambda: None)
+    assert S.module_alienvault("acme.test")["status"] == "error"
+    monkeypatch.setattr(S, "get_json", lambda *a, **k: [])
+    monkeypatch.setattr(S, "get_text", lambda *a, **k: "[]")
+    assert S.module_anubisdb("acme.test")["status"] == "empty"

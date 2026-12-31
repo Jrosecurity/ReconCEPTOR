@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import time
 
 import pytest
@@ -581,3 +582,80 @@ def test_postman_graphql_body():
     out = []
     _extract_body_secrets({"mode": "graphql", "graphql": {"query": "mutation{x}", "variables": '{"apiKey":"k9Zp3LmQ7vXw2RtY8uBn"}'}}, {}, "c", out)
     assert out and "k9Zp3LmQ7vXw2RtY8uBn" in out[0]
+
+
+# ------------------------------------------------------------------ seen in the scan of a real target (1.4.4)
+def _discover(site, ds, progress, answer, monkeypatch, paths=()):
+    from modules.active import discovery as D
+    monkeypatch.setattr(D, "_GENERIC_PATHS", ["admin", "backup.sql", ".env", ".git/config", "api/v1", "status", "console"])
+    monkeypatch.setattr(D, "_TECH_PATHS", {})
+    base = site(answer)
+    ds.add("url", base + "/", "t")
+    ds.host_bases = {base.split("//")[1]: str(base)}
+    D.check_discovery(ds, "localhost", progress, threads=2)
+    return ({v.split("|")[0].split("=")[1] for v in ds.get_values("meta") if v.startswith("discovery=")},
+            {v.split("|")[0].split("=")[1] for v in ds.get_values("meta") if v.startswith("blocked403=")})
+
+
+REFUSED = (403, {"Content-Type": "text/html"}, "<html><title>Access Denied</title>You do not have permission</html>")
+
+
+def test_a_host_that_refuses_now_and_then_has_no_content(site, ds, progress, monkeypatch):
+    """134 of 139 "found" addresses of one scan: 503 for the first requests, then 403 or 503 for any name."""
+    n = []
+
+    def answer(r):
+        n.append(r.path)
+        return (503, {"Content-Type": "text/html"}, "<html><title>Service Unavailable</title></html>") if len(n) < 9 or len(n) % 3 == 0 else REFUSED
+    found, blocked = _discover(site, ds, progress, answer, monkeypatch)
+    assert not found and blocked
+
+
+def test_words_that_a_firewall_refuses_everywhere(site, ds, progress, monkeypatch):
+    rule = re.compile(r"admin|\.env|\.git|\.sql$")
+    found, blocked = _discover(site, ds, progress, lambda r: REFUSED if rule.search(r.path) else (404, {}, "no"), monkeypatch)
+    assert not found and {"/admin", "/.env", "/.git/config", "/backup.sql"} <= blocked
+
+
+def test_real_refusals_stay_content(site, ds, progress, monkeypatch):
+    real = {"/admin": REFUSED, "/.git/config": REFUSED, "/api/v1": (401, {"Content-Type": "application/json"}, '{"message":"no token"}'),
+            "/status": (200, {"Content-Type": "application/json"}, '{"up":true}'), "/console": (302, {"Location": "/console/login"}, "")}
+    found, blocked = _discover(site, ds, progress, lambda r: real.get(r.path, (404, {}, "no")), monkeypatch)
+    assert {"admin", ".git/config", "api/v1", "status"} <= found and not blocked
+
+
+def test_directories_worth_a_look():
+    from modules.active.discovery import _dirs, _DIR
+    assert not any(map(_DIR.fullmatch, ("", "*!sc*", ".well-known", "a/{}", "x y"))) and all(map(_DIR.fullmatch, ("api/v1", "Image", "svc-a/b.c", "~me")))
+    got = _dirs({("h", "small"): 1, ("h", "api/v1"): 50, ("other", "big"): 900}, "h", 6)
+    assert got[:3] == ["api/v1", "small", "big"] and got[3] == "api/v1/users"
+
+
+def test_bypass_takes_turns(ds):
+    from modules.active.bypass import _collect_targets, _MAX_TARGETS
+    ds.host_bases = {}
+    for i in range(60):
+        ds.add("meta", f"blocked403=/.env|https://h{i}.acme.com/.env", "exposure")
+    for i in range(30):
+        ds.add("meta", f"js_live=api.acme.com|403|/v1/item{i}|https://acme.com/a.js", "js_verify")
+    ds.add("meta", "discovery=.git/config|https://dev.acme.com/.git/config|403", "discovery")
+    urls = [t[0] for t in _collect_targets(ds, "acme.com", 2)]
+    assert len(urls) == _MAX_TARGETS == len(set(urls)) and "https://dev.acme.com/.git/config" in urls
+    assert sum("/v1/item" in u for u in urls) > 10 and sum(u.endswith("/.env") for u in urls) > 10
+
+
+def test_origin_redirect_that_everybody_gets(monkeypatch):
+    """A short-link service sends every unknown name to its own page: no origin (it was "likely" in a real scan)."""
+    from modules.active.origin import verify
+    check = "<html><head><title>Just a moment...</title></head><body></body></html>"
+
+    def run(answer):
+        def probe(ip, host, proto, path="/", **k):
+            st, to, body = answer(host)
+            return {"status": st, "body": body, "headers": {"location": to} if to else {}, "raw_headers": [], "server": "", "cert": None}
+        monkeypatch.setattr(verify, "_probe_ip", probe)
+        return verify.examine("203.0.113.5", [{"host": "www.acme.com", "sig": None, "why": "challenge", "path": "/"}], [443])["verdict"]
+    assert run(lambda h: (302, f"https://links.example/landing?bsd={h}", "")) == "unlikely"
+    assert run(lambda h: (302, "https://id.acme-login.com/start", "") if h == "www.acme.com" else (404, "", NGINX)) == "likely"
+    n = []
+    assert run(lambda h: n.append(h) or (200, "", _page(f"Shop {'abcdefgh'[len(n) % 8]}", " ".join(f"w{'abcdefgh'[len(n) % 8]}{c}" for c in "qwertyuiop")))) == "unlikely"

@@ -174,6 +174,9 @@ def module_alienvault(domain: str) -> dict:
     _ret = 1 if _OTX_KEY else 2
     data = get_json(url, timeout=_to, retries=_ret, headers=_hdr)
     if not isinstance(data, dict):
+        if not _OTX_KEY and last_fetch_status() in (401, 403):
+            return {"status": "skipped", "reason": t("OTX artık anahtar istiyor (ücretsiz) → config.yaml: otx",
+                                                     "OTX asks for a key now (free) → config.yaml: otx"), "values": []}
         return {"status": "error", "error": _err_msg(), "values": []}
     subs, ips = set(), set()
     for rec in (data.get("passive_dns") or []):
@@ -234,17 +237,22 @@ def module_anubisdb(domain: str) -> dict:
 
     urls = [f"https://anubisdb.com/anubis/subdomains/{urllib.parse.quote(domain)}",
             f"https://jldc.me/anubis/subdomains/{urllib.parse.quote(domain)}"]
+    empty = False
     for url in urls:
         data = get_json(url, timeout=12, retries=2)
         if isinstance(data, list):
             subs = {v for v in (_valid_sub(s, domain) for s in data if isinstance(s, str)) if v}
             if subs:
                 return {"status": "ok", "values": list(subs)}
+            empty = True            # it answered and knows nothing about this domain
+            continue
         raw = get_text(url, timeout=12, retries=2, expect_json=False)
         if raw:
             hosts = list(_hosts_from_text(raw, domain))
             if hosts:
                 return {"status": "ok", "values": hosts}
+    if empty:
+        return {"status": "empty", "values": []}
     return {"status": "error", "error": _err_msg(), "values": []}
 
 def module_commoncrawl(domain: str) -> dict:

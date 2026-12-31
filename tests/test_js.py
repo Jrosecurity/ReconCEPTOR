@@ -607,3 +607,72 @@ def test_localhost_stands_for_the_page():
     found = analyse({"a.js": code})[0]
     assert "/socket.io/" in found and not any("localhost/" in x for x in found)
     assert J._is_no_address("//https://{}") and J._is_no_address("//https://{}//{}") and not J._is_no_address("//api.x.com/v1")
+
+
+# ------------------------------------------------------------------ seen in the scan of a real target (1.4.4)
+def test_names_that_are_no_files():
+    """569 of 739 "missing" files of one scan were languages of moment.js and colours of an editor."""
+    from core.js_refs import _named
+    code = """var m={"./af":2786,"./af.js":2786,"./ar-dz.js":[41,9],"./b.js":"8f1a","monaco-editor/esm/vs/a/model.js":81234,"./z.js":"./src/z.js"};
+      w.push({'gtm.start':1,event:'gtm.js'});c=["entity.name.function.js","constant.numeric.hex.js","meta.brace.round.js","punctuation.definition.block.js"];
+      x={"./page.js":()=>import("./page-12.js")}"""
+    assert _named(code) == {"./src/z.js", "./page-12.js"}
+
+
+def test_files_that_look_like_names():
+    from core.js_refs import _named
+    code = """load("./keep.js");y=a?"./one.js":"./two.js";s="comment.service.js";t2="storage.service.js";n="/js/gtm.js";z=["./list.js","app.js"];
+      q={src:"main.js",f:"./rel.js"};k={"app.js":"app.123.js"};u=["meta.data.js","support.chat.js"];v={file:'gtm.js'}"""
+    assert _named(code) == {"./keep.js", "./one.js", "./two.js", "comment.service.js", "storage.service.js", "/js/gtm.js", "./list.js", "app.js",
+                            "main.js", "./rel.js", "app.123.js", "meta.data.js", "support.chat.js", "gtm.js"}
+
+
+def test_page_of_somebody_else(site, ds, progress):
+    """"Log in with Facebook" leads to a page whose addresses and tokens are not those of the target."""
+    from modules.active import jsanalyzer as J
+    other = site(lambda r: (200, {"Content-Type": "text/html"}, "<html><script>var token='x';fetch('/checkpoint/start/');fetch('/zero/balance/list')</script></html>"))
+    away = str(other).replace("localhost", "127.0.0.1")
+
+    def answer(r):
+        if r.path == "/login/social":
+            return 302, {"Location": away + "/dialog"}, ""
+        if r.path == "/moved":
+            return 302, {"Location": "/here"}, ""
+        if r.path == "/here":
+            return 200, {"Content-Type": "text/html"}, "<html><script>fetch('/svc/own/after')</script></html>"
+        return (200, {"Content-Type": "text/html"}, "<html><script>fetch('/svc/own/list')</script></html>") if r.path == "/" else (404, {}, "no")
+    base = site(answer)
+    ds.set_scope(["*.localhost"], "localhost")
+    for u in ("/", "/login/social", "/moved"):
+        ds.add("url", base + u, "t")
+    J.run_js_analysis("localhost", ds, progress, map_guess=False)
+    got = {v.split("|")[-1] for v in ds.get_values("meta") if v.startswith("js_endpoint=")}
+    assert {"/svc/own/list", "/svc/own/after"} <= got and not {"/checkpoint/start/", "/zero/balance/list"} & got
+    assert any("127.0.0.1" in str(x) for x in progress.said)
+
+
+def _token(**claims):
+    import base64
+    import json
+    part = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return part({"alg": "HS256", "typ": "JWT"}) + "." + part(claims) + "." + "c2lnbmF0dXJl"
+
+
+def test_tokens_that_every_page_makes_anew(ds, tmp_path):
+    from modules.active import jsanalyzer as J
+    import collections
+    F = collections.defaultdict(list, unreadable={}, ext_infra=set(), files=set(), moved=set(), hashes={}, pages={}, open_paths={}, base_names={}, base_hints={})
+    F["secret"] = [("JWT", f"https://h.test/p{i} (inline)", _token(iss="desk", nonce=f"n{i}", iat=1000 + i)) for i in range(9)]
+    F["secret"] += [("JWT", "https://h.test/app.js", _token(iss="desk", nonce="n", iat=1, role="admin")),
+                    ("JWT", "https://h.test/a.js", _token(sub="1")), ("JWT", "https://h.test/b.js", _token(sub="2")),
+                    ("JWT", "https://other.test/p (inline)", _token(iss="desk", nonce="z", iat=5))]
+    J._store(F, ds, "h.test", str(tmp_path))
+    got = [v for v in ds.get_values("meta") if v.startswith("js_secret=")]
+    assert len(got) == 5 and sum("_js_tokens_same_kind.txt" in v for v in got) == 1
+    assert len((tmp_path / "_js_tokens_same_kind.txt").read_text().splitlines()) == 8
+
+
+def test_comments_and_addresses_that_repeat_themselves():
+    from modules.active.analyzer import _is_junk_endpoint as junk
+    assert all(map(junk, ("/*!sc*/", "/*%7C*/", "/access/login?return_to=/access/login?return_to=1&notice=2", "/a?x=1&to=/a?x=2")))
+    assert not any(map(junk, ("/*", "/files/*", "/*/edit", "/access/login?return_to=", "/login?next=/admin?x=1", "/a?to=/ab?x=1")))

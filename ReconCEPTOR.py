@@ -793,6 +793,9 @@ def run_passive_module(name, fn, domain, ds, progress, delay):
         progress.finish(f"passive:{name}", "skipped" if soft else "error",
                         (t("atlandı", "skipped") + f" ({errd})") if soft else errd)
         return
+    if status == "skipped":
+        progress.finish(f"passive:{name}", "skipped", result.get("reason", ""))
+        return
     if status == "empty" or not values:
         progress.finish(f"passive:{name}", "empty", t("sonuç yok", "no results"))
         return

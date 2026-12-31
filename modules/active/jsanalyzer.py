@@ -1271,6 +1271,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
     progress.info(t(f"{len(html_pages)} sayfa, {len(js_urls)} bilinen JS taranacak", f"{len(html_pages)} pages, {len(js_urls)} known JS to scan"))
 
     _script_hosts = set()      # in-scope hosts from which a scanned page loads its own scripts
+    _elsewhere = {}            # host out of scope -> pages of the target that lead there
     _outside = {}              # host out of scope -> scripts that scanned pages load from there (named, never fetched)
     _follow = set()            # frames and redirect targets
 
@@ -1312,6 +1313,11 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                 html = get_text("http" + page[5:], timeout=5, retries=1, expect_json=False, error_page=True, auth=False)
                 page = "http" + page[5:] if html else page
             _landed, _status, _links = last_fetch_url() or page, last_fetch_status(), last_fetch_link()
+        _there = _host_of(_landed)
+        if html and _there and _there != _host_of(page) and not datastore._host_in_scope(_there):
+            with lock:          # "log in with Facebook": the page of somebody else, its addresses are not on this host
+                _elsewhere.setdefault(_there, set()).add(page)
+            return
         _pp = safe_urlparse(page)
         if not _pp.path:        # the name of the page is the source of its inline scripts: "https://h/ (inline)"
             page = page.replace(_pp.netloc, _pp.netloc + "/", 1)
@@ -1424,6 +1430,12 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if _todo_pages and _hop < 2:
             progress.info(t(f"{len(_todo_pages)} sayfa daha taranıyor (iframe / yönlendirme hedefi)",
                             f"Scanning {len(_todo_pages)} more pages (frames / redirect targets)"))
+    if _elsewhere:
+        _top = sorted(_elsewhere, key=lambda h: (-len(_elsewhere[h]), h))
+        _names = ", ".join(_top[:5]) + (" …" if len(_top) > 5 else "")
+        _n = len(set().union(*_elsewhere.values()))
+        progress.info(t(f"{_n} sayfa kapsam dışı bir siteye yönleniyor, oradaki sayfa analiz edilmedi: {_names} → hedefe aitse --scope ile ekle",
+                        f"{_n} pages lead to a site out of scope, the page there was not analyzed: {_names} → if it belongs to the target, add it with --scope"))
     if _outside:
         _n_out = sum(map(len, _outside.values()))
         _top = sorted(_outside, key=lambda h: (-len(_outside[h]), h))
@@ -1836,7 +1848,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         except Exception:
             pass
 
-    _store(F, datastore, domain)
+    _store(F, datastore, domain, raw_dir)
     if F["unreadable"]:
         progress.warn(t(f"{len(F['unreadable'])} JS dosyası çözülemedi (tanınmayan karartma): içindeki adresler EKSİK olabilir → "
                         "raporda listeli; elle bak veya --headless ile sayfanın gönderdiği istekleri yakala",
@@ -2572,6 +2584,15 @@ def _link_files(F, lock):
     F["needs"], F["given"], F["given_words"], F["page_gives"], F["page_asks"], F["texts"] = {}, {}, {}, {}, {}, {}
     return len(done), added
 
+def _jwt_kind(source, token):
+    """What tokens of the same purpose have in common: the host, the header, the names of the claims and who issued it for whom."""
+    try:
+        head, claims = (json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))) for p in token.split(".")[:2])
+        return (_host_of(source), str(head.get("alg")), str(head.get("kid")), tuple(sorted(claims)),
+                *(str(claims.get(k)) for k in ("iss", "aud", "role", "scope", "admin")))
+    except Exception:
+        return (token,)
+
 def _jwt_analyze(token):
     try:
         import base64, json, time as _time
@@ -2669,9 +2690,12 @@ def _label(x):
         return t(x, _LABEL_EN[x])
     return t(x, x.replace("(değişken)", "(variable)").replace("Kod exec:", "Code exec:"))
 
-def _store(F, ds, domain=None):
+def _store(F, ds, domain=None, raw_dir=None):
 
-    seen_s = set()
+    seen_s, kinds, more_tokens = set(), {}, []
+    for label, source, val in F["secret"]:
+        if label == "JWT":
+            kinds.setdefault(_jwt_kind(source, val), {}).setdefault(val, source)
     for label, source, val in F["secret"]:
         key = f"{label}|{val}"
         if key in seen_s:
@@ -2680,6 +2704,13 @@ def _store(F, ds, domain=None):
 
         if label == "JWT":
             risk, note = _jwt_analyze(val)
+            same = kinds[_jwt_kind(source, val)]
+            if len(same) > 2:           # made anew for every visit: one finding, the others in a file
+                if val != next(iter(same)):
+                    more_tokens.append(f"{source}  {val}")
+                    continue
+                note += " · " + t(f"bu hostta aynı türden {len(same) - 1} token daha (sayfa her açılışta yenisini üretiyor) → raw/_js_tokens_same_kind.txt",
+                                  f"{len(same) - 1} more tokens of the same kind on this host (the page makes a new one at every visit) → raw/_js_tokens_same_kind.txt")
 
             enriched_label = f"JWT[{risk}] {note}"
             ds.add("meta", f"js_secret={_m(enriched_label)}|{_m(source)}|{_m(val)}", "jsanalyzer")
@@ -2689,6 +2720,13 @@ def _store(F, ds, domain=None):
             ds.add("meta", f"js_secret={_m(enriched_label)}|{_m(source)}|{_m(val)}", "jsanalyzer")
         else:
             ds.add("meta", f"js_secret={_m(_label(label))}|{_m(source)}|{_m(val)}", "jsanalyzer")
+
+    if more_tokens and raw_dir:
+        try:
+            with open(_os.path.join(raw_dir, "_js_tokens_same_kind.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(more_tokens) + "\n")
+        except OSError:
+            log_exception("jsanalyzer: _js_tokens_same_kind.txt could not be written")
 
     for source, why in F["unreadable"].items():
         ds.add("meta", f"js_unreadable={why}|{_m(source)}", "jsanalyzer")

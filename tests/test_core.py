@@ -199,3 +199,9 @@ def test_a_working_key_is_in_every_report(tmp_path):
     reporter.save_markdown(a, tmp_path / "r.md")
     text = (tmp_path / "r.md").read_text()
     assert "ghp_…abcd" in text and "_urls_blocked.txt" in text
+
+
+def test_check_of_cloudflare_is_no_part_of_the_address():
+    from core.normalizer import normalize
+    assert normalize("url", "https://h.test/hc/a?__cf_chl_tk=x.1&__cf_chl_rt_tk=y") == "https://h.test/hc/a"
+    assert normalize("url", "https://h.test/hc/a?b=2&__cf_chl_f_tk=x&a=1") == "https://h.test/hc/a?a=1&b=2"

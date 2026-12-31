@@ -671,6 +671,8 @@ _API_ERROR = re.compile(
     r'geçersiz|invalid|denied|erişim reddedildi|no\s+route|does not exist)',
     re.I)
 
+_APP_BASE = re.compile(r"(/.+?)/_(?:next/static|nuxt)/")       # folder of a Next.js or Nuxt application in the address of its files
+
 _STATIC_ASSET = re.compile(
     r"\.(?:webm|wav|mp3|mp4|m4a|aac|ogg|oga|flac|mov|avi|mkv|opus|mp2|3gp|wmv|flv|"
     r"png|jpe?g|gif|svg|webp|ico|bmp|avif|tiff?|"
@@ -687,11 +689,16 @@ _JUNK_HASH_BLOB = re.compile(r"^/[A-Za-z0-9+=_-]{64,}$")
 
 _JUNK_INFRA_MARKUP = re.compile(r"(?:^|/)_incapsula_resource|(?:^|/)node_modules(?:/|$)|%3[ce]|</[a-z]", re.I)
 
+_JUNK_COMMENT = re.compile(r"^/\*(?:!|.*\*/$)")                          # "/*!sc*/": a comment in a style sheet
+_JUNK_ITSELF = re.compile(r"^(/[^?#]+)\?(?:[^#]*[=&])?\1\?")            # /login?to=/login?to=1: the code read twice over
+
 _JUNK_REDACT = re.compile(r"\[(?:Filtered|FILTERED|Redacted|REDACTED)\]")
 
 def _is_junk_endpoint(ep):
     if not ep or not isinstance(ep, str):
         return False
+    if _JUNK_COMMENT.search(ep) or _JUNK_ITSELF.search(ep):
+        return True
     e = ep.split("?", 1)[0].split("#", 1)[0]
     if _JUNK_SEQ_ALPHA.search(e):
         return True
@@ -1483,7 +1490,11 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
 
     def _own_bases(src_url, src_host):
         """(origin, prefix, given in the same file)"""
-        _own = _bases_src.get(source_file(src_url), [])
+        _own = list(_bases_src.get(source_file(src_url), []))
+        # /shop/_next/static/x.js: the application itself lives below /shop
+        _app = _APP_BASE.match(safe_urlparse(source_file(src_url)).path or "")
+        if _app and _host_of(source_file(src_url)) == src_host and ("", _app[1]) not in _own:
+            _own.insert(0, ("", _app[1]))
         _near = dict.fromkeys(b for h in (src_host, _host_of(source_file(src_url))) for b in _bases_host.get(h, []) if b not in _own)
         return [(o, p, True) for o, p in _own][:20] + [(*b, False) for b in _near][:20]
 
@@ -1868,6 +1879,31 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _hidden_bases()
         except Exception:
             log_exception("js_verify: search for hidden base URLs")
+    # What the step before (deep_js_reconstruct) has proven with the same comparison belongs in the same list, and the short
+    # form of such an address is no open question any more.
+    _have, _proven = {(h, p.split("?")[0].rstrip("/")) for p, h, *_x in live}, set()
+    _by_src = {}
+    for a in eps:
+        _by_src.setdefault(source_file(a[3]), []).append(a)
+    for _m in datastore.get_values("meta"):
+        _r = _m[len("js_reconstructed="):].split("|") if _m.startswith("js_reconstructed=") else []
+        _st = re.match(r"✅(?:OPTIONS-)?(\d{3})", _r[4]) if len(_r) == 5 else None
+        if not _st or not origin_of(_r[1]):
+            continue
+        _u, _src = safe_urlparse(_r[1].replace("%7C", "|")), _r[2].replace("%7C", "|")
+        _h, _p = origin_of(_r[1]).split("://", 1)[1], (_u.path or "/") + (f"?{_u.query}" if _u.query else "")
+        if earlier and (_h, _u.path.rstrip("/")) not in _have \
+                and judge.refutes(origin_of(_r[1]), _p, careful=options_only(_p) or hands_off(_p)):     # --resume: proven in the earlier run
+            continue
+        for a in _by_src.get(source_file(_src), ()):
+            if a[0].startswith("/") and len(a[0]) > 1 and (_p == a[0] or _p.endswith(a[0])) and (a[4] or a[1] or "") in ("", _h):
+                _done.add((a[0], a[3] or ""))
+                _proven.add((templates.get(a[0], a[0]), a[3] or ""))
+        if (_h, _u.path.rstrip("/")) not in _have:
+            _have.add((_h, _u.path.rstrip("/")))
+            live.append((_p, _h, int(_st[1]), False, _src))
+    unverified[:] = [x for x in unverified if (re.sub(r"^\[[^\]]*\] ", "", x[0]), x[1]) not in _proven]
+
     for _a in undecided:
         if (_a[0], _a[3] or "") not in _done:
             _verify(*_a, last=True, second=True)

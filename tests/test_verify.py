@@ -316,3 +316,39 @@ def test_hosts_do_not_share_the_limit():
     kept, over = analyzer._each_host(items, 800, lambda x: x[0])
     assert len(over) == 100 and {h for h, _i in over} == {"big.test"} and len(kept) == 1400
     assert analyzer._each_host(items, 0, lambda x: x[0]) == (items, [])
+
+
+def test_an_application_in_a_folder(world, ds):
+    """/mfa of /auth/v3/_next/static/x.js is /auth/v3/mfa. The folder was given up after 40 pages of the help center."""
+    app = "https://www.x.test/auth/v3/_next/static/chunks/x.js"
+    routes = {f"/auth/v3/{r}" for r in ("mfa", "mfa/setup", "oauth/consent", "password/set", "tsv")}
+
+    def answer(host, path, method, now):
+        return (200, f"<!doctype html><title>{path}</title><main>form of {path}</main>") if host == "www.x.test" and path in routes else (404, "no")
+    ds.add("meta", "js_apibase=/auth/v3|https://www.x.test/other.js", "t")
+    got = world(answer, [(f"/a{n}/b{n}/c{n}", FILE) for n in range(120)] + [(r[len("/auth/v3"):], app) for r in routes])
+    assert got["found"] == {f"www.x.test{r} 200" for r in routes}
+
+
+def test_what_another_step_has_proven(world, ds):
+    """Addresses that deep_js_reconstruct confirmed were in the report only; their short form was listed as unverified."""
+    def answer(host, path, method, now):
+        if path in ("/thing", "/other"):
+            return 404, f"the page {path} is not in this part of the site, look at the shop or at the help center"
+        return (200, '{"ok":1}') if path == "/svc/list" else (404, "no")
+    for conf, url, basis in (("high", "https://www.x.test/deep/er/thing", "✅200·same-host-baseURL"), ("high", "https://www.x.test/svc/save", "✅OPTIONS-405·same-host-baseURL"),
+                             ("low", "https://www.x.test/deep/other", "unverified(WAF)·same-host-baseURL"), ("high", "https://www.x.test/svc/list", "✅200·x")):
+        ds.add("meta", f"js_reconstructed={conf}|{url}|{FILE}|p|{basis}", "t")
+    got = world(answer, [("/thing", FILE), ("/other", FILE), ("/svc/list", FILE)])
+    assert got["found"] == {"www.x.test/deep/er/thing 200", "www.x.test/svc/save 405", "www.x.test/svc/list 200"}
+    left = got["file"]("_js_endpoints_unverified.txt") + got["file"]("_js_endpoints_dead.txt")
+    assert any("/other" in x for x in left) and not any("/thing" in x for x in left)
+
+
+def test_what_was_proven_in_an_earlier_run_is_asked_again(world, ds):
+    """--resume: the notes of deep_js_reconstruct are still there, the address may be gone."""
+    for name in ("gone", "here"):
+        ds.add("meta", f"js_reconstructed=high|https://www.x.test/svc/{name}|{FILE}|p|✅200·same-host-baseURL", "t")
+        ds.add("meta", f"js_live=www.x.test|200|/svc/{name}|{FILE}", "js_verify")
+    got = world(lambda host, path, method, now: (200, '{"ok":1}') if path == "/svc/here" else (404, "no"), [("/x", FILE)])
+    assert got["found"] == {"www.x.test/svc/here 200"}

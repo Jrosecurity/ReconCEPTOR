@@ -5,6 +5,32 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.4] - 2026-12-31
+
+Found by checking the results of a scan of a real target (243 subdomains, 89 live hosts).
+
+### Fixed
+- A page of the target that leads to a site out of scope ("log in with Facebook") was analyzed as a page of the target: its
+  addresses and tokens were reported for the target and tried there. Such pages are named in the output and left out.
+- Origin discovery: a redirect that a server gives to every name was taken for one made for the target ("likely" origins at a
+  short-link service). The control requests follow redirects now, and a server whose answers change by themselves proves nothing.
+- Content discovery: a firewall that refuses now and then, or every address with a certain word (`admin`, `.env`), filled the
+  results with 403. Each refusal is compared with made-up names after the scan of the host; the sensitive ones still go to `--bypass`.
+- Addresses that `--deep-js` had put together and confirmed were missing in `js_live_endpoints.txt`, and their short form was
+  listed as unverified (`/mfa` for `/auth/v3/mfa`).
+- The folder of a Next.js or Nuxt application (`/shop/_next/static/x.js`) is tried for all addresses in its files.
+- Names that are no files were requested as JavaScript and listed as missing or blocked: languages of moment.js (`./de-at.js`),
+  module names of webpack, colours of an editor (`constant.numeric.hex.js`), the event `gtm.js`.
+- `?__cf_chl_tk=...` of Cloudflare's check made several pages out of one.
+- A token that a page makes anew at every visit is one finding, not one per page (the others: `raw/_js_tokens_same_kind.txt`).
+- `/*!sc*/` and `/login?to=/login?to=1` are no endpoints.
+- AlienVault OTX asks for a key now and AnubisDB may know nothing about a domain: both were shown as "unreachable".
+
+### Changed
+- `--bypass` tries 40 addresses instead of 25, and endpoints of the JS, content discovery and sensitive files take turns, as do the
+  hosts. Before, `.env` of the first eight hosts used up the list.
+- `--discover` looks below the directories that a host really uses instead of the first ones of the alphabet.
+
 ## [1.4.3] - 2026-12-31
 
 Tested with random sites: applications written by a generator, built with real bundlers and run once to know every request.

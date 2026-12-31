@@ -209,7 +209,7 @@ def _normalize_url(value: str) -> str:
     if path != "/":
         path = path.rstrip("/")
 
-    q = parse_qsl(parts.query, keep_blank_values=True)
+    q = [x for x in parse_qsl(parts.query, keep_blank_values=True) if not x[0].startswith("__cf_chl_")]     # Cloudflare's check: new each time
     query = urlencode(sorted(q), doseq=True)
     out = urlunsplit((scheme, netloc, path, query, ""))
     if not out:

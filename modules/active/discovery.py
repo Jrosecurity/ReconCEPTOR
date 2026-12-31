@@ -212,56 +212,43 @@ def _robots_sitemap_paths(host, timeout=6, cap=40, scheme="https"):
         pass
     return [p for p in paths if not destructive(p)][:cap]
 
-def _crawl_prefix_paths(datastore, cap=40):
-    dirs = set()
-    for u in datastore.get_values("url"):
-        try:
-            pr = safe_urlparse(u)
-            path = pr.path or "/"
-        except Exception:
-            continue
-        path = path.split("?")[0].split("#")[0]
+_DIR = re.compile(r"[\w\-~@+%][\w\-.~@+%]*(?:/[\w\-~@+%][\w\-.~@+%]*)*")       # ".well-known", "*!sc*" and code are no places to look in
 
-        d = path.rsplit("/", 1)[0]
-        if not d or d == "/" or len(d) <= 1:
-            continue
-        d = d.strip("/")
-        if d.count("/") > 4:
-            continue
-        if _is_degenerate_path(d):
-            continue
-        dirs.add(d)
-    out = []
-    for d in sorted(dirs):
-        for suf in _JS_PREFIX_SUFFIXES:
-            p = f"{d}/{suf}" if suf else d
-            out.append(p)
-            if len(out) >= cap:
-                return out
+def _dirs(counted, host, cap, most=5):
+    """Paths below the directories that this host uses most, then those of the other hosts: {(host, directory): weight}."""
+    weight, own = {}, set()
+    for (h, d), n in counted.items():
+        weight[d] = weight.get(d, 0) + n
+        if h == host:
+            own.add(d)
+    dirs = sorted(weight, key=lambda d: (d not in own, -weight[d], d))[:most]
+    return [f"{d}/{suf}" if suf else d for suf in _JS_PREFIX_SUFFIXES for d in dirs][:cap]
+
+def _crawl_dirs(datastore):
+    out = {}
+    for u in datastore.get_values("url"):
+        d = (safe_urlparse(u).path or "").split("?")[0].split("#")[0].rpartition("/")[0].strip("/")
+        if d.count("/") <= 4 and _DIR.fullmatch(d):
+            key = (safe_host(u), d)
+            out[key] = out.get(key, 0) + 1
     return out
 
-def _js_prefix_paths(datastore, cap=30):
-    dirs = set()
+def _js_dirs(datastore):
+    out = {}
     for v in datastore.get_values("meta"):
-        if not (v.startswith("js_endpoint=") or v.startswith("js_live=")):
+        live = v.startswith("js_live=")
+        if not live and not v.startswith("js_endpoint="):
             continue
-        try:
-            ep = v.split("|")[-1] if v.startswith("js_endpoint=") else v.split("|")[2]
-        except Exception:
+        parts = v.split("=", 1)[1].split("|")
+        if len(parts) < 3:
             continue
-        ep = ep.split("?")[0].split("#")[0]
+        ep = (parts[2] if live else parts[-1]).split("?")[0].split("#")[0]
         if "{}" in ep or "/999999999" in ep or not ep.startswith("/"):
             continue
-        d = ep.rsplit("/", 1)[0]
-        if d and len(d) > 1 and d.count("/") <= 4:
-            dirs.add(d.strip("/"))
-    out = []
-    for d in sorted(dirs):
-        for suf in _JS_PREFIX_SUFFIXES:
-            p = f"{d}/{suf}" if suf else d
-            out.append(p)
-            if len(out) >= cap:
-                return out
+        d = ep.rpartition("/")[0].strip("/")
+        if d.count("/") <= 3 and _DIR.fullmatch(d):
+            key = (parts[0] if live else safe_host(parts[1].replace("[dyn] ", "")), d)
+            out[key] = out.get(key, 0) + (50 if live else 1)            # an answer weighs more than a mention
     return out
 
 def _is_degenerate_path(pp):
@@ -282,8 +269,8 @@ def _candidates(datastore, host, global_techs=None, js_prefixes=None, scheme="ht
         base += _TECH_PATHS.get(tch, [])
     base += list(_GENERIC_PATHS)
 
-    prefixes = list(js_prefixes if js_prefixes is not None else _js_prefix_paths(datastore))
-    prefixes += _crawl_prefix_paths(datastore)
+    js_dirs, crawl_dirs = js_prefixes if js_prefixes is not None else (_js_dirs(datastore), _crawl_dirs(datastore))
+    prefixes = _dirs(js_dirs, host, 30) + _dirs(crawl_dirs, host, 40)
     out = _robots_sitemap_paths(host, scheme=scheme)        # named by the host itself: on top of the limits below
     seen, named = set(out), len(out)
 
@@ -440,14 +427,50 @@ def _confirmed(sig, base, catchall, dot_base=None, path="", base2=None, rl_base=
                 return False
     return True
 
+def _same_refusal(a, b):
+    if not a or not b or a.get("status") != b.get("status") or (a.get("title") or "") != (b.get("title") or ""):
+        return False
+    x, y = a.get("length") or 0, b.get("length") or 0
+    return abs(x - y) <= max(400, int(max(x, y) * 0.40))        # the page may repeat the address
+
+def _without_rules(hits, ask):
+    """(hits, hits that only show a rule): a firewall that refuses every name, every name in a directory or every address
+    with a certain word says nothing about the address. `ask(path)` returns the answer to a made-up address."""
+    refused = [h for h in hits if not 200 <= (h[2].get("status") or 0) < 300]
+    if not refused:
+        return hits, []
+    name = lambda: "zz9" + os.urandom(5).hex()
+    asked = {}
+
+    def answer(key, path):
+        if key not in asked:
+            asked[key] = ask(path)
+        return asked[key]
+    # What any name gets now. It may have changed since the start of the scan, or change from one request to the next.
+    anywhere = [answer(("", i), name()) for i in range(3)]
+    keep, rules = [], []
+    for h in hits:
+        p, _url, sig = h
+        where, _, last = p.strip("/").rpartition("/")
+        dot, ext = "." if last.startswith(".") else "", os.path.splitext(last.lstrip("."))[1]
+        if h not in refused:
+            keep.append(h)
+        elif any(_same_refusal(sig, x) for x in anywhere) \
+                or _same_refusal(sig, answer(("next", where, dot, ext), f"{where}/{dot}{name()}{ext}".lstrip("/"))) \
+                or _same_refusal(sig, answer(("word", where if _is_dot_path(where) else "", last), f"{name()}/{p.strip('/') if _is_dot_path(where) else last}")):
+            rules.append(h)
+        else:
+            keep.append(h)
+    return keep, rules
+
 def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
     reset_skip()
     try:
         hosts = _live_hosts(datastore)
         global_techs = _global_tech_signals(datastore)
-        js_prefixes = _js_prefix_paths(datastore)
+        js_prefixes = _js_dirs(datastore), _crawl_dirs(datastore)
     except Exception:
-        hosts, global_techs, js_prefixes = [], set(), []
+        hosts, global_techs, js_prefixes = [], set(), ({}, {})
     if not hosts:
         try:
             progress.finish("discover", "ok", t("taranacak canli host yok", "no live hosts to scan"))
@@ -456,13 +479,13 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
         return {"found": 0}
 
     found = 0
-    skipped = 0
+    skipped = ruled = 0
     slow = [h for h in hosts if any(host_state(datastore, f"{s}://{h}").slow for s in ("https", "http"))]
     hosts = [h for h in hosts if h not in slow]         # 250 requests of several seconds each
     lock = threading.Lock()
 
     def _scan_host(host):
-        nonlocal found, skipped
+        nonlocal found, skipped, ruled
         if skip_requested():
             return
         base, catchall, dot_base, scheme, base2, rl_base, rl_dot, home_base = _calibrate(
@@ -479,6 +502,7 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
             log_exception(f"discovery: {host}")
             return
 
+        hits = []
         for p in cands:
             if skip_requested():
                 break
@@ -488,9 +512,16 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
             url = f"{scheme}://{host}/{p}"
             sig = _probe_sig(url)
             if _confirmed(sig, base, catchall, dot_base, "/" + p, base2, rl_base, rl_dot, home_base):
-                with lock:
-                    datastore.add("meta", f"discovery={p}|{url}|{sig['status']}", "discovery")
-                    found += 1
+                hits.append((p, url, sig))
+        hits, rules = _without_rules(hits, lambda path: None if skip_requested() else _probe_sig(f"{scheme}://{host}/{path}"))
+        with lock:
+            for p, url, sig in hits:
+                datastore.add("meta", f"discovery={p}|{url}|{sig['status']}", "discovery")
+            for p, url, sig in rules:
+                if sig["status"] in (401, 403):             # nothing was found, but the bypass may try the sensitive ones
+                    datastore.add("meta", f"blocked403=/{p}|{url}", "discovery")
+            found += len(hits)
+            ruled += len(rules)
 
     with ThreadPoolExecutor(max_workers=threads) as pool:
         list(as_completed([pool.submit(_scan_host, h) for h in hosts]))
@@ -502,6 +533,11 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
                             f"discovery: the {len(hosts)} most promising of {_all} live hosts were scanned"))
         msg = t(f"{len(hosts)-skipped}/{len(hosts)} host tarandi → {found} icerik bulundu",
                 f"{len(hosts)-skipped}/{len(hosts)} hosts scanned → {found} content found")
+        if ruled:
+            msg += t(f" · {ruled} ret elendi (uydurma adlar da aynı reddi alıyor)",
+                     f" · {ruled} refusals dropped (made-up names are refused in the same way)")
+        if skipped:
+            msg += t(f" · {skipped} host her adresi reddediyor", f" · {skipped} hosts refuse every address")
         if slow:
             msg += t(f" · {len(slow)} host çok yavaş → atlandı", f" · {len(slow)} hosts too slow → skipped")
         progress.finish("discover", "ok", msg)

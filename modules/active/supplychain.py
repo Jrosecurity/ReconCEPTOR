@@ -168,7 +168,8 @@ def extract_dependencies(content, source, is_html=False):
 
     return out
 
-from core.http_client import get_text as _get_text
+from core.http_client import get_text as _get_text, last_fetch_url
+from core.normalizer import safe_host
 from core.http_client import get_status as _get_status
 
 _KNOWN_SAFE = {
@@ -516,6 +517,9 @@ def analyze_supply_chain(domain, datastore, progress, scope_check=None,
             body = _get_text(url, timeout=timeout, retries=1, use_cache=(not is_html))
             if not body:
                 return None
+            at = safe_host(last_fetch_url() or "") if is_html else ""
+            if at and at != safe_host(url) and scope_check and not scope_check(at):
+                return None             # the page leads to the site of somebody else: not what the target loads
             return extract_dependencies(body, url, is_html=is_html)
         except Exception:
             return None

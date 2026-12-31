@@ -35,6 +35,15 @@ _JS_REDIRECT = re.compile(r"""(?<![\w$])location(?:\.href)?(?:\s*=\s*|\.(?:repla
 _LINK_ITEM = re.compile(r"<([^<>]*)>((?:\s*;\s*[\w*]+(?:\s*=\s*(?:\"[^\"]*\"|[^\s;,]+))?)*)")
 _TOOL_CFG = re.compile(r"(?:^|/)(?:next|webpack|vite|babel|postcss|tailwind|jest|rollup)\.config\.[cm]?js$")   # build machine only
 _LAZY_KEY = re.compile(r"""['"]\s*:\s*(?:\(\s*\)\s*=>|async\b|function\b)""")
+# {"./af.js": 2786, "lib/x.js": [12, 3], "./y.js": "./src/y.js"}: module names of webpack with their numbers, not files.
+_MAP_ENTRY = re.compile(r"""['"]\s*:\s*(?:\[?\s*["']?\d+["']?\s*[,}\]]|["'])""")
+_MODULE_ID = re.compile(r"""['"]\s*:\s*\[?\s*["']?\d+["']?\s*[,}\]]""")
+# Colours of an editor (TextMate): "constant.numeric.hex.js" is a kind of word in JavaScript.
+_TEXTMATE = re.compile(r"^(?:comment\.(?:line|block)|constant\.(?:numeric|language|character|other|regexp)|entity\.(?:name|other)|"
+                       r"invalid\.(?:illegal|deprecated)|keyword\.(?:control|operator|other|generator)|storage\.(?:type|modifier)|"
+                       r"string\.(?:quoted|regexp|template|unquoted|interpolated)|variable\.(?:other|parameter|language)|"
+                       r"support\.(?:type|class|function|constant|variable|module|other)|punctuation\.(?:definition|separator|terminator|accessor|"
+                       r"section|decorator|support)|meta\.[\w\-]+|markup\.[\w\-]+)(?:\.[\w\-]+)*\.js$")
 _JS_END = re.compile(r"\.[mc]?js(?:\?[^#]*)?$", re.I)
 _ESC_SLASH = re.compile(r"\\{1,8}(?:u002[fF]|x2[fF]|/)")
 _ESC_QUOTE = re.compile(r"""\\{1,8}(["'])""")
@@ -237,11 +246,24 @@ def _place(ref, src, next_root, domain, public_path, ds):
     return resolve_js_ref(ref, src, domain, public_path=public_path, ds=ds) or ""
 
 
+def _only_a_name(text, m):
+    """A string that ends in ".js" without being a file on the server."""
+    ref, i = m.group(1), m.start() - 2
+    while i >= 0 and text[i] in " \t\r\n":
+        i -= 1
+    before = text[i] if i >= 0 else ""
+    if before in "{,":
+        # {"./page.js": () => import(...)}: the key is the name in the source tree.
+        if _MODULE_ID.match(text, m.end()) or ref[0] == "." and (_LAZY_KEY.match(text, m.end()) or _MAP_ENTRY.match(text, m.end())):
+            return True
+    if ref == "gtm.js" and before == ":" and re.search(r"event['\"]?\s*$", text[max(0, i - 20):i]):       # the name of an event
+        return True
+    return "/" not in ref and bool(_TEXTMATE.match(ref)) and (ref[0] != "m" or "punctuation.definition" in text)
+
+
 def _named(text):
     # ".min.js" or "/x/.js" is the end of a name whose start is unknown.
-    # {"./page.js": () => import(...)}: the key is the name in the source tree, not a file on the server.
-    out = {r for r in (m.group(1).rstrip("?") for m in _REF.finditer(text)
-                       if not (m.group(1)[0] == "." and _LAZY_KEY.match(text, m.end())))
+    out = {r for r in (m.group(1).rstrip("?") for m in _REF.finditer(text) if not _only_a_name(text, m))
            if not r.split("?", 1)[0].rsplit("/", 1)[-1].startswith(".") and not _TOOL_CFG.search(r)}
     out.update(m.group(1).rstrip("?") for m in _REF_ABS.finditer(text))
     return {_REMOTE_NAME.sub("", r) for r in out}

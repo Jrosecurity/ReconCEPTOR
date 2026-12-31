@@ -1,6 +1,7 @@
 
 import re
 import threading
+from itertools import zip_longest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 from core.normalizer import safe_urlparse, safe_host
@@ -147,7 +148,7 @@ def _header_tricks(path, base):
         {"X-Forwarded-Path": path},
     ]
 
-_MAX_TARGETS = 25
+_MAX_TARGETS = 40
 _RAND = "zq7bypass404chk"
 
 def _sig_for_path(path):
@@ -377,59 +378,47 @@ def _try_bypass(base_url, path, sig, timeout=8):
     return None
 
 def _collect_targets(datastore, domain, threads):
+    """Refused addresses: endpoints of the JS, content discovery, sensitive files. The three kinds and the hosts take
+    turns, so that one host that refuses everything does not use up the whole list."""
+    from core.normalizer import plain_http_hosts
+    from core.url_constructor import hands_off, options_only
+    _http_hosts = plain_http_hosts(datastore)
     seen_url = set()
-    targets = []
+    live, found, files = {}, {}, {}
 
-    def _add(path, url, allow_no_sig=False):
-        if url in seen_url:
-            return
+    def _add(kind, path, url, allow_no_sig=False):
         _h = (safe_urlparse(url).hostname or "").lower()
-
-        if not _h or not datastore._host_in_scope(_h):
+        if url in seen_url or not _h or not datastore._host_in_scope(_h):
             return
         sp = _sig_for_path(path)
         if not sp and not allow_no_sig:
             return
         seen_url.add(url)
-
-        targets.append((url, path, sp[1] if sp else None))
+        kind.setdefault(_h, []).append((url, path, sp[1] if sp else None))
 
     for v in datastore.get_values("meta"):
         if v.startswith("discovery="):
             parts = v[len("discovery="):].split("|")
             if len(parts) >= 3 and parts[2] in ("403", "401"):
-                _add(parts[0], parts[1])
+                _add(found, parts[0], parts[1])
         elif v.startswith("blocked403="):
             parts = v[len("blocked403="):].split("|", 1)
             if len(parts) == 2:
-                _add(parts[0], parts[1])
-        if len(targets) >= _MAX_TARGETS:
-            break
+                _add(files, parts[0], parts[1])
+        elif v.startswith("js_live="):
+            parts = v[len("js_live="):].split("|", 3)
+            if len(parts) < 3 or parts[1] not in ("403", "401"):
+                continue
+            host, ep = parts[0], parts[2]
+            if host and ep.startswith("/") and not options_only(ep) and not hands_off(ep):
+                _add(live, ep, f"{'http' if host in _http_hosts else 'https'}://{host}{ep}", allow_no_sig=True)
 
-    from core.normalizer import plain_http_hosts
-    from core.url_constructor import hands_off, options_only
-    _http_hosts = plain_http_hosts(datastore)
-    for v in datastore.get_values("meta"):
-        if len(targets) >= _MAX_TARGETS:
-            break
-        if not v.startswith("js_live="):
-            continue
+    def _turns(by_host):
+        for row in zip_longest(*by_host.values()):
+            yield from (x for x in row if x)
 
-        raw = v[len("js_live="):]
-        parts = raw.split("|", 3)
-        if len(parts) < 3:
-            continue
-        host, status, ep = parts[0], parts[1], parts[2]
-        if status not in ("403", "401"):
-            continue
-
-        if not host or not ep or not ep.startswith("/") or options_only(ep) or hands_off(ep):
-            continue
-        url = f"{'http' if host in _http_hosts else 'https'}://{host}{ep}"
-
-        _add(ep, url, allow_no_sig=True)
-
-    return targets[:_MAX_TARGETS]
+    kinds = zip_longest(_turns(live), _turns(found), _turns(files))
+    return [x for row in kinds for x in row if x][:_MAX_TARGETS]
 
 def check_bypass(datastore, progress, threads=20, domain=""):
     reset_skip()
