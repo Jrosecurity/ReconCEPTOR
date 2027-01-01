@@ -56,6 +56,12 @@ def _fresh(url):
     return url + ("&" if "?" in url else "?") + "zz9=" + os.urandom(4).hex()
 
 
+def directory(url):
+    """Host and directory of a page; directories with a number in their name count as one."""
+    p = urlsplit(url)
+    return p.netloc + re.sub(r"[^/]*\d[^/]*", "0", p.path.rpartition("/")[0])
+
+
 class _Rate:
     """How fast requests go out. Hosts that are refused at the same moment share one: a firewall in front of a whole
     domain counts them together."""
@@ -128,11 +134,26 @@ class _Host:
         self.lost, self.areas = 0, {}
         self.slow = self.measured = False       # needs more than the usual timeout for its answers, see is_slow()
         self.kept, self.made = {}, {}           # answers of a slow host, for the stages that ask the same again
+        self.pages = {}                         # what a page runs -> some pages that run it, see note_page()
 
     @property
     def limits(self):
         """The host counts requests and has made us wait for seconds."""
         return bool(self.rate.floor)
+
+    def note_page(self, sig):
+        """Pages that only a check has met: jsanalyzer.unread_pages() looks there for code that nobody has read."""
+        url = (sig or {}).get("final_url")
+        if not url or "scripts" not in sig:
+            return
+        (scripts, code), cut = sig["scripts"], bool(sig.get("cut"))
+        if not 200 <= (sig.get("status") or 0) < 300:           # an error page can be the application, its own code is not
+            code, cut = frozenset(), False
+        if scripts or code or cut:
+            with self.lock:
+                some = self.pages.setdefault((scripts, code, cut, directory(url) if code or cut else ""), [])
+                if url not in some and len(some) < 3:
+                    some.append(url)
 
     def dead(self):
         if self.lost and time.monotonic() - self.refusing > self.PATIENCE * (1 if self.lost >= self.LOST else 2):
@@ -306,6 +327,7 @@ class Judge:
         host = self._host(base)
         if sig is None and patient and not host.slow and (host.answered or host.silent <= 3):
             sig = self.probe(base + path, timeout=self.SLOW)
+        host.note_page(sig)
         return sig
 
     def slow(self, base):

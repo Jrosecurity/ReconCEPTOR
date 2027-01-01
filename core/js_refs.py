@@ -109,6 +109,27 @@ def _tag_refs(text, base, raw=None):
     return base, out
 
 
+_SCRIPT_TAG = re.compile(r"<script\b([^>]{0,4000})>", re.I)
+_SENDS_REQUEST = re.compile(r"\bfetch\(|XMLHttpRequest|\baxios\b|\$\.(?:ajax|get|post|getJSON)\(|sendBeacon\(")
+_CHANGES = re.compile(r"[0-9a-fA-F]{8,}|[A-Za-z0-9+/_=\-]{24,}|\d+")
+
+
+def scripts_of_page(text, page):
+    """(addresses of the scripts, marks of the code in the page that sends requests, blind to numbers and tokens)"""
+    if "<script" not in text and "<SCRIPT" not in text:
+        return frozenset(), frozenset()
+    _base, tags = _tag_refs(decode(text), page)
+    code, low, done = set(), text.lower(), 0
+    for m in _SCRIPT_TAG.finditer(text):
+        if m.start() >= done and not re.search(r"\ssrc\s*=", m.group(1), re.I):
+            done = low.find("</script", m.end())
+            if done < 0:            # cut off: the whole page has another mark
+                break
+            if _SENDS_REQUEST.search(text, m.end(), done):
+                code.add(hash(_CHANGES.sub("#", text[m.end():done])))
+    return frozenset(u for u in tags if not FIREWALL_PATH.search(u) and not CHALLENGE_JS.match(u)), frozenset(code)
+
+
 def refs_in_html(text, page, domain, ds=None):
     """(base URL, Next.js root or "", script URLs from tags, .js URLs named anywhere else in the page)."""
     text = decode(text)

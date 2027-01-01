@@ -22,6 +22,14 @@ EXPECT = {
     H("backend"): {("GET", "/rates/today"): "single page app, path on a host that no script names"},
     H("partner"): {("GET", "/feed/daily"): "complete address"},
     H("wall"): {}, H("spa"): {}, H("echo"): {}, H("cdnx"): {}, H("old"): {},
+    H("portal"): {("GET", "/svc/menu"): "script of the start page",
+                  ("GET", "/components/play"): "page that only this script names",
+                  ("GET", "/svc/specs"): "script of a page that no crawl has seen",
+                  ("GET", "/components/inner"): "named by the script of that page",
+                  ("GET", "/svc/inner/rows"): "script of a page that the script of an unseen page names",
+                  ("GET", "/reports/daily"): "page that only a script names",
+                  ("GET", "/svc/daily-rows"): "code in such a page itself",
+                  ("GET", "/login-web/api/otp"): "application in a folder where every name shows its start page"},
 }
 MAIN = "4f5e6d7c8b9a0f1e2d3c"
 FILES = {
@@ -34,6 +42,12 @@ FILES = {
     H("wall"): {"/js/wall.js": 'const a=()=>fetch("/api/v5/shipments").then(r=>r.json());a();'},
     H("spa"): {"/js/spa.js": 'const a=()=>fetch("/rates/today").then(r=>r.json());a();const b=()=>fetch("/api/v5/invoices").then(r=>r.json());b();'},
     H("echo"): {"/js/echo.js": 'const a=()=>fetch("/ajax/ghost").then(r=>r.json());a();fetch("/api/v5/nothing");'},
+    H("portal"): {
+        "/js/portal.js": 'fetch("/svc/menu").then(r=>r.json());const f=document.createElement("iframe");f.src="/components/play";'
+                         'const go=u=>{location.href=u};go("/reports/daily");go("/login-web/index.html");',
+        "/js/play.4d5e6f7a8b9c.js": 'fetch("/svc/specs").then(r=>r.json());const g=document.createElement("iframe");g.src="/components/inner";fetch("/svc/removed");',
+        "/js/inner.5e6f7a8b9c0d.js": 'fetch("/svc/inner/rows").then(r=>r.json());',
+        "/login-web/app.6f7a8b9c0d1e.js": 'const otp=b=>fetch("/login-web/api/otp").then(r=>r.json());otp();const r=["/login-web/help"];'},
 }
 for _h in ("app1", "app2"):
     FILES[H(_h)][f"/assets/main.{MAIN}.js"] = ('fetch("/ajax/who");fetch("/ajax/only2");fetch("https://partner.acmelab.com/feed/daily");'
@@ -41,8 +55,14 @@ for _h in ("app1", "app2"):
 PAGES = {
     H("panel"): '<script>window.CFG={api:"https://gw.acmelab.com/svc"};</script><script src="https://cdnx.acmelab.com/a/panel.11aa22bb33cc44dd55ee.js"></script>',
     H("app1"): f'<script src="/assets/main.{MAIN}.js"></script>', H("app2"): f'<script src="/assets/main.{MAIN}.js"></script>',
+    H("portal"): '<script src="/js/portal.js"></script>',
     H("wall"): '<script src="/js/wall.js"></script>', H("spa"): '<script src="/js/spa.js"></script>', H("echo"): '<script src="/js/echo.js"></script>',
 }
+_doc = lambda title, head: f"<!doctype html><html><head><title>{title}</title>{head}</head><body><div id=app></div></body></html>"
+LATER = {H("portal"): {         # pages that the start page does not link
+    "/components/play": _doc("play", '<script src="/js/portal.js"></script><script src="/js/play.4d5e6f7a8b9c.js"></script>'),
+    "/components/inner": _doc("inner", '<script src="/js/inner.5e6f7a8b9c0d.js"></script>'),
+    "/reports/daily": _doc("daily", '<script src="/js/portal.js"></script><script>fetch("/svc/daily-rows").then(r=>r.json()).then(draw)</script>')}}
 HOSTS = {h: ("127.0.0.%d" % (60 + i), True, False) for i, h in enumerate(EXPECT)}
 
 
@@ -61,11 +81,15 @@ def site(host):
             return 301, {"Location": f"https://{H('panel')}{path}"}, ""
         if path == "/" and host in PAGES:
             return 200, HTML, page
+        if path in LATER.get(host, {}):
+            return 200, HTML, LATER[host][path]
         want = matches(host, path)
         if want:
             if m not in (want[0], "HEAD", "OPTIONS"):
                 return 405, {**JSON, "Allow": want[0]}, '{"error":"method not allowed"}'
             return 200, JSON, json.dumps({"host": host, "path": path, "rows": [len(host)] * 3})
+        if host == H("portal") and path.startswith("/login-web/"):
+            return 200, HTML, _doc("sign in", '<script src="/login-web/app.6f7a8b9c0d1e.js"></script>')
         if host == H("wall"):
             return 401, JSON, '{"error":"unauthorized"}'
         if host == H("spa"):

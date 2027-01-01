@@ -20,8 +20,9 @@ from core.i18n import t
 from core.logger import log_exception
 from core.normalizer import safe_urlparse, safe_urljoin, safe_host, origin_of, source_file
 from core.js_refs import (CHALLENGE_JS, FIREWALL_PATH, code_in_attributes, data_scripts, manifest_urls, named_manifests, next_pages, refs_in_html, refs_in_js, refs_in_link_header,
-                          refs_in_manifest)
+                          refs_in_manifest, scripts_of_page)
 from core.js_store import _CHALLENGE_PAGE_RE
+from modules.active.live_judge import directory
 from core.url_constructor import changes_state, hands_off
 from core.url_constructor import (resolve_js_ref, extract_public_path,
                                   is_chunk_dir_junk, is_static_asset_url, classify_base_role)
@@ -1190,10 +1191,46 @@ _THIRD_PARTY = re.compile(
     r"hs-scripts\.com|hsforms\.net|hubspot\.com|mc\.yandex\.ru|criteo\.(?:com|net)|taboola\.com|outbrain\.com|adsrvr\.org)$")
 
 
+LATE_LOADS = 300            # pages with a new script, of one scan: a script can have another address on every page
+LATE_PAGES = 100            # the same for pages with code of their own but no new file, or too long to be seen whole
+
+def unread_pages(datastore, domain, scope="apex", progress=None):
+    """Pages that were met while addresses were checked and that run code nobody has read. They were in no crawl: the JS
+    of one page named the next one. One page for each new set of scripts."""
+    known, asked = datastore.__dict__, getattr(datastore, "js_asked", None)
+    if asked is None:           # --resume: the earlier run has left the files only
+        asked = datastore.js_asked = {_canon_js_url(v[len("js_file="):].replace("%7C", "|")) for v in datastore.get_values("meta") if v.startswith("js_file=")}
+    read, code_read = known.setdefault("js_pages_read", set()), known.setdefault("js_code_read", set())
+    dirs, loads, others, count = {directory(u) for u in read}, {}, [], {}
+    for host in list(known.get("_judge_hosts", {}).values()):
+        for (scripts, code, cut, where), urls in sorted(host.pages.items(), key=lambda x: min(x[1])):
+            urls = [u for u in urls if u.split("#")[0] not in read and _same_scope(u, domain, scope, datastore) and not hands_off(u)]
+            new = frozenset(_canon_js_url(s) for s in scripts if datastore._host_in_scope(_host_of(s))) - asked
+            if not urls:
+                continue
+            if new:
+                loads[new] = min([*urls, *([loads[new]] if new in loads else [])], key=lambda u: (len(u), u))
+            elif (code - code_read or cut and where not in dirs) and count.get(where, 0) < 3:
+                count[where] = count.get(where, 0) + 1
+                code_read |= code
+                others.append(min(urls, key=lambda u: (len(u), u)))
+    others = [u for u in others if u not in loads.values()][:LATE_PAGES - known.get("js_late", 0)]
+    datastore.js_late = known.get("js_late", 0) + len(others)
+    room = LATE_LOADS - known.get("js_late_loads", 0)
+    pages = _order_pages(set(loads.values()), domain)
+    if len(pages) > room > 0 and progress:
+        progress.warn(t(f"Doğrulamada yeni JS yükleyen {len(pages)} sayfa çıktı, {room} tanesi okunacak",
+                        f"The verification has met {len(pages)} pages that load new JS, {room} of them are read"))
+    pages = pages[:max(0, room)]
+    datastore.js_late_loads = known.get("js_late_loads", 0) + len(pages)
+    return pages + others
+
+
 def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                     raw_dir=None, js_max=500, map_guess=True, html_max=None,
                     js_max_mb=None, js_store=None, fetch_throttle=0.0,
-                    har_fetch=False, max_depth=None):
+                    har_fetch=False, max_depth=None, only_pages=None):
+    """only_pages: a later run for these pages and the JS that is new in them; what it finds is added."""
 
     if html_max is None:
         html_cap = MAX_HTML_PAGES
@@ -1203,10 +1240,11 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         html_cap = html_max
 
     js_cap = js_max if (js_max and js_max > 0) else 10_000_000
-    progress.section(t(f"JS Analizi (scope={scope})", f"JS Analysis (scope={scope})"))
+    if only_pages is None:
+        progress.section(t(f"JS Analizi (scope={scope})", f"JS Analysis (scope={scope})"))
 
-    js_urls, html_pages, known_challenge = set(), set(), set()
-    for u in datastore.get_values("url"):
+    js_urls, html_pages, known_challenge = set(), set(only_pages or ()), set()
+    for u in datastore.get_values("url") if only_pages is None else ():
         if not u.startswith("http"):
             continue
 
@@ -1228,9 +1266,9 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         elif not is_static_asset_url(u):      # an image or a stylesheet must not use up the page limit
             html_pages.add(u)
 
-    if datastore._host_in_scope(domain):
+    if datastore._host_in_scope(domain) and only_pages is None:
         html_pages.add(f"https://{domain}")
-    if scope == "all":
+    if scope == "all" and only_pages is None:
         for s in datastore.get_values("subdomain"):
             html_pages.add(f"https://{s}")
 
@@ -1268,7 +1306,10 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         else:
             html_pages = set()
 
-    progress.info(t(f"{len(html_pages)} sayfa, {len(js_urls)} bilinen JS taranacak", f"{len(html_pages)} pages, {len(js_urls)} known JS to scan"))
+    if only_pages is None:
+        progress.info(t(f"{len(html_pages)} sayfa, {len(js_urls)} bilinen JS taranacak", f"{len(html_pages)} pages, {len(js_urls)} known JS to scan"))
+    else:
+        progress.info(t(f"Doğrulamada ortaya çıkan {len(html_pages)} sayfa okunuyor", f"Reading {len(html_pages)} pages that the verification has met"))
 
     _script_hosts = set()      # in-scope hosts from which a scanned page loads its own scripts
     _elsewhere = {}            # host out of scope -> pages of the target that lead there
@@ -1335,6 +1376,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         if not html:
             return
         _harvest_emails(html, domain, datastore, lock)
+        with lock:
+            datastore.__dict__.setdefault("js_code_read", set()).update(scripts_of_page(html, _landed)[1])
         base, next_root, local_script_src, local = refs_in_html(html, _landed, domain, ds=datastore)
         local_script_src |= refs_in_link_header(_links, _landed)
         local_script_src = {u for u in local_script_src if "/_Incapsula_Resource" not in u}
@@ -1461,8 +1504,15 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         except Exception:
             pass
 
+    _context = set()            # read before: only for the values that the new files take from them
+    if only_pages is not None:
+        _asked = datastore.__dict__.setdefault("js_asked", set())
+        _new_js = {u for u in js_urls if _canon_js_url(u) not in _asked}
+        if _new_js:
+            _context = set(sorted(js_urls - _new_js, key=lambda u: (bool(VENDOR_FILE.search(safe_urlparse(u).path)), u))[:12])
+        js_urls = _new_js | _context
     analyzed, queue = set(), set(js_urls)
-    _seen_canon = {_canon_js_url(u) for u in js_urls}
+    _seen_canon = {_canon_js_url(u) for u in js_urls} | (_asked if only_pages is not None else set())
     _wp_state = {}
     _manifests = set()
     _xdedup_total = 0
@@ -1848,6 +1898,14 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         except Exception:
             pass
 
+    datastore.js_asked = _seen_canon
+    datastore.js_pages_read = getattr(datastore, "js_pages_read", set()) | _done_pages
+    if _context:                # everything of these files is known
+        _of = lambda x: any(isinstance(v, str) and source_file(v) in _context for v in x)
+        for _cat in ("secret", "endpoint", "param_endpoint", "sink", "infra", "logic", "comment", "hidden", "dev", "library", "sourcemap"):
+            F[_cat] = [x for x in F[_cat] if not _of(x)]
+        F["files"] -= _context
+        F["hashes"] = {u: h for u, h in F["hashes"].items() if u not in _context}
     _store(F, datastore, domain, raw_dir)
     if F["unreadable"]:
         progress.warn(t(f"{len(F['unreadable'])} JS dosyası çözülemedi (tanınmayan karartma): içindeki adresler EKSİK olabilir → "
@@ -1888,7 +1946,7 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
                        and (_n_waf + _n_empty) >= _n_dead)
     _waf = (_cf_challenge or _all_cdncgi or _mostly_blocked) and _failed > 0 and not _ja_offline
 
-    if not _ja_offline:
+    if not _ja_offline and only_pages is None:
         for _h, _urls in _fail_by_host.items():
             _tag = ("WAF_BLOCKED" if _waf else "UNFETCHED") if _h in _blocked_hosts else "PARTIAL"
             datastore.add("meta", f"js_blocked_host={_m(_tag)}|{_m(_h)}|{len(_urls)}", "jsanalyzer")
@@ -1946,6 +2004,8 @@ def run_js_analysis(domain, datastore, progress, threads=20, scope="apex",
         except Exception:
             pass
 
+    if only_pages is not None:
+        return F
     _nothing_useful = (not F["files"] and not F.get("sourcemap")
                        and not F.get("endpoint") and not F.get("secret"))
     F["waf_suspected"] = bool(_waf or (_nothing_useful and _att >= 5 and not _ja_offline))

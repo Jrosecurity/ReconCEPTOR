@@ -5,6 +5,23 @@ All notable changes to ReconCEPTOR are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.5] - 2027-01-01
+
+Found in the results of two scans of real targets.
+
+### Fixed
+- JS of pages that only the verification meets: the script of one page names the next page (`/components/play`), which was confirmed
+  at the very end, and its own scripts were never read. Such pages are read now, and what their JS calls is verified in the same
+  way, up to three steps deep; the same for pages that content discovery finds. Which scripts a page loads is noted from the
+  answers that the checks get anyway, so that pages without a new script cost no request.
+- Content discovery: below a page with a variable name (`/slots/[slotId]`), where the server answers 200 to every name and the
+  browser draws "not found", `/slots/admin`, `/slots/config`, ... were reported. Hits with 200 are compared with made-up names of
+  the same directory now, like the refusals since 1.4.4.
+
+### Added
+- `run_lab.py --multi`: a site whose pages are named only by the scripts of other pages (19 known endpoints instead of 11; 1.4.4
+  finds 14 of them).
+
 ## [1.4.4] - 2026-12-31
 
 Found by checking the results of a scan of a real target (243 subdomains, 89 live hosts).

@@ -13,7 +13,7 @@ from core.normalizer import safe_host, safe_urlparse
 from core.url_constructor import destructive
 from core.http_client import get_text
 
-from modules.active.analyzer import _probe_sig, _is_live_ep
+from modules.active.analyzer import _judge_url, _probe_sig, _is_live_ep, make_judge
 from modules.active.live_judge import host_state
 from core.runner import skip_requested, reset_skip
 from core.ssl_context import make_ssl_context
@@ -479,13 +479,14 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
         return {"found": 0}
 
     found = 0
-    skipped = ruled = 0
+    skipped = ruled = same = 0
+    judge = make_judge(datastore)
     slow = [h for h in hosts if any(host_state(datastore, f"{s}://{h}").slow for s in ("https", "http"))]
     hosts = [h for h in hosts if h not in slow]         # 250 requests of several seconds each
     lock = threading.Lock()
 
     def _scan_host(host):
-        nonlocal found, skipped, ruled
+        nonlocal found, skipped, ruled, same
         if skip_requested():
             return
         base, catchall, dot_base, scheme, base2, rl_base, rl_dot, home_base = _calibrate(
@@ -514,7 +515,12 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
             if _confirmed(sig, base, catchall, dot_base, "/" + p, base2, rl_base, rl_dot, home_base):
                 hits.append((p, url, sig))
         hits, rules = _without_rules(hits, lambda path: None if skip_requested() else _probe_sig(f"{scheme}://{host}/{path}"))
+        # /slots/config, where /slots/<any name> is the page of a slot: 200 for everything, the "not found" is drawn by the browser
+        alike = {h[1] for h in hits if 200 <= (h[2].get("status") or 0) < 300 and not skip_requested()
+                 and _judge_url(judge, h[1])["kind"] == "same"}
+        hits = [h for h in hits if h[1] not in alike]
         with lock:
+            same += len(alike)
             for p, url, sig in hits:
                 datastore.add("meta", f"discovery={p}|{url}|{sig['status']}", "discovery")
             for p, url, sig in rules:
@@ -536,6 +542,9 @@ def check_discovery(datastore, domain, progress, threads=20, delay=0.0):
         if ruled:
             msg += t(f" · {ruled} ret elendi (uydurma adlar da aynı reddi alıyor)",
                      f" · {ruled} refusals dropped (made-up names are refused in the same way)")
+        if same:
+            msg += t(f" · {same} sayfa elendi (uydurma adlar da aynı sayfayı gösteriyor)",
+                     f" · {same} pages dropped (made-up names show the same page)")
         if skipped:
             msg += t(f" · {skipped} host her adresi reddediyor", f" · {skipped} hosts refuse every address")
         if slow:

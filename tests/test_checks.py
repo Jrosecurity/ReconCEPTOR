@@ -590,7 +590,8 @@ def _discover(site, ds, progress, answer, monkeypatch, paths=()):
     monkeypatch.setattr(D, "_GENERIC_PATHS", ["admin", "backup.sql", ".env", ".git/config", "api/v1", "status", "console"])
     monkeypatch.setattr(D, "_TECH_PATHS", {})
     base = site(answer)
-    ds.add("url", base + "/", "t")
+    for p in ("/", *paths):
+        ds.add("url", base + p, "t")
     ds.host_bases = {base.split("//")[1]: str(base)}
     D.check_discovery(ds, "localhost", progress, threads=2)
     return ({v.split("|")[0].split("=")[1] for v in ds.get_values("meta") if v.startswith("discovery=")},
@@ -615,6 +616,27 @@ def test_words_that_a_firewall_refuses_everywhere(site, ds, progress, monkeypatc
     rule = re.compile(r"admin|\.env|\.git|\.sql$")
     found, blocked = _discover(site, ds, progress, lambda r: REFUSED if rule.search(r.path) else (404, {}, "no"), monkeypatch)
     assert not found and {"/admin", "/.env", "/.git/config", "/backup.sql"} <= blocked
+
+
+@pytest.mark.parametrize("changing", [False, True])
+def test_a_page_for_every_name_in_a_directory(site, ds, progress, monkeypatch, changing):
+    """/slots/config, /slots/admin, ...: pages/slots/[slotId] answers 200 to any name, "not found" appears in the browser only."""
+    n = []
+
+    def answer(r):
+        n.append(1)
+        html = {"Content-Type": "text/html"}
+        if r.path == "/slots/status":
+            return 200, {"Content-Type": "application/json"}, '{"up":true}'
+        if r.path == "/slots/config":
+            return 200, html, "<!doctype html><title>Config</title><form action=/slots/config/run><input name=cmd></form>" + "<p>help</p>" * 40
+        if re.fullmatch(r"/slots/[\w.-]+", r.path):
+            slug, seen = r.path.split("/")[2], f"<i>{len(n)} visits</i>" if changing else ""
+            return 200, html, ('<!doctype html><title>Slots</title><div id="__next"></div>' + "<script src=/_next/static/chunks/a.js></script>" * 9
+                               + f'{seen}<script id="__NEXT_DATA__" type="application/json">{{"page":"/slots/[slotId]","query":{{"slotId":"{slug}"}}}}</script>')
+        return (200, html, "<!doctype html><title>Home</title>" + "<p>welcome</p>" * 90) if r.path == "/" else (404, html, "<title>404</title>")
+    found, _ = _discover(site, ds, progress, answer, monkeypatch, [f"/slots/{x}" for x in ("big-juan", "cash-bonanza", "fire-portals")])
+    assert found == {"slots/status", "slots/config"}
 
 
 def test_real_refusals_stay_content(site, ds, progress, monkeypatch):
@@ -659,3 +681,78 @@ def test_origin_redirect_that_everybody_gets(monkeypatch):
     assert run(lambda h: (302, "https://id.acme-login.com/start", "") if h == "www.acme.com" else (404, "", NGINX)) == "likely"
     n = []
     assert run(lambda h: n.append(h) or (200, "", _page(f"Shop {'abcdefgh'[len(n) % 8]}", " ".join(f"w{'abcdefgh'[len(n) % 8]}{c}" for c in "qwertyuiop")))) == "unlikely"
+
+
+# ------------------------------------------------------------------ pages that only the verification meets (1.4.5)
+def _web_page(*scripts, code="", title="x"):
+    return 200, {"Content-Type": "text/html"}, (f"<!doctype html><title>{title}</title>" + "".join(f'<script src="{s}"></script>' for s in scripts)
+                                                + (f"<script>{code}</script>" if code else "") + f"<h1>{title}</h1>")
+
+
+def _js(code):
+    return 200, {"Content-Type": "application/javascript"}, code
+
+
+def _scan_js(ds, progress, base, raw):
+    from modules.active import analyzer, jsanalyzer
+    how = dict(threads=4, raw_dir=raw, map_guess=False)
+    ds.add("url", base + "/", "t")
+    jsanalyzer.run_js_analysis("localhost", ds, progress, **how)
+    analyzer._verify_js_endpoints(ds, "localhost", 4, raw)
+    rounds = []
+    while len(rounds) < 5:
+        before, pages = set(ds.get_values("meta")), jsanalyzer.unread_pages(ds, "localhost")
+        if not pages:
+            break
+        rounds.append([p[len(base):] for p in pages])
+        with analyzer._adding_to(raw, analyzer._JS_LISTS):
+            jsanalyzer.run_js_analysis("localhost", ds, progress, only_pages=pages, **how)
+            analyzer._verify_js_endpoints(ds, "localhost", 4, raw, before=before)
+    return rounds, [v.split("=", 1)[1].split("|")[2] for v in ds.get_values("meta") if v.startswith("js_live=")]
+
+
+def test_scripts_of_pages_that_only_the_verification_meets(site, ds, progress, tmp_path):
+    """/components/asyncAPIPlayground was confirmed as the last step of a scan, its script was never read."""
+    pages = {
+        "/": _web_page("/app.js"), "/app.js": _js('fetch("/svc/users");const open=()=>{f.src="/components/play"};const r=["/reports/daily","/reports/weekly"];'
+                                              'location.href="/old/page";' + "var filler=1;" * 9),
+        "/components/play": _web_page("/app.js", "/play.js", title="play"), "/play.js": _js('fetch("/svc/specs");f.src="/components/inner";' + "var filler=2;" * 9),
+        "/components/inner": _web_page("/inner.js", title="inner"), "/inner.js": _js('fetch("/svc/rows").then(r=>r.json());fetch("/svc/users");' + "var filler=3;" * 9),
+        "/reports/daily": _web_page("/app.js", code='fetch("/svc/daily-rows").then(r=>r.json())', title="daily report"),
+        "/reports/weekly": _web_page("/app.js", code='fetch("/svc/daily-rows").then(r=>r.json())', title="weekly report"),
+        "/old/page": _web_page("/app.js", title="old"),
+        **{f"/svc/{n}": (200, {"Content-Type": "application/json"}, f'{{"{n}":[]}}') for n in ("users", "specs", "rows", "daily-rows")}}
+    base = site(lambda r: pages.get(r.path, (404, {"Content-Type": "text/html"}, "<title>404</title>nothing here")))
+    rounds, live = _scan_js(ds, progress, base, str(tmp_path))
+    assert {"/svc/users", "/svc/specs", "/svc/rows", "/svc/daily-rows", "/components/play", "/components/inner"} <= set(live)
+    assert len(live) == len(set(live)), "asked and listed once"
+    assert len(rounds) == 2 and rounds[0][0] == "/components/play" and len(rounds[0]) == 2 and rounds[1] == ["/components/inner"]
+    files = (tmp_path / "_js_files.txt").read_text()
+    assert all(f"/{n}.js" in files for n in ("app", "play", "inner"))
+    assert sum(v.startswith("js_file=") for v in ds.get_values("meta")) == 3
+
+
+def test_an_application_without_new_scripts_is_not_read_again(site, ds, progress, tmp_path):
+    """Hundreds of pages of one application, with the same monitoring code in each: nothing to do."""
+    agent = 'window.NREUM={id:"%s"};var x=new XMLHttpRequest;x.open("POST","/beacon/collect")'
+    n = []
+
+    def answer(r):
+        n.append(r.path)
+        if r.path == "/app.js":
+            return _js("const pages=[" + ",".join(f'"/shop/item-{c}"' for c in "abcdefghijklmnop") + "];" + "var filler=1;" * 9)
+        return _web_page("/app.js", code=agent % os.urandom(8).hex(), title=r.path) if r.path == "/" or r.path.startswith("/shop/item-") else (404, {}, "no")
+    rounds, live = _scan_js(ds, progress, site(answer), str(tmp_path))
+    assert len([p for p in live if p.startswith("/shop/item-")]) == 16 and rounds == []
+
+
+def test_scripts_with_a_new_address_on_every_page(site, ds, progress):
+    """A firewall can give its script another address each time: the second look has an end, and says so."""
+    from modules.active import jsanalyzer
+    from modules.active.live_judge import host_state
+    ds.js_asked, state = set(), host_state(ds, "https://localhost")
+    for i in range(900):
+        state.note_page({"final_url": f"https://localhost/p{i}", "status": 200, "scripts": (frozenset({f"https://localhost/s{chr(97 + i % 26)}{i}/x.js"}), frozenset())})
+    first = jsanalyzer.unread_pages(ds, "localhost", progress=progress)
+    ds.js_pages_read |= set(first)
+    assert len(first) == jsanalyzer.LATE_LOADS and jsanalyzer.unread_pages(ds, "localhost", progress=progress) == []

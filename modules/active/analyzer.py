@@ -1,4 +1,6 @@
 
+import contextlib
+import os
 import re
 import threading
 import time
@@ -14,7 +16,7 @@ import http.client
 from core.normalizer import safe_urlparse, safe_host, safe_netloc, origin_of, page_origins, source_file
 from core.url_constructor import (FILL_ID, fill_placeholders, is_cdn_or_static_host, changes_state, destructive,
                                   hands_off, options_only)
-from core.js_refs import CHALLENGE_JS
+from core.js_refs import CHALLENGE_JS, scripts_of_page
 from core.runner import skip_requested, reset_skip
 from core.i18n import t
 from core.logger import log_exception
@@ -123,7 +125,7 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             run_oob=False, oob_server=None, run_discover=False, run_cloud=False, run_bypass=False,
             run_origin=False, origin_verbose=False, origin_asn_scan=True, origin_hosts=30,
             perm_max=0, wildcard=None, wildcard_ips=None, run_perm=True,
-            deep_js_verify_done=False, max_hosts=200, js_verify_limited=10.0) -> dict:
+            deep_js_verify_done=False, max_hosts=200, js_verify_limited=10.0, read_pages=None) -> dict:
     progress.section(t("Analiz & Skor", "Analysis & Score"))
 
     try:
@@ -326,6 +328,27 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
             except Exception:
                 pass
 
+    def _late_pages():
+        """JS -> verified page -> its own JS -> ... `read_pages` reads what the checks have met and returns None if nothing is new."""
+        for _ in range(3):
+            if read_pages is None or _no_probe or skip_requested():
+                return
+            before = set(datastore.get_values("meta"))
+            with _adding_to(raw_dir, _JS_LISTS):
+                got = read_pages()
+                if got is None:
+                    return
+                new = _verify_js_endpoints(datastore, domain, threads, raw_dir, verify_max=js_verify_max, delay=js_verify_delay,
+                                           max_adaptive_delay=js_verify_max_delay, limited_minutes=js_verify_limited, before=before)
+            progress.finish("js:late_pages", "ok" if got["files"] or new["live"] else "empty",
+                            t(f"{len(got['files'])} yeni JS dosyası okundu → {new['live']} yeni canlı endpoint",
+                              f"{len(got['files'])} new JS files read → {new['live']} new live endpoints"))
+
+    try:
+        _late_pages()
+    except Exception:
+        log_exception("js: pages met by the verification")
+
     if verify_secrets_flag and _no_probe:
         progress.info(t(f"--verify-secrets → {_mode_lbl} tier'da atlandı (vendor API ağ gerektirir; --js-har-verify)",
                         f"--verify-secrets → skipped in {_mode_lbl} tier (vendor API needs network; --js-har-verify)"))
@@ -432,6 +455,10 @@ def analyze(domain: str, datastore, progress, threads: int = 20, raw_dir=None,
                 progress.finish("discover", "error", t("discovery atlandı", "discovery skipped"))
             except Exception:
                 pass
+        try:
+            _late_pages()
+        except Exception:
+            log_exception("js: pages met by the content discovery")
 
     if run_bypass:
         try:
@@ -776,6 +803,8 @@ def _probe_now(url, timeout, want_body, method, echo):
                 "is_html": bool(_HTML_BODY_RE.match(_bd[:300]))}
         if want_body:
             _out["body"] = _bd
+        if _out["is_html"] and not _out["blocked"]:
+            _out["scripts"] = scripts_of_page(_bd, url)
         return _out
     conn = None
     try:
@@ -833,6 +862,8 @@ def _probe_now(url, timeout, want_body, method, echo):
                "is_html": bool(_HTML_BODY_RE.match(body[:300]))}
         if want_body:
             out["body"] = body
+        if out["is_html"] and not blocked:
+            out["scripts"], out["cut"] = scripts_of_page(body, url), len(_raw) >= _PROBE_READ_BYTES
         if cf_gate.on() and cf_gate.is_challenge(resp.status, resp.headers, body):
             out["challenge"] = True
         return out
@@ -1169,8 +1200,36 @@ def _each_host(items, most, host):
         (kept if not most or most < 0 or count[h] <= most else over).append(x)
     return kept, over
 
+_JS_LISTS = ("_js_files.txt", "_js_endpoints.txt", "_js_files_short.txt", "_js_out_of_scope.txt", "_js_tokens_same_kind.txt", "_js_files_blocked.txt",
+             "_js_endpoints_dead.txt", "_js_endpoints_unverified.txt", "_js_endpoints_blocked.txt", "_js_endpoints_similar.txt")
+
+@contextlib.contextmanager
+def _adding_to(raw_dir, names):
+    """Lists that are written anew meanwhile keep what they held before."""
+    def read(name):
+        try:
+            with open(os.path.join(raw_dir, name), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+    old = {n: read(n) for n in names} if raw_dir else {}
+    try:
+        yield
+    finally:
+        for name, text in old.items():
+            now = read(name)
+            if not text or now == text:
+                continue
+            if name == "_js_files_blocked.txt":         # in groups
+                now = text.rstrip("\n") + "\n\n" + now
+            else:
+                now = "\n".join(sorted({x for x in (text + "\n" + now).split("\n") if x})) + "\n"
+            with open(os.path.join(raw_dir, name), "w", encoding="utf-8") as f:
+                f.write(now)
+
 def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=800, delay=0.0,
-                         max_adaptive_delay=2.0, deep_js_verify_done=False, limited_minutes=10.0):
+                         max_adaptive_delay=2.0, deep_js_verify_done=False, limited_minutes=10.0, before=None):
+    """before: the notes ("meta") of which everything was verified already; only what came later is asked."""
     reset_skip()
     subs = set(datastore.get_values("subdomain"))
     api_host = f"api.{domain}" if f"api.{domain}" in subs else None
@@ -1376,12 +1435,20 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
             _sent.setdefault((base, tuple(sorted(x.split("=")[0] for x in q.split("&"))), m), (u.replace("%7C", "|"), on))
             if m not in ("GET", "HEAD") and st in ("200", "201", "202", "204", "400", "409", "422"):
                 _told[(safe_host(u), safe_urlparse(u).path)] = int(st)
+    _metas = datastore.get_values("meta")
+    if before is not None:
+        _metas = [v for v in _metas if v in before] + [None] + [v for v in _metas if v not in before]
     for (base, _q, m), (u, on) in _sent.items():        # the page itself sent these; whether they answer is still checked
         if m not in ("GET", "HEAD") and not any(k[0] == base and k[2] == "GET" for k in _sent):
             methods[safe_urlparse(u).path or "/"] = m
         _add_verify(u, on, True)
 
-    for v in datastore.get_values("meta"):
+    for v in _metas:
+
+        if v is None:           # done in the first run
+            eps.clear()
+            unverified.clear()
+            continue
 
         if v.startswith("js_endpoint="):
             p = v.split("=", 1)[1].split("|", 2)
@@ -1434,7 +1501,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     import os as _os
     judge = make_judge(datastore)
     earlier = [r["value"] for r in datastore.get_all("meta") if r["value"].startswith(("js_live=", "js_blocked_endpoint="))
-               and set(r.get("sources") or ()) == {"js_verify"}]
+               and set(r.get("sources") or ()) == {"js_verify"}] if before is None else []
 
     _host_bases = getattr(datastore, "host_bases", {})     # "http://h" for a host without https
     live, dead, blocked, lock = [], [], [], threading.Lock()
@@ -1885,7 +1952,7 @@ def _verify_js_endpoints(datastore, domain, threads, raw_dir=None, verify_max=80
     _by_src = {}
     for a in eps:
         _by_src.setdefault(source_file(a[3]), []).append(a)
-    for _m in datastore.get_values("meta"):
+    for _m in datastore.get_values("meta") if before is None else ():
         _r = _m[len("js_reconstructed="):].split("|") if _m.startswith("js_reconstructed=") else []
         _st = re.match(r"✅(?:OPTIONS-)?(\d{3})", _r[4]) if len(_r) == 5 else None
         if not _st or not origin_of(_r[1]):

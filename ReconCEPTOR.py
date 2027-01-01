@@ -1871,7 +1871,15 @@ def main():
             except Exception as e:
                 prog.error(t(f"DNS intel hatası: {e}", f"DNS intel error: {e}"))
 
+        def _read_late_pages():
+            from modules.active.jsanalyzer import run_js_analysis, unread_pages
+            _late = unread_pages(ds, domain, args.js_scope, prog)
+            return run_js_analysis(domain, ds, prog, threads=args.threads, scope=args.js_scope, raw_dir=paths["raw"], js_max=args.js_max,
+                                   map_guess=(not args.no_map_guess), js_max_mb=args.js_max_mb, js_store=_js_store,
+                                   fetch_throttle=args.js_fetch_throttle, only_pages=_late) if _late else None
+
         analysis = analyze(domain, ds, prog, threads=args.threads, raw_dir=paths["raw"],
+                           read_pages=_read_late_pages if args.js and not _js_har_mode else None,
                            deep_js_verify_done=_deep_verify_ran,
                            verify_secrets_flag=args.verify_secrets,
                            js_verify_max=args.js_verify_max, max_hosts=args.check_hosts,
